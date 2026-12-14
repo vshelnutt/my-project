@@ -5,51 +5,71 @@
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>HA-RSI</title>
 <style>
-:root{--bg:#f4f6f8;--card:#fff;--ink:#1c2430;--muted:#5c6b7a;--line:#e2e8ee;--ok:#087443;--bad:#b42318;--accent:#1f4e79}
+:root{color-scheme:dark;--bg:#07090e;--card:#0f131c;--inset:#07090e;--ink:#f5f7fa;--muted:#8a97a8;--line:#1e2636;--ok:#2ee57a;--bad:#ff4d5e;--amber:#ffb020;--accent:#ffb020}
 *{box-sizing:border-box}
-body{margin:0;font:14px/1.4 system-ui,sans-serif;background:var(--bg);color:var(--ink)}
-main,header{max-width:980px;margin:0 auto;padding:12px}
-.bar{display:flex;gap:8px;align-items:center;flex-wrap:wrap;background:var(--card);border:1px solid var(--line);border-radius:12px;padding:10px 12px}
-.badge,.pill{border-radius:999px;padding:3px 10px;font-size:12px;font-weight:700}
-.up{background:#e5f6ee;color:var(--ok)}
-.down{background:#fdecea;color:var(--bad)}
-.pill{margin-left:auto;background:#eef3f8;color:var(--accent)}
-.pill.on{background:#fff4e5;color:#9a6700}
+body{margin:0;font:14px/1.45 ui-monospace,"SF Mono",SFMono-Regular,Menlo,Consolas,"Liberation Mono",monospace;background:var(--bg);color:var(--ink)}
+main,header{max-width:1080px;margin:0 auto;padding:14px}
+.bar{display:flex;gap:8px;align-items:center;flex-wrap:wrap;background:var(--card);border:1px solid var(--line);border-radius:10px;padding:10px 12px}
+.badge,.pill{border-radius:999px;padding:3px 10px;font-size:12px;font-weight:700;border:1px solid transparent}
+.up{background:rgba(46,229,122,.12);color:var(--ok);border-color:rgba(46,229,122,.45);box-shadow:0 0 10px rgba(46,229,122,.45),inset 0 0 8px rgba(46,229,122,.18)}
+.down{background:rgba(255,77,94,.12);color:var(--bad);border-color:rgba(255,77,94,.45);box-shadow:0 0 10px rgba(255,77,94,.45),inset 0 0 8px rgba(255,77,94,.18)}
+.pill{margin-left:auto;background:rgba(138,151,168,.12);color:var(--muted);border-color:var(--line)}
+.pill.on{background:rgba(255,176,32,.14);color:var(--amber);border-color:rgba(255,176,32,.5);box-shadow:0 0 10px rgba(255,176,32,.45),inset 0 0 8px rgba(255,176,32,.18)}
 .muted{color:var(--muted);font-size:13px}
-.grid{display:grid;grid-template-columns:repeat(3,1fr);gap:10px;margin-top:12px}
-.card{background:var(--card);border:2px solid var(--line);border-radius:12px;padding:10px 12px}
-.card.ob{border-color:#e11d48}
-.card.os{border-color:#087443}
-.sym{font-weight:750}
-.tfs{display:flex;gap:6px;margin-top:8px}
-.tf{flex:1;background:#f7f9fb;border:1px solid transparent;border-radius:8px;padding:6px 2px;text-align:center}
-.tf b{display:block;font-size:16px}
-.tf span{color:var(--muted);font-size:11px}
-.tf.ob{border-color:#e11d48;background:#fff5f5;color:var(--bad)}
-.tf.os{border-color:#087443;background:#f3fbf7;color:var(--ok)}
+.grid{display:grid;grid-template-columns:repeat(3,1fr);gap:12px;margin-top:12px}
+.card{background:var(--card);border:1px solid var(--line);border-radius:10px;padding:12px}
+.card.ob{border-color:rgba(255,77,94,.65);box-shadow:0 0 14px rgba(255,77,94,.28)}
+.card.os{border-color:rgba(46,229,122,.6);box-shadow:0 0 14px rgba(46,229,122,.25)}
+.sym{font-size:18px;font-weight:800;color:var(--ink);letter-spacing:.02em}
+.root{color:var(--muted);font-size:11px;font-weight:700;letter-spacing:.08em}
+.price-label{margin:10px 0 0;color:var(--muted);font-size:11px;font-weight:700;letter-spacing:.08em}
+.futures-price{margin:2px 0 0;font-size:24px;font-weight:800;line-height:1.15;color:var(--ink)}
+.price-bar{color:var(--muted);font-size:11px}
+.tfs{display:flex;gap:6px;margin-top:10px}
+.tf{flex:1;background:var(--inset);border:1px solid var(--line);border-radius:8px;padding:6px 2px;text-align:center}
+.tf b{display:block;font-size:17px;font-weight:800;color:var(--ink)}
+.tf span{color:var(--muted);font-size:11px;font-weight:700}
+.tf.ob{border-color:rgba(255,77,94,.65);background:rgba(255,77,94,.10);box-shadow:0 0 8px rgba(255,77,94,.35)}
+.tf.ob b,.tf.ob span{color:var(--bad)}
+.tf.os{border-color:rgba(46,229,122,.6);background:rgba(46,229,122,.10);box-shadow:0 0 8px rgba(46,229,122,.32)}
+.tf.os b,.tf.os span{color:var(--ok)}
+.matrix{margin-top:12px;border-top:1px solid var(--line);padding-top:10px}
+.matrix h3{margin:0 0 8px;font-size:12px;font-weight:800;color:var(--ink);letter-spacing:.08em}
+.matrix ul{list-style:none;margin:0;padding:0;display:grid;gap:5px}
+.conf-row{display:flex;gap:8px;align-items:center;font-size:12.5px;color:var(--muted)}
+.conf-row .mark{flex:0 0 auto;width:20px;height:20px;display:inline-flex;align-items:center;justify-content:center;border:1px solid var(--line);border-radius:6px;background:var(--inset);color:var(--muted);font-size:13px;font-weight:800;line-height:1}
+.conf-row.done{color:var(--ink);font-weight:700}
+.conf-row.done .mark{color:var(--ok);border-color:rgba(46,229,122,.55);box-shadow:0 0 8px rgba(46,229,122,.4)}
+.conf-score{margin-top:10px;display:flex;align-items:center;justify-content:space-between;gap:8px;border:1px solid var(--line);border-radius:8px;background:var(--inset);padding:6px 10px;font-size:12px;color:var(--muted)}
+.conf-score b{font-size:15px;font-weight:800;color:var(--ink)}
+.conf-score.ready{border-color:rgba(255,176,32,.55);box-shadow:0 0 10px rgba(255,176,32,.35)}
+.conf-score.ready b{color:var(--amber)}
 .px{margin:8px 0 0;color:var(--muted);font-size:12px}
-.sig{margin:4px 0 0;font-size:12px;font-weight:700}
+.sig{margin:4px 0 0;font-size:12px;font-weight:700;color:var(--amber)}
 .trend{width:100%;height:64px;margin-top:6px;display:block}
-.trend .pxline{fill:none;stroke:#5c6b7a;stroke-width:1}
-.trend .tline{fill:none;stroke:#1f4e79;stroke-width:1.5}
-.trend circle{fill:#1f4e79}
-.trend circle.bounce{fill:#b42318}
-section{background:var(--card);border:1px solid var(--line);border-radius:12px;padding:12px;margin-top:12px}
-h2{margin:0 0 8px;font-size:15px}
+.trend .pxline{fill:none;stroke:#7d8aa0;stroke-width:1}
+.trend .tline{fill:none;stroke:var(--amber);stroke-width:1.5}
+.trend circle{fill:var(--amber)}
+.trend circle.bounce{fill:var(--bad)}
+section{background:var(--card);border:1px solid var(--line);border-radius:10px;padding:12px;margin-top:12px}
+h2{margin:0 0 8px;font-size:15px;color:var(--ink)}
 form{display:grid;grid-template-columns:repeat(3,1fr);gap:8px}
 label{font-size:12px;color:var(--muted);display:flex;flex-direction:column;gap:4px}
 .check{flex-direction:row;align-items:center;color:var(--ink);font-size:13px}
-input[type=number]{padding:6px 8px;border:1px solid var(--line);border-radius:8px;font:inherit;color:var(--ink)}
+input[type=number]{padding:6px 8px;border:1px solid var(--line);border-radius:8px;font:inherit;background:var(--inset);color:var(--ink)}
+input[type=checkbox]{accent-color:var(--ok)}
 .actions{grid-column:1/-1;display:flex;gap:8px}
-button{border:0;border-radius:8px;padding:8px 12px;font-weight:700;cursor:pointer}
-.save{background:var(--accent);color:#fff}
-.flat{background:var(--bad);color:#fff}
+button{border:1px solid transparent;border-radius:8px;padding:8px 12px;font:inherit;font-weight:700;cursor:pointer}
+.save{background:rgba(46,229,122,.14);color:var(--ok);border-color:rgba(46,229,122,.5);box-shadow:0 0 10px rgba(46,229,122,.35)}
+.flat{background:rgba(255,77,94,.14);color:var(--bad);border-color:rgba(255,77,94,.55);box-shadow:0 0 10px rgba(255,77,94,.4)}
 .hint,.msg{color:var(--muted);font-size:12px;margin:8px 0 0}
 table{width:100%;border-collapse:collapse;font-size:12px}
-th,td{text-align:left;padding:4px 6px;border-bottom:1px solid var(--line);white-space:nowrap}
+th,td{text-align:left;padding:4px 6px;border-bottom:1px solid var(--line);white-space:nowrap;color:var(--ink)}
+th{color:var(--muted)}
 td.wrap{white-space:normal}
-.pnl{font-weight:700;margin:0 0 8px}
+.pnl{font-weight:700;margin:0 0 8px;color:var(--ink)}
 @media(max-width:800px){.grid,form{grid-template-columns:1fr 1fr}.pill{margin-left:0}}
+@media(max-width:520px){.grid,form{grid-template-columns:1fr}.futures-price{font-size:22px}}
 </style>
 </head>
 <body>
@@ -104,19 +124,48 @@ function esc(value) {
 function num(value) {
   return value == null || value === "" || Number.isNaN(Number(value)) ? "—" : Number(value).toFixed(2);
 }
-function tone(value) {
+function thresholds(settings) {
+  const lo = settings && Number(settings.RSI_OVERSOLD);
+  const hi = settings && Number(settings.RSI_OVERBOUGHT);
+  return {
+    lo: lo != null && Number.isFinite(lo) ? lo : 30,
+    hi: hi != null && Number.isFinite(hi) ? hi : 70
+  };
+}
+function tone(value, th) {
   if (value == null || Number.isNaN(Number(value))) return "";
-  if (Number(value) >= 70) return "ob";
-  if (Number(value) <= 30) return "os";
+  if (Number(value) >= th.hi) return "ob";
+  if (Number(value) <= th.lo) return "os";
   return "";
 }
-function cardTone(rsi) {
+function cardTone(rsi, th) {
   const values = ["1", "3", "5"].map((key) => rsi[key]).filter((value) => value != null);
-  const overbought = values.some((value) => Number(value) >= 70);
-  const oversold = values.some((value) => Number(value) <= 30);
+  const overbought = values.some((value) => Number(value) >= th.hi);
+  const oversold = values.some((value) => Number(value) <= th.lo);
   if (overbought && !oversold) return "ob";
   if (oversold && !overbought) return "os";
   return "";
+}
+function tripleTtf(rsi, th) {
+  const values = ["1", "3", "5"].map((key) => rsi[key]);
+  if (values.some((value) => value == null || Number.isNaN(Number(value)))) return false;
+  const nums = values.map(Number);
+  return nums.every((value) => value <= th.lo) || nums.every((value) => value >= th.hi);
+}
+function confRow(done, label) {
+  return "<li class='conf-row" + (done ? " done" : "") + "'><span class='mark' aria-hidden='true'>" + (done ? "✓" : "○") + "</span><span>" + esc(label) + "</span></li>";
+}
+function confluenceMatrix(rsi, entry, th) {
+  const safe = entry || {};
+  const score = safe.score == null || Number.isNaN(Number(safe.score)) ? 0 : Number(safe.score);
+  const threshold = safe.threshold == null || Number.isNaN(Number(safe.threshold)) ? 3 : Number(safe.threshold);
+  const ready = score >= threshold;
+  return "<div class='matrix'><h3>Confluence Matrix</h3><ul>"
+    + confRow(tripleTtf(rsi, th), "Triple-TF RSI")
+    + confRow(!!safe.macd, "MACD Curl")
+    + confRow(!!safe.divergence, "RSI Divergence")
+    + confRow(!!safe.bounce, "Trend Bounce")
+    + "</ul><p class='conf-score" + (ready ? " ready" : "") + "'><span>Score</span><b>" + score + " / " + threshold + "</b></p></div>";
 }
 function trendChart(trend) {
   if (!trend) return "";
@@ -179,20 +228,22 @@ function render(state) {
   $("mode").textContent = "AUTO-TRADE: " + (state.auto_trade ? "ON" : "OFF") + " / PAPER (" + port + ")";
   $("mode").className = "pill" + (state.auto_trade ? " on" : "");
   fillForm(state.settings);
+  const th = thresholds(state.settings);
   $("cards").innerHTML = SYMBOLS.map((symbol) => {
     const row = (state.symbols && state.symbols[symbol]) || { rsi: {}, price: {}, bar: {}, signal: "" };
     const rsi = row.rsi || {};
     const cells = ["1", "3", "5"].map((key) => {
-      const cls = tone(rsi[key]);
+      const cls = tone(rsi[key], th);
       return "<div class='tf " + cls + "'><span>" + key + "m</span><b>" + num(rsi[key]) + "</b></div>";
     }).join("");
     const last = (row.price || {})["1"];
     const bar = (row.bar || {})["1"];
-    const when = bar && bar !== "—" ? " · " + esc(bar) : "";
+    const when = bar && bar !== "—" ? " <span class='price-bar'>· " + esc(bar) + "</span>" : "";
     const signal = row.signal ? "<p class='sig'>" + esc(row.signal) + "</p>" : "";
     const chart = trendChart(row.trendline);
     const entry = entryLabel(row.entry);
-    return "<article class='card " + cardTone(rsi) + "'><div class='sym'>" + symbol + "</div><p class='px'>CME " + ROOTS[symbol] + "</p><div class='tfs'>" + cells + "</div><p class='px'>Last " + num(last) + when + "</p>" + entry + chart + signal + "</article>";
+    const matrix = confluenceMatrix(rsi, row.entry, th);
+    return "<article class='card " + cardTone(rsi, th) + "'><div class='sym'>" + symbol + "</div><p class='root'>CME " + ROOTS[symbol] + "</p><p class='price-label'>LIVE FUTURES PRICE</p><p class='futures-price'>" + num(last) + when + "</p><div class='tfs'>" + cells + "</div>" + matrix + entry + chart + signal + "</article>";
   }).join("");
   const paper = state.paper || {};
   const pnl = paper.daily_pnl;
