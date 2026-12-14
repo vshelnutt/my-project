@@ -1,0 +1,34 @@
+{
+  "symbols": {
+    "SPY": {
+      "state": "IDLE",
+      "direction": null,
+      "armed_at": null,
+      "divergence": false,
+      "macd": false,
+      "bounce": false,
+      "rearm_block": false,
+      "blocked_direction": null
+    },
+    "QQQ": {
+      "state": "IDLE",
+      "direction": null,
+      "armed_at": null,
+      "divergence": false,
+      "macd": false,
+      "bounce": false,
+      "rearm_block": false,
+      "blocked_direction": null
+    },
+    "IWM": {
+      "state": "IDLE",
+      "direction": null,
+      "armed_at": null,
+      "divergence": false,
+      "macd": false,
+      "bounce": false,
+      "rearm_block": false,
+      "blocked_direction": null
+    }
+  }
+}
