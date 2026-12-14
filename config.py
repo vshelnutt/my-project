@@ -1,8 +1,8 @@
 """Scanner and paper-trading settings.
 
-Market data comes from the local IBKR Gateway on port 4001.
-Order routing is a separate, opt-in connection to the paper gateway on
-port 4002. Auto-trading stays off until ENABLE_AUTO_TRADE is changed.
+Market data and order routing share the local IBKR paper gateway on
+port 4002 over separate client IDs. Auto-trading stays off until
+ENABLE_AUTO_TRADE is changed.
 """
 
 import os
@@ -12,7 +12,7 @@ from dotenv import load_dotenv
 load_dotenv()
 
 IB_HOST = os.getenv("IB_HOST", "127.0.0.1")
-IB_DATA_PORT = int(os.getenv("IB_DATA_PORT", "4001"))
+IB_DATA_PORT = int(os.getenv("IB_DATA_PORT", "4002"))
 IB_DATA_CLIENT_ID = int(os.getenv("IB_DATA_CLIENT_ID", "1"))
 
 IB_PAPER_PORT = int(os.getenv("IB_PAPER_PORT", "4002"))
