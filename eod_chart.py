@@ -1,9 +1,14 @@
 """End-of-day chart and Discord recap for the HA-RSI paper session.
 
 Generates a dark-mode PNG (``reports/eod_YYYY-MM-DD.png``) with one
-candlestick panel per CME micro future (MES, MNQ, M2K), entry arrows,
-TP1/TP2/stop/runner exit markers with P&L tags, and a summary header
-(total trades, win rate, net P&L). The chart plus a text recap can be
+candlestick panel per CME micro future (MES, MNQ, M2K) plotted as
+2-minute candles over 08:30-15:15 CT. Trades are marked with small
+numbered entry triangles (``#1``, ``#2``, ...) dotted-linked to small
+exit dots (TP1/TP2/R/SL) — no floating text boxes over the candles —
+and every trade is listed in a Trade Ledger table at the bottom of
+the PNG. Symbols with no trades get a slim sparkline panel so traded
+symbols get taller panels. A summary header shows total trades, win
+rate, and net P&L. The chart plus a text recap can be
 posted to Discord through a webhook at the New York close
 (15:05 America/Chicago / 16:05 America/New_York), once per trading day.
 
@@ -891,7 +896,8 @@ def bars_from_ibkr_historical(
     """Download the requested session directly from IBKR (clientId 99).
 
     ``reqHistoricalData`` per root: ``1 D`` of ``1 min`` bars
-    (``useRTH=False``), falling back to ``5 mins`` bars when 1-minute
+    (``useRTH=False``, resampled to the plotted 2-minute candles),
+    falling back to ``2 mins`` then ``5 mins`` bars when 1-minute
     history comes back empty. ``local_symbols`` (root -> exact
     ``localSymbol`` from the fills) pins each request to the executed
     contract (e.g. MESZ6) instead of today's front month (e.g. MESH7
@@ -945,7 +951,7 @@ def bars_from_ibkr_historical(
                     log.warning("No IBKR front contract for %s (EOD bars)", root)
                     continue
                 rows: list[dict] = []
-                for bar_size in ("1 min", "5 mins"):
+                for bar_size in ("1 min", "2 mins", "5 mins"):
                     merged: dict[str, dict] = {}
                     for end_dt in ends:
                         bars = ib.reqHistoricalData(
@@ -1457,13 +1463,188 @@ def next_eod_post_time(now: datetime | None = None) -> datetime:
 
 # Plotted window: the active US session in CT. Overnight bars are dropped
 # so RTH fills the panel; the window expands (plus one candle) whenever a
-# trade entered or exited outside it. Candles are resampled to 5 minutes
-# so bodies are wide and readable instead of compressed 1-minute lines.
+# trade entered or exited outside it. Candles are resampled to 2 minutes
+# (~202 bars over 08:30-15:15 CT) so closely spaced entries get wider
+# horizontal separation than 5-minute candles allowed, without the
+# unreadable density of raw 1-minute bars. Trade detail that used to
+# live in floating text boxes over the candles now lives in the Trade
+# Ledger table at the bottom of the PNG; on the candles themselves
+# only small numbered entry badges and short exit-dot labels remain.
 CHART_WINDOW_START_CT = dt_time(8, 30)
 CHART_WINDOW_END_CT = dt_time(15, 15)
-CHART_CANDLE_MINUTES = 5
+CHART_CANDLE_MINUTES = 2
 _LABEL_LANES = (10, 20, 30, -14, -24)
 _LABEL_LANE_WIDTH = 10.0  # candles
+# Dynamic panel heights (GridSpec height ratios): a symbol that traded
+# gets a tall panel; a symbol with zero trades (e.g. MNQ on
+# 2026-12-15) is compressed to a slim sparkline banner.
+ACTIVE_PANEL_HEIGHT = 1.6
+INACTIVE_PANEL_HEIGHT = 0.45
+LEDGER_COLUMNS = ["#", "Symbol", "Side", "Entry (CT)", "Exit Legs", "Net PnL"]
+_EXIT_SHORT_LABELS = {
+    "TP1": "TP1",
+    "TP2": "TP2",
+    "STOP": "SL",
+    "SL": "SL",
+    "RUNNER": "R",
+    "TRAIL": "R",
+    "R": "R",
+    "FLATTEN": "FLT",
+}
+
+
+def _exit_short_label(kind) -> str:
+    """Tiny on-candle label for an exit dot: TP1, TP2, R, SL, ..."""
+    text = str(kind or "EXIT").upper().strip()
+    return _EXIT_SHORT_LABELS.get(text, text[:4] or "EXIT")
+
+
+def assign_trade_numbers(trades) -> list[dict]:
+    """Copies of ``trades`` sorted by entry time, each numbered from 1.
+
+    Numbering is global across symbols (chronological), so the ``#N``
+    badge on a candle and the ``#N`` row of the Trade Ledger always
+    refer to the same trade.
+    """
+    rows = [dict(row) for row in (trades or []) if isinstance(row, dict)]
+
+    def _key(item):
+        moment = item.get("entry_time")
+        moment = _to_ct(moment) if isinstance(moment, datetime) else None
+        return (moment is None, moment, str(item.get("symbol") or ""))
+
+    rows.sort(key=_key)
+    for index, row in enumerate(rows, start=1):
+        row["number"] = index
+    return rows
+
+
+def _format_price(value) -> str:
+    amount = _float_or_none(value)
+    return f"{amount:,.2f}" if amount is not None else "—"
+
+
+def _entry_ledger_text(trade: dict) -> str:
+    moment = trade.get("entry_time")
+    stamp = _to_ct(moment).strftime("%H:%M:%S") if isinstance(moment, datetime) else "—"
+    return f"{stamp} · {_compact_price(trade.get('entry_price'))}"
+
+
+def _compact_money(value) -> str:
+    amount = _float_or_none(value)
+    if amount is None:
+        return _money(0)
+    text = f"${amount:+.2f}"
+    return text[:-3] if text.endswith(".00") else text
+
+
+def _compact_price(value) -> str:
+    amount = _float_or_none(value)
+    if amount is None:
+        return "—"
+    return f"{amount:,.0f}" if float(amount).is_integer() else f"{amount:,.2f}"
+
+
+def _exit_legs_text(trade: dict) -> str:
+    """Compact exit-leg list for one ledger row (same short labels as
+    the on-candle dots), e.g. ``TP1×1 @ 7,013 (+$40) · R×1 @ ...``.
+    Compact forms keep multi-leg trades inside their table cell."""
+    legs = []
+    for exit_row in trade.get("exits") or []:
+        if not isinstance(exit_row, dict):
+            continue
+        kind = str(exit_row.get("type") or "EXIT").upper()
+        short = _exit_short_label(kind)
+        qty = exit_row.get("qty") or 0
+        part = f"{short}×{qty} " if qty else f"{short} "
+        part += f"@ {_compact_price(exit_row.get('price'))} ({_compact_money(exit_row.get('pnl'))})"
+        legs.append(part)
+    if legs:
+        return " · ".join(legs)
+    return "OPEN" if not trade.get("closed") else "—"
+
+
+def ledger_rows(trades) -> list[list[str]]:
+    """Trade Ledger rows (``#N`` chronological): symbol, side, entry
+    time & price, exit legs, and net P&L. Trades already carrying a
+    ``number`` (from :func:`assign_trade_numbers`) keep it."""
+    rows = []
+    for trade in assign_trade_numbers(trades):
+        number = trade.get("number")
+        label = str(trade.get("symbol") or "—")
+        root = str(trade.get("root") or "")
+        symbol = f"{label} ({root})" if root else label
+        direction = str(trade.get("direction") or "").upper()
+        if direction not in ("LONG", "SHORT"):
+            direction = "LONG" if str(trade.get("side") or "").upper() != "SELL" else "SHORT"
+        # Realized P&L once any leg has exited; OPEN only with no exits.
+        net_pnl = _money(trade.get("pnl")) if (trade.get("closed") or trade.get("exits")) else "OPEN"
+        rows.append(
+            [
+                f"#{number}",
+                symbol,
+                direction,
+                _entry_ledger_text(trade),
+                _exit_legs_text(trade),
+                net_pnl,
+            ]
+        )
+    return rows
+
+
+build_ledger_rows = ledger_rows
+_ledger_rows = ledger_rows
+
+
+def _panel_height_ratios(trades_or_counts, labels=None) -> list[float]:
+    """GridSpec height ratio per symbol panel.
+
+    Symbols with >0 trades get :data:`ACTIVE_PANEL_HEIGHT`; symbols
+    with 0 trades are compressed to :data:`INACTIVE_PANEL_HEIGHT`.
+    Accepts a trade list, a ``{label: count}`` mapping, or a plain
+    list of counts aligned with ``labels`` (default TRADE_SYMBOLS).
+    """
+    labels = list(labels or TRADE_SYMBOLS)
+    counts: dict[str, int] = {label: 0 for label in labels}
+    if isinstance(trades_or_counts, dict):
+        for label in labels:
+            counts[label] = int(trades_or_counts.get(label) or 0)
+    elif isinstance(trades_or_counts, (list, tuple)):
+        if trades_or_counts and all(
+            isinstance(item, (int, float)) for item in trades_or_counts
+        ):
+            for label, count in zip(labels, trades_or_counts):
+                counts[label] = int(count)
+        else:
+            for trade in trades_or_counts or []:
+                if isinstance(trade, dict) and trade.get("symbol") in counts:
+                    counts[trade["symbol"]] += 1
+    return [
+        ACTIVE_PANEL_HEIGHT if counts.get(label, 0) > 0 else INACTIVE_PANEL_HEIGHT
+        for label in labels
+    ]
+
+
+panel_height_ratios = _panel_height_ratios
+
+
+def _ledger_height_ratio(trade_count: int) -> float:
+    """GridSpec height ratio for the Trade Ledger, growing with rows."""
+    return round(min(0.55 + max(int(trade_count or 0), 0) * 0.12, 2.0), 3)
+
+
+def _label_lane_dy(used, x: float, lanes, width: float = 4.0, min_gap: float = 8.0) -> float:
+    """First tiny-label dy free near ``x`` (candles).
+
+    Used only for the small badge/exit-dot labels: a lane is free when
+    no already-placed label sits within ``width`` candles at a similar
+    dy. Keeps same-bar exit labels (TP1 + R + SL) from printing on top
+    of each other without bringing back floating text boxes.
+    """
+    for dy in lanes:
+        if all(abs(x - ux) >= width or abs(dy - udy) >= min_gap for ux, udy in used):
+            return dy
+    return lanes[-1]
 
 
 def _floor_to_candle(moment: datetime, minutes: int = CHART_CANDLE_MINUTES) -> datetime:
@@ -1521,6 +1702,8 @@ def _resample_bars(bars, minutes: int = CHART_CANDLE_MINUTES) -> list[dict]:
     return [buckets[key] for key in sorted(order)]
 
 
+# Legacy floating-label helpers kept for compatibility; the chart now
+# uses numbered badges + the Trade Ledger instead of staggered text.
 def _staggered_dy(used: list[tuple[float, float]], x: float, preferred: float) -> float:
     """First label dy whose lane is free near ``x`` (candles), else last lane."""
     candidates = [preferred] + [lane for lane in _LABEL_LANES if lane != preferred]
@@ -1589,6 +1772,7 @@ def generate_eod_chart(date=None, bars_by_symbol=None, trades=None, out_path=Non
 
     matplotlib.use("Agg")
     import matplotlib.pyplot as plt
+    import matplotlib.patheffects as pe
     from matplotlib.patches import Rectangle
 
     wanted = _parse_date(date)
@@ -1598,7 +1782,22 @@ def generate_eod_chart(date=None, bars_by_symbol=None, trades=None, out_path=Non
     target = Path(out_path) if out_path is not None else REPORTS_DIR / f"eod_{wanted.isoformat()}.png"
     target.parent.mkdir(parents=True, exist_ok=True)
 
-    fig, axes = plt.subplots(3, 1, figsize=(14, 10), sharex=False)
+    # Global chronological numbering (#1..#N) shared by the on-candle
+    # badges and the Trade Ledger rows at the bottom of the PNG.
+    numbered_trades = assign_trade_numbers(day_trades)
+    panel_ratios = _panel_height_ratios(numbered_trades)
+    ledger_ratio = _ledger_height_ratio(len(numbered_trades))
+    # Extra height so the ledger keeps readable rows on crowded days.
+    fig_height = 10.0 + max(0.0, ledger_ratio - 0.55) * 1.6
+    fig, axes = plt.subplots(
+        4,
+        1,
+        figsize=(14, fig_height),
+        sharex=False,
+        gridspec_kw={"height_ratios": [*panel_ratios, ledger_ratio]},
+    )
+    chart_axes = axes[:3]
+    ledger_ax = axes[3]
     fig.patch.set_facecolor("#0b0e14")
     header = (
         f"HAL RSI-3000 EOD — {wanted.isoformat()} (CT)   ·   "
@@ -1608,16 +1807,19 @@ def generate_eod_chart(date=None, bars_by_symbol=None, trades=None, out_path=Non
     )
     fig.suptitle(header, color="#eef2f8", fontsize=15, fontweight="bold", y=0.98)
 
-    for ax, label in zip(axes, TRADE_SYMBOLS):
+    for ax, label in zip(chart_axes, TRADE_SYMBOLS):
         root = SYMBOLS.get(label, "")
         all_bars = grouped.get(label) or []
-        symbol_trades = [row for row in day_trades if row["symbol"] == label]
+        symbol_trades = [row for row in numbered_trades if row["symbol"] == label]
+        is_active = len(symbol_trades) > 0
         symbol_pnl = round(sum(row["pnl"] for row in symbol_trades if row["closed"]), 2)
         # Zoom to the active session (expanding for out-of-window trades)
-        # and resample to readable 5-minute candles filling the panel.
+        # and resample to 2-minute candles filling the panel. A symbol
+        # with no trades renders as a slim sparkline (see panel_ratios).
         win_start, win_end = _chart_window(wanted, symbol_trades)
         bars = _resample_bars(
-            [bar for bar in all_bars if win_start <= bar["time"] < win_end]
+            [bar for bar in all_bars if win_start <= bar["time"] < win_end],
+            minutes=CHART_CANDLE_MINUTES,
         )
         ax.set_facecolor("#131722")
         ax.grid(True, color="#1e2536", linewidth=0.6, alpha=0.9)
@@ -1625,12 +1827,12 @@ def generate_eod_chart(date=None, bars_by_symbol=None, trades=None, out_path=Non
             f"{label} ({root})  ·  {len(bars)}×{CHART_CANDLE_MINUTES}m bars  ·  "
             f"{win_start:%H:%M}-{win_end:%H:%M} CT  ·  {len(symbol_trades)} trades  ·  PnL {_money(symbol_pnl)}",
             color="#eef2f8",
-            fontsize=12,
+            fontsize=12 if is_active else 10,
             loc="left",
         )
         for spine in ax.spines.values():
             spine.set_color("#1e2536")
-        ax.tick_params(colors="#8b96ab", labelsize=8)
+        ax.tick_params(colors="#8b96ab", labelsize=8 if is_active else 7)
 
         # Y range comes from the plotted window only (plus clamped marker
         # positions, which lie inside bar ranges by construction).
@@ -1651,26 +1853,17 @@ def generate_eod_chart(date=None, bars_by_symbol=None, trades=None, out_path=Non
                 )
             )
 
-        entry_xs = [_x_for_time(row["entry_time"], bars) for row in symbol_trades]
-        used_lanes: list[tuple[float, float]] = []
-        for trade_index, trade in enumerate(symbol_trades):
+        # Numbered badges only: a small entry triangle labelled #N
+        # (the Trade Ledger row with the same number carries the full
+        # times/prices/P&L), dotted-linked to small exit dots labelled
+        # TP1/TP2/R/SL. No text boxes over the candles, no level lines.
+        used_labels: list[tuple[float, float]] = []
+        for trade in symbol_trades:
             entry_y = _marker_y(trade["entry_price"], bars, trade["entry_time"], root, "ENTRY")
             prices.append(entry_y)
-            for level, color in (
-                (trade["entry_price"], "#5c6a82"),
-                (trade.get("tp1"), "#00e676"),
-                (trade.get("tp2"), "#00b248"),
-                (trade.get("stop"), "#ff3b5c"),
-            ):
-                if level:
-                    ax.axhline(float(level), color=color, linewidth=0.7, linestyle="--", alpha=0.35)
-            entry_x = entry_xs[trade_index]
+            entry_x = _x_for_time(trade["entry_time"], bars)
             is_long = trade["direction"] == "LONG"
-            crowded = any(
-                abs(entry_x - other_x) < 6.0
-                for j, other_x in enumerate(entry_xs)
-                if j != trade_index
-            )
+            badge = f"#{trade.get('number')}" if trade.get("number") else "#?"
             exits_to_plot = []
             for exit_row in trade["exits"]:
                 if not exit_row.get("price"):
@@ -1686,7 +1879,7 @@ def generate_eod_chart(date=None, bars_by_symbol=None, trades=None, out_path=Non
                     [entry_x, exit_x],
                     [entry_y, exit_y],
                     color=color,
-                    linewidth=0.9,
+                    linewidth=0.8,
                     linestyle=(0, (1, 2)),
                     alpha=0.55,
                     zorder=4,
@@ -1695,55 +1888,65 @@ def generate_eod_chart(date=None, bars_by_symbol=None, trades=None, out_path=Non
                 [entry_x],
                 [entry_y],
                 marker="^" if is_long else "v",
-                s=130,
+                s=75,
                 color="#00e676" if is_long else "#ff3b5c",
                 edgecolors="#0b0e14",
+                linewidths=0.7,
                 zorder=6,
             )
-            entry_dy = _staggered_dy(used_lanes, entry_x, 12 if is_long else -16)
-            used_lanes.append((entry_x, entry_dy))
+            badge_dy = _label_lane_dy(
+                used_labels, entry_x, (10, 19, 28, -15) if is_long else (-15, -24, 10)
+            )
+            used_labels.append((entry_x, badge_dy))
             ax.annotate(
-                _entry_label(is_long, crowded),
+                badge,
                 (entry_x, entry_y),
                 textcoords="offset points",
-                xytext=(0, entry_dy),
+                xytext=(0, badge_dy),
                 ha="center",
-                fontsize=10 if crowded else 8,
+                va="center",
+                fontsize=7.5,
                 fontweight="bold",
                 color="#00e676" if is_long else "#ff3b5c",
+                path_effects=[pe.withStroke(linewidth=2.5, foreground="#0b0e14")],
                 zorder=7,
             )
-            for kind, color, exit_x, exit_y, exit_row in exits_to_plot:
-                marker = "X" if kind == "STOP" else "D"
+            for leg_index, (kind, color, exit_x, exit_y, _exit_row) in enumerate(exits_to_plot):
+                is_stop = kind in ("STOP", "SL")
                 ax.scatter(
                     [exit_x],
                     [exit_y],
-                    marker=marker,
-                    s=90,
+                    marker="X" if is_stop else "o",
+                    s=60 if is_stop else 42,
                     color=color,
                     edgecolors="#0b0e14",
+                    linewidths=0.7,
                     zorder=6,
                 )
-                exit_dy = _staggered_dy(used_lanes, exit_x, 10)
-                used_lanes.append((exit_x, exit_dy))
                 near_right = exit_x > max(0, len(bars) - 12)
+                # Tiny dy lanes so same-bar exits (TP1 then RUNNER,
+                # journal + IBKR duplicates) do not print on top of
+                # each other. No bbox anywhere.
+                dy = _label_lane_dy(used_labels, exit_x, (7, 16, 25, -11, -20))
+                used_labels.append((exit_x, dy))
                 ax.annotate(
-                    f"{kind} {_money(exit_row.get('pnl'))}",
+                    _exit_short_label(kind),
                     (exit_x, exit_y),
                     textcoords="offset points",
-                    xytext=(-8, exit_dy) if near_right else (8, exit_dy),
+                    xytext=(-5, dy) if near_right else (5, dy),
                     ha="right" if near_right else "left",
                     va="center",
-                    fontsize=8,
+                    fontsize=6.5,
                     fontweight="bold",
                     color=color,
-                    bbox={"boxstyle": "round,pad=0.25", "facecolor": "#0b0e14", "edgecolor": color, "alpha": 0.85},
+                    path_effects=[pe.withStroke(linewidth=2.5, foreground="#0b0e14")],
                     zorder=7,
                 )
 
-        ax.set_xlabel(
-            f"CT ({win_start:%H:%M}–{win_end:%H:%M})", color="#8b96ab", fontsize=8
-        )
+        if is_active:
+            ax.set_xlabel(
+                f"CT ({win_start:%H:%M}–{win_end:%H:%M})", color="#8b96ab", fontsize=8
+            )
         if bars:
             ax.set_xlim(-1, len(bars))
             ticks = [
@@ -1763,6 +1966,62 @@ def generate_eod_chart(date=None, bars_by_symbol=None, trades=None, out_path=Non
             lo, hi = min(prices), max(prices)
             pad = max((hi - lo) * 0.08, 0.5)
             ax.set_ylim(lo - pad, hi + pad)
+
+    # Trade Ledger: every numbered trade (#1..#N) in one compact
+    # dark-mode table at the bottom of the PNG, so no detail has to
+    # float over the candles.
+    ledger_ax.set_facecolor("#131722")
+    ledger_ax.axis("off")
+    for spine in ledger_ax.spines.values():
+        spine.set_color("#1e2536")
+    rows = ledger_rows(numbered_trades)
+    ledger_ax.set_title(
+        f"Trade Ledger — {len(rows)} trade(s)  ·  badge #N on each candle matches row #N below",
+        color="#eef2f8",
+        fontsize=11,
+        fontweight="bold",
+        loc="left",
+        pad=10,
+    )
+    # Escape $ for matplotlib: unescaped pairs would be parsed as
+    # mathtext ($...$) and italicize/collapse spaces between exit legs.
+    table_data = [
+        [cell.replace("$", r"\$") for cell in row]
+        for row in (rows or [["—", "—", "—", "No trades on this date", "—", "—"]])
+    ]
+    table = ledger_ax.table(
+        cellText=table_data,
+        colLabels=LEDGER_COLUMNS,
+        loc="center",
+        cellLoc="left",
+        colWidths=[0.05, 0.12, 0.09, 0.20, 0.40, 0.14],
+        bbox=[0, 0, 1, 1],
+    )
+    table.auto_set_font_size(False)
+    table.set_fontsize(8.5)
+    for (row_idx, col_idx), cell in table.get_celld().items():
+        cell.set_edgecolor("#1e2536")
+        cell.set_linewidth(0.8)
+        if row_idx == 0:
+            cell.set_facecolor("#1e2536")
+            cell.set_text_props(color="#eef2f8", fontweight="bold")
+            continue
+        cell.set_facecolor("#0b0e14" if row_idx % 2 else "#131722")
+        cell.set_text_props(color="#c9d4e6")
+        trade_row = rows[row_idx - 1] if 0 < row_idx <= len(rows) else None
+        if trade_row:
+            if col_idx == 0:
+                cell.set_text_props(color="#eef2f8", fontweight="bold")
+            elif col_idx == 2:
+                cell.set_text_props(
+                    color="#00e676" if trade_row[2] == "LONG" else "#ff3b5c",
+                    fontweight="bold",
+                )
+            elif col_idx == 5:
+                if trade_row[5].startswith("$-"):
+                    cell.set_text_props(color="#ff3b5c", fontweight="bold")
+                elif trade_row[5].startswith("$+"):
+                    cell.set_text_props(color="#00e676", fontweight="bold")
 
     fig.tight_layout(rect=(0, 0, 1, 0.95))
     fig.savefig(target, dpi=150, facecolor=fig.get_facecolor())

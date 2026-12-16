@@ -12,6 +12,12 @@ fixed stop cancelled and a TRAIL (TRAIL_PCT of entry) placed on the
 runner. With order_qty < 3 there is no runner, so no trail is ever
 placed. A daily loss breach cancels those orders, flattens the strategy
 symbols, and stops new entries until the next ET date.
+
+Strict flat-before-reentry lock: no new entry is submitted while the
+target symbol (or, when max_concurrent_positions == 1, any symbol) has
+a non-zero live/internal position or any working order at IBKR. The
+per-symbol post-exit cooldown starts only when the final contract has
+closed and the live position is verified at 0.
 """
 
 from __future__ import annotations
@@ -334,6 +340,7 @@ def guardrail_decision(
     rth_open: bool = True,
     exit_cooldown_active: bool = False,
     exit_cooldown_kind: str | None = None,
+    flat_block_reason: str | None = None,
 ) -> tuple[bool, str]:
     """Deterministic allow/deny. The reason is stable and safe to log."""
     if symbol not in TRADE_SYMBOLS:
@@ -351,6 +358,8 @@ def guardrail_decision(
     if exit_cooldown_active:
         kind = exit_cooldown_kind or "exit"
         return False, f"cooldown active after {kind}"
+    if flat_block_reason:
+        return False, flat_block_reason
     if max_concurrent_positions is not None and int(concurrent_positions) >= int(max_concurrent_positions):
         return False, "max concurrent positions reached"
     if quantity < 1 or quantity > max_shares:
@@ -719,6 +728,9 @@ class PaperTrader:
         self._batch_pending.clear()
         actions: list[str] = []
         actions.extend(self._manage_scaled_exits(current))
+        # Start any deferred post-exit cooldown whose trade is now verified
+        # flat at IBKR (e.g. a flatten that filled between cycles).
+        self._reconcile_closed_trade_cooldowns(current)
         # Single best-signal arbitrator: correlated index signals in one cycle
         # collapse to the strongest HA-RSI extreme (top max_concurrent).
         alerts = select_best_signals(alerts, settings=active, max_concurrent=self._max_concurrent)
@@ -966,17 +978,27 @@ class PaperTrader:
     is_cooling_down = is_in_cooldown
 
     def _concurrent_open_count(self) -> int:
+        # Fail closed: an unverifiable live book counts as fully occupied so
+        # the concurrent cap can never wave an entry through on stale data.
         symbols: set[str] = set(self._batch_pending)
+        symbols.update(self._scaled_positions)
         try:
             symbols.update(symbol for symbol, qty in self._positions().items() if qty != 0)
         except Exception:
-            pass
+            return len(TRADE_SYMBOLS) + 1
+        try:
+            counts, unknown = self._working_order_counts()
+            symbols.update(symbol for symbol, count in counts.items() if count > 0)
+            if unknown:
+                return len(TRADE_SYMBOLS) + 1
+        except Exception:
+            return len(TRADE_SYMBOLS) + 1
         try:
             symbols.update(
                 symbol for symbol, count in self._pending_counts().items() if count > 0
             )
         except Exception:
-            pass
+            return len(TRADE_SYMBOLS) + 1
         return len(symbols)
 
     # --- Structured trade journal for the EOD report (best effort) ---
@@ -1064,10 +1086,34 @@ class PaperTrader:
         for item in reversed(self._trades):
             if item.get("symbol") == symbol and item.get("status") == "CLOSED":
                 if not item.get("_cooldown_recorded"):
+                    # The cooldown starts only when the final contract has
+                    # closed AND the live IBKR position is verified at 0.
+                    # TP1/TP2 partial fills never reach this branch (the
+                    # journal trade is still OPEN), and a journal that
+                    # closed early (e.g. a flatten order just placed) is
+                    # deferred here until IBKR confirms flat; the sweep in
+                    # process() retries it on a later cycle.
+                    if not self._symbol_is_flat_live(symbol):
+                        return
                     item["_cooldown_recorded"] = True
                     self._save_journal()
                     self.record_exit_cooldown(symbol, float(item.get("pnl") or 0), when)
                 return
+
+    def _reconcile_closed_trade_cooldowns(self, when=None) -> None:
+        """Start deferred cooldowns for journal-closed trades now verified flat."""
+        for symbol in TRADE_SYMBOLS:
+            if symbol in self._scaled_positions:
+                continue
+            if self._open_journal_trade(symbol) is not None:
+                continue
+            if any(
+                item.get("symbol") == symbol
+                and item.get("status") == "CLOSED"
+                and not item.get("_cooldown_recorded")
+                for item in self._trades
+            ):
+                self._finish_journal_trade(symbol, when)
 
     def _positions(self) -> dict[str, float]:
         assert self.ib is not None
@@ -1094,6 +1140,135 @@ class PaperTrader:
                 counts[symbol] += 1
         return counts
 
+    # --- Strict flat-before-reentry lock (live IBKR + internal state) ---
+
+    @staticmethod
+    def _order_is_working(trade) -> bool:
+        """True for an order that can still fill (not done/dead/fully filled)."""
+        try:
+            if trade.isDone():
+                return False
+        except Exception:
+            pass
+        status = getattr(getattr(trade, "orderStatus", None), "status", "") or ""
+        if status in _DEAD_ORDER or status == "Filled":
+            return False
+        try:
+            filled = float(getattr(getattr(trade, "orderStatus", None), "filled", 0) or 0)
+            qty = float(getattr(getattr(trade, "order", None), "totalQuantity", 0) or 0)
+        except (TypeError, ValueError):
+            return True
+        return not (qty > 0 and filled >= qty)
+
+    def _working_order_counts(self) -> tuple[dict[str, int], int]:
+        """Per-symbol working-order counts from live IBKR, plus unattributed.
+
+        Counts every working order (entries, TP1/TP2/stop/trail children,
+        flatten orders) attributed by contract via ``openTrades()``.
+        ``openOrders()`` is cross-checked for our own orders the trade list
+        has not caught up with yet; those count as unattributed blockers.
+        """
+        assert self.ib is not None
+        counts = {symbol: 0 for symbol in TRADE_SYMBOLS}
+        seen: set = set()
+        unknown = 0
+        for trade in list(self.ib.openTrades()):
+            if not self._order_is_working(trade):
+                continue
+            order_id = getattr(getattr(trade, "order", None), "orderId", None)
+            if order_id:
+                seen.add(order_id)
+            try:
+                symbol = display_name(trade.contract.symbol)
+            except Exception:
+                symbol = None
+            if symbol in counts:
+                counts[symbol] += 1
+            else:
+                unknown += 1
+        open_orders = getattr(self.ib, "openOrders", None)
+        if callable(open_orders):
+            for order in list(open_orders()):
+                order_id = getattr(order, "orderId", None)
+                if order_id and order_id in seen:
+                    continue
+                if getattr(order, "orderRef", None) == ORDER_REF:
+                    unknown += 1
+                    if order_id:
+                        seen.add(order_id)
+        return counts, unknown
+
+    def _symbol_is_flat_live(self, symbol: str) -> bool:
+        """True only when IBKR is connected and shows no position on ``symbol``."""
+        if self.ib is None:
+            return False
+        try:
+            if not self.ib.isConnected():
+                return False
+            return self._positions().get(symbol, 0.0) == 0
+        except Exception:
+            return False
+
+    def _entry_flat_block(self, symbol: str) -> str | None:
+        """Strict flat-before-reentry reason for ``symbol``, or None when flat.
+
+        Blocks when the target symbol has any non-zero live position (even
+        1 runner contract left after TP1/TP2), any internal scaled state,
+        or any working order at IBKR. With max_concurrent_positions == 1
+        the same checks apply across ALL symbols. Fails closed: any live
+        state that cannot be verified blocks the entry.
+        """
+        unverified = "flat-before-entry: live IBKR state unverified"
+        if self.ib is None:
+            return unverified
+        try:
+            if not self.ib.isConnected():
+                return unverified
+        except Exception:
+            return unverified
+        try:
+            positions = self._positions()
+        except Exception:
+            log.warning("Flat-before-entry position check failed", exc_info=True)
+            return unverified
+        try:
+            working, unknown_working = self._working_order_counts()
+        except Exception:
+            log.warning("Flat-before-entry working-order check failed", exc_info=True)
+            return unverified
+        internal = set(self._scaled_positions)
+        qty = positions.get(symbol, 0.0)
+        if qty != 0:
+            return f"flat-before-entry: {symbol} position {qty:g} still open"
+        if symbol in internal:
+            return f"flat-before-entry: {symbol} trade still active internally"
+        if working.get(symbol, 0) > 0:
+            return f"flat-before-entry: {symbol} has {working[symbol]} working order(s)"
+        try:
+            max_concurrent = int(self._max_concurrent or 0)
+        except (TypeError, ValueError):
+            max_concurrent = 0
+        if max_concurrent == 1:
+            blockers: list[str] = []
+            for other, other_qty in sorted(positions.items()):
+                if other != symbol and other_qty != 0:
+                    blockers.append(f"{other} position {other_qty:g}")
+            for other in sorted(internal):
+                if other != symbol:
+                    blockers.append(f"{other} internal trade")
+            for other, count in sorted(working.items()):
+                if other != symbol and count > 0:
+                    blockers.append(f"{other} {count} working order(s)")
+            if unknown_working:
+                blockers.append(f"{unknown_working} unattributed working order(s)")
+            if blockers:
+                return (
+                    "flat-before-entry: "
+                    + ", ".join(blockers)
+                    + " still open (max concurrent 1)"
+                )
+        return None
+
     def _consider(self, symbol: str, side: str, alert: dict, now: datetime, pnl: float | None) -> str | None:
         reference = alert.get("reference_price")
         root = SYMBOLS.get(symbol, "")
@@ -1109,8 +1284,19 @@ class PaperTrader:
         else:
             prices = None
         fresh = signal_is_fresh(alert.get("bar_time"), 1, now, MAX_SIGNAL_AGE_SECONDS)
-        position_qty = self._positions().get(symbol, 0.0)
-        pending = self._pending_counts().get(symbol, 0)
+        # Strict flat-before-reentry: verified against live IBKR positions,
+        # ALL working orders, and internal scaled state. Unverifiable live
+        # state fails closed (the position/pending reads below then only
+        # feed the legacy slot math; the flat reason dominates).
+        flat_block = self._entry_flat_block(symbol)
+        try:
+            position_qty = self._positions().get(symbol, 0.0)
+        except Exception:
+            position_qty = 0.0
+        try:
+            pending = self._pending_counts().get(symbol, 0)
+        except Exception:
+            pending = 0
         if symbol in self._batch_pending:
             pending += 1
         try:
@@ -1139,6 +1325,7 @@ class PaperTrader:
             rth_open=in_entry_window(now, self._rth_start or None, self._rth_end or None),
             exit_cooldown_active=exit_remaining > 0,
             exit_cooldown_kind=self.cooldown_kind(symbol),
+            flat_block_reason=flat_block,
         )
         if not allowed and exit_remaining > 0 and reason.startswith("cooldown active after"):
             reason = f"cooldown active after {self.cooldown_kind(symbol) or 'exit'} ({exit_remaining / 60:.1f} min left)"
@@ -1161,6 +1348,13 @@ class PaperTrader:
         now: datetime,
     ) -> str:
         assert self.ib is not None
+        # Defense in depth: _consider already enforces this via the
+        # guardrails, but no caller may submit an entry bracket while a
+        # position, internal trade, or working order is still open.
+        block = self._entry_flat_block(symbol)
+        if block:
+            log.info("Skip %s %s: %s", symbol, side, block)
+            return f"skip {symbol} {side}: {block}"
         if len(prices) == 4:
             limit, tp1, tp2, stop = prices
         else:  # legacy 3-tuple: single TP at full target

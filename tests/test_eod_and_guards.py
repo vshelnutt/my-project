@@ -490,7 +490,10 @@ class ChartTests(unittest.TestCase):
         self.assertEqual(start.hour, 8)
         self.assertGreaterEqual(end.hour, 16)
 
-    def test_resample_bars_to_five_minutes(self):
+    def test_resample_bars_to_two_minutes(self):
+        # Default chart candles are 2 minutes (~202 bars over the
+        # 08:30-15:15 CT window) so crowded entries separate better.
+        self.assertEqual(eod_chart.CHART_CANDLE_MINUTES, 2)
         base = datetime(2026, 12, 14, 9, 0, tzinfo=CT)
         bars = [
             {
@@ -501,14 +504,18 @@ class ChartTests(unittest.TestCase):
             for i in range(12)
         ]
         rows = eod_chart._resample_bars(bars)
-        self.assertEqual(len(rows), 3)
+        self.assertEqual(len(rows), 6)
         self.assertEqual(rows[0]["time"].isoformat(), "2026-12-14T09:00:00-06:00")
         self.assertEqual(
             (rows[0]["open"], rows[0]["high"], rows[0]["low"], rows[0]["close"]),
-            (6000.0, 6006.0, 5999.0, 6005.0),
+            (6000.0, 6003.0, 5999.0, 6002.0),
         )
-        self.assertEqual(rows[1]["time"].minute, 5)
-        self.assertEqual(rows[2]["close"], 6012.0)
+        self.assertEqual(rows[1]["time"].minute, 2)
+        self.assertEqual(rows[5]["close"], 6012.0)
+        # Explicit 5-minute resampling still works for callers that ask.
+        rows5 = eod_chart._resample_bars(bars, minutes=5)
+        self.assertEqual(len(rows5), 3)
+        self.assertEqual(rows5[1]["time"].minute, 5)
 
     def test_staggered_labels_and_compact_entry(self):
         used = []
@@ -524,7 +531,7 @@ class ChartTests(unittest.TestCase):
 
     def test_chart_zoom_renders_rth_window_only(self):
         # Overnight + RTH 1m bars: only the 08:30-15:15 CT window plots,
-        # resampled to 5m candles (81 buckets for a full window).
+        # resampled to 2m candles (~202 buckets for a full window).
         with tempfile.TemporaryDirectory() as tmp:
             out = Path(tmp) / "eod_2026-12-14.png"
             base = datetime(2026, 12, 14, 0, 0, tzinfo=CT)
@@ -553,6 +560,116 @@ class ChartTests(unittest.TestCase):
         self.assertEqual(eod_chart._clamp_to_bar(5950.0, bar), 6000.0)
         self.assertEqual(eod_chart._clamp_to_bar(6050.0, bar), 6010.0)
         self.assertEqual(eod_chart._clamp_to_bar(5950.0, None), 5950.0)
+
+    def test_exit_short_labels_for_dots(self):
+        self.assertEqual(eod_chart._exit_short_label("TP1"), "TP1")
+        self.assertEqual(eod_chart._exit_short_label("TP2"), "TP2")
+        self.assertEqual(eod_chart._exit_short_label("STOP"), "SL")
+        self.assertEqual(eod_chart._exit_short_label("RUNNER"), "R")
+        self.assertEqual(eod_chart._exit_short_label("TRAIL"), "R")
+        self.assertEqual(eod_chart._exit_short_label("FLATTEN"), "FLT")
+
+    def test_label_lane_dy_separates_same_bar_labels(self):
+        lanes = (7, 16, 25, -11, -20)
+        used = []
+        first = eod_chart._label_lane_dy(used, 40.0, lanes)
+        used.append((40.0, first))
+        second = eod_chart._label_lane_dy(used, 40.5, lanes)
+        used.append((40.5, second))
+        self.assertNotEqual(first, second)
+        self.assertGreaterEqual(abs(first - second), 8.0)
+        # Far away labels reuse the first lane.
+        self.assertEqual(eod_chart._label_lane_dy(used, 90.0, lanes), first)
+
+    def test_panel_height_ratios_compress_zero_trade_symbols(self):
+        trades = normalize_trades([
+            _trade("SPY", "BUY", 6000, [], entry_time="2026-12-14T15:02:00-05:00"),
+            _trade("SPY", "BUY", 6010, [], entry_time="2026-12-14T16:02:00-05:00"),
+            _trade("IWM", "BUY", 2500, [], entry_time="2026-12-14T15:32:00-05:00"),
+        ])
+        # TRADE_SYMBOLS order is SPY, QQQ, IWM: QQQ has 0 trades (slim).
+        self.assertEqual(
+            eod_chart._panel_height_ratios(trades),
+            [eod_chart.ACTIVE_PANEL_HEIGHT, eod_chart.INACTIVE_PANEL_HEIGHT, eod_chart.ACTIVE_PANEL_HEIGHT],
+        )
+        self.assertGreater(eod_chart.ACTIVE_PANEL_HEIGHT, eod_chart.INACTIVE_PANEL_HEIGHT)
+        self.assertEqual(
+            eod_chart._panel_height_ratios({"SPY": 0, "QQQ": 2, "IWM": 0})[1],
+            eod_chart.ACTIVE_PANEL_HEIGHT,
+        )
+        self.assertEqual(
+            eod_chart._panel_height_ratios([]),
+            [eod_chart.INACTIVE_PANEL_HEIGHT] * 3,
+        )
+        self.assertGreater(eod_chart._ledger_height_ratio(9), eod_chart._ledger_height_ratio(1))
+
+    def test_trade_numbers_and_ledger_rows(self):
+        trades = normalize_trades([
+            _trade("SPY", "BUY", 6984.25, [
+                {"type": "TP1", "price": 6992.25, "qty": 1, "time": "2026-12-15T10:11:42-05:00"},
+                {"type": "RUNNER", "price": 7000.0, "qty": 1, "time": "2026-12-15T10:20:00-05:00"},
+                {"type": "STOP", "price": 6975.0, "qty": 1, "time": "2026-12-15T10:22:00-05:00"},
+            ], entry_time="2026-12-15T10:05:33-05:00"),
+            _trade("IWM", "SELL", 2611.0, [
+                {"type": "STOP", "price": 2600.0, "qty": 3, "time": "2026-12-15T09:40:00-05:00"},
+            ], entry_time="2026-12-15T09:31:00-05:00"),
+            _trade("QQQ", "BUY", 20000, [], entry_time="2026-12-15T11:00:00-05:00"),
+        ])
+        numbered = eod_chart.assign_trade_numbers(trades)
+        self.assertEqual(
+            [(row["number"], row["symbol"]) for row in numbered],
+            [(1, "IWM"), (2, "SPY"), (3, "QQQ")],
+        )
+        rows = eod_chart.ledger_rows(trades)
+        self.assertEqual([row[0] for row in rows], ["#1", "#2", "#3"])
+        self.assertEqual(rows[0][1], "IWM (M2K)")
+        self.assertEqual(rows[0][2], "SHORT")
+        self.assertEqual(rows[0][3], "08:31:00 · 2,611")
+        # SHORT 2611 -> 2600 stop-cover is a $165 win (M2K x$5 x3).
+        self.assertEqual(rows[0][4], "SL×3 @ 2,600 ($+165)")
+        self.assertEqual(rows[0][5], "$+165.00")
+        self.assertEqual(rows[1][2], "LONG")
+        self.assertIn("TP1×1 @ 6,992.25 ($+40)", rows[1][4])
+        self.assertIn("R×1 @ 7,000 ($+78.75)", rows[1][4])
+        self.assertIn("SL×1 @ 6,975 ($-46.25)", rows[1][4])
+        # Open trade with no exits reads OPEN in both legs and net P&L.
+        self.assertEqual(rows[2][4:], ["OPEN", "OPEN"])
+        self.assertEqual(eod_chart.LEDGER_COLUMNS, ["#", "Symbol", "Side", "Entry (CT)", "Exit Legs", "Net PnL"])
+
+    def test_chart_renders_numbered_badges_and_ledger_on_crowded_day(self):
+        # Closely spaced entries + a zero-trade symbol: the PNG must
+        # still render (2m candles, slim QQQ panel, ledger table).
+        with tempfile.TemporaryDirectory() as tmp:
+            out = Path(tmp) / "eod_2026-12-15.png"
+            base = datetime(2026, 12, 15, 8, 30, tzinfo=CT)
+            bars = [
+                {
+                    "date": base + timedelta(minutes=i),
+                    "open": 7000.0 + i, "high": 7002.0 + i,
+                    "low": 6999.0 + i, "close": 7001.0 + i,
+                }
+                for i in range(405)
+            ]
+            trades = [
+                _trade("SPY", "BUY", 7090.0, [
+                    {"type": "TP1", "price": 7098.0, "qty": 1, "time": "2026-12-15T09:48:00-06:00"},
+                ], entry_time="2026-12-15T09:31:00-06:00"),
+                _trade("SPY", "BUY", 7095.0, [
+                    {"type": "STOP", "price": 7086.0, "qty": 3, "time": "2026-12-15T09:52:00-06:00"},
+                ], entry_time="2026-12-15T09:33:00-06:00"),
+                _trade("SPY", "BUY", 7100.0, [
+                    {"type": "TP2", "price": 7116.0, "qty": 1, "time": "2026-12-15T10:02:00-06:00"},
+                    {"type": "TRAIL", "price": 7110.0, "qty": 1, "time": "2026-12-15T10:10:00-06:00"},
+                ], entry_time="2026-12-15T09:35:00-06:00"),
+            ]
+            path = generate_eod_chart(
+                "2026-12-15",
+                bars_by_symbol={"SPY": bars, "QQQ": bars, "IWM": bars},
+                trades=trades, out_path=out,
+            )
+            self.assertTrue(path.is_file())
+            self.assertGreater(path.stat().st_size, 10_000)
+            self.assertEqual(path.read_bytes()[:4], b"\x89PNG")
 
 
 class GenerateAndPostTests(unittest.TestCase):

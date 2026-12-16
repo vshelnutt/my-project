@@ -97,6 +97,17 @@ class GuardrailTests(unittest.TestCase):
         self.assertFalse(_decision(quantity=MAX_SHARES_PER_TRADE + 1)[0])
         self.assertFalse(_decision(symbol="XYZ")[0])
 
+    def test_flat_before_entry_blocks_runner_and_working_exits(self):
+        # Even 1 remaining runner contract blocks a new entry on the symbol.
+        self.assertFalse(_decision(position_qty=1.0)[0])
+        allowed, reason = _decision(flat_block_reason="flat-before-entry: SPY position 1 still open")
+        self.assertFalse(allowed)
+        self.assertIn("flat-before-entry", reason)
+        allowed, reason = _decision(flat_block_reason="flat-before-entry: QQQ 2 working order(s)")
+        self.assertFalse(allowed)
+        self.assertIn("flat-before-entry", reason)
+        self.assertTrue(_decision(flat_block_reason=None)[0])
+
     def test_loss_limit_ignores_missing_pnl(self):
         self.assertFalse(loss_limit_breached(None, 500))
         self.assertFalse(loss_limit_breached(float("nan"), 500))
@@ -276,7 +287,8 @@ class ScaledExitTests(unittest.TestCase):
                 self.trades = []
                 self.cancelled = []
                 self._next = 1
-                self.qty = 3.0
+                # Flat before the entry fills; tests raise this to simulate fills.
+                self.qty = 0.0
 
             def isConnected(self):
                 return True
@@ -306,6 +318,9 @@ class ScaledExitTests(unittest.TestCase):
 
             def openTrades(self):
                 return [t for t in self.trades if not t.isDone()]
+
+            def openOrders(self):
+                return [t.order for t in self.openTrades()]
 
             def positions(self):
                 return [_Pos(self.qty)] if self.qty else []
@@ -371,6 +386,7 @@ class ScaledExitTests(unittest.TestCase):
                 self.assertLogs("scanner.trader", level="INFO") as logs:
             line = trader._submit_bracket("SPY", "BUY", (6000.50, 6006.00, 6012.00, 5994.00), now)
         self.assertTrue(any("localSymbol=MESZ6" in entry for entry in logs.output))
+        fake.qty = 3.0  # entry filled
         self.assertEqual(trader._scaled_positions["SPY"]["local_symbol"], "MESZ6")
         self.assertIn("tp1=6006.0", line)
         self.assertIn("tp2=6012.0", line)
@@ -439,6 +455,7 @@ class ScaledExitTests(unittest.TestCase):
         now = datetime(2026, 12, 10, 10, 0, tzinfo=ET)
         with patch("trader.front_contract", return_value=contract):
             trader._submit_bracket("SPY", "BUY", (6000.50, 6006.00, 6012.00, 5994.00), now)
+        fake.qty = 2.0  # entry filled
         state = trader._scaled_positions["SPY"]
         self.assertEqual(state["quantity"], 2)
         self.assertEqual((state["tp1_qty"], state["tp2_qty"], state["runner_qty"]), (1, 1, 0))
@@ -464,6 +481,171 @@ class ScaledExitTests(unittest.TestCase):
         self.assertFalse(state["trailing_active"])
         self.assertIsNone(state["trailing_order"])
         self.assertIn(state["stop_order"], fake.cancelled)
+
+    # --- Strict flat-before-reentry lock ---
+
+    def _fresh_alert(self, moment, symbol="SPY", direction="LONG", reference=6000.0):
+        return {
+            "symbol": symbol,
+            "direction": direction,
+            "score": 3,
+            "reference_price": reference,
+            "bar_time": pd.Timestamp(moment - pd.Timedelta(seconds=20)),
+        }
+
+    def test_runner_blocks_reentry_until_flat_and_cooldown_expires(self):
+        from datetime import timedelta
+
+        trader, fake, contract, patch = self._fake_trader()
+        trader._max_concurrent = 1
+        base = datetime(2026, 12, 10, 10, 0, tzinfo=ET)  # 09:00 CT, inside RTH window
+        with patch("trader.front_contract", return_value=contract):
+            trader._submit_bracket("SPY", "BUY", (6000.50, 6006.00, 6012.00, 5994.00), base)
+        fake.qty = 3.0
+        state = trader._scaled_positions["SPY"]
+        state["parent_trade"].orderStatus.status = "Filled"
+        state["parent_trade"].orderStatus.filled = 3.0
+
+        # TP1 fills: 2 contracts remain. No cooldown may start yet, and a
+        # fresh same-symbol signal is blocked by the flat-before-entry lock.
+        state["tp1_trade"].orderStatus.status = "Filled"
+        state["tp1_trade"].orderStatus.filled = 1.0
+        fake.qty = 2.0
+        trader._manage_scaled_exits(base + timedelta(minutes=2))
+        self.assertFalse(trader.is_in_cooldown("SPY", base + timedelta(minutes=2)))
+        trades_before = len(fake.trades)
+        line = trader._consider("SPY", "BUY", self._fresh_alert(base + timedelta(minutes=2)), base + timedelta(minutes=2), 0.0)
+        self.assertIn("flat-before-entry", line)
+        self.assertEqual(len(fake.trades), trades_before)
+
+        # TP2 fills: 1 runner remains under the trailing stop. Still no
+        # cooldown, still no re-entry on SPY -- and globally (max concurrent
+        # 1) a QQQ signal is blocked too while the runner is open.
+        state["tp2_trade"].orderStatus.status = "Filled"
+        state["tp2_trade"].orderStatus.filled = 1.0
+        fake.qty = 1.0
+        trader._manage_scaled_exits(base + timedelta(minutes=4))
+        self.assertTrue(state["trailing_active"])
+        self.assertFalse(trader.is_in_cooldown("SPY", base + timedelta(minutes=4)))
+        line = trader._consider("SPY", "BUY", self._fresh_alert(base + timedelta(minutes=4)), base + timedelta(minutes=4), 0.0)
+        self.assertIn("flat-before-entry", line)
+        line = trader._consider(
+            "QQQ", "SELL",
+            self._fresh_alert(base + timedelta(minutes=4), symbol="QQQ", direction="SHORT", reference=20000.0),
+            base + timedelta(minutes=4), 0.0,
+        )
+        self.assertIn("flat-before-entry", line)
+        self.assertEqual(len(fake.trades), trades_before + 1)  # only the TRAIL was placed
+
+        # Runner exits flat: ONLY NOW does the post-exit cooldown start
+        # (net win here -> 5 minutes). Re-entry is blocked during it, then
+        # permitted once it expires and the book is flat with no working orders.
+        trail = state["trailing_trade"]
+        trail.orderStatus.status = "Filled"
+        trail.orderStatus.filled = 1.0
+        fake.qty = 0.0
+        exit_at = base + timedelta(minutes=6)
+        trader._manage_scaled_exits(exit_at)
+        self.assertEqual(trader.cooldown_kind("SPY"), "win")
+        self.assertTrue(trader.is_in_cooldown("SPY", exit_at + timedelta(minutes=4)))
+        line = trader._consider("SPY", "BUY", self._fresh_alert(exit_at + timedelta(minutes=4)), exit_at + timedelta(minutes=4), 0.0)
+        self.assertIn("cooldown active after win", line)
+        with patch("trader.front_contract", return_value=contract):
+            line = trader._consider("SPY", "BUY", self._fresh_alert(exit_at + timedelta(minutes=6)), exit_at + timedelta(minutes=6), 0.0)
+        self.assertTrue(line.startswith("submitted BUY SPY"), line)
+
+    def test_working_exit_orders_block_entry_when_flat(self):
+        # After a restart the in-memory bracket is gone, but live IBKR still
+        # shows working TP/stop orders: entry must stay blocked (fail strict
+        # on live state, not just internal state).
+        trader, fake, contract, patch = self._fake_trader()
+        base = datetime(2026, 12, 10, 10, 0, tzinfo=ET)
+        with patch("trader.front_contract", return_value=contract):
+            trader._submit_bracket("SPY", "BUY", (6000.50, 6006.00, 6012.00, 5994.00), base)
+        trader._scaled_positions.clear()  # simulate restart losing local state
+        fake.qty = 0.0  # position flat, child exit orders still working
+        trades_before = len(fake.trades)
+        line = trader._consider("SPY", "BUY", self._fresh_alert(base), base, 0.0)
+        self.assertIn("flat-before-entry", line)
+        self.assertEqual(len(fake.trades), trades_before)
+
+    def test_submit_bracket_itself_refuses_when_runner_open(self):
+        # Defense in depth: even a direct _submit_bracket call (bypassing
+        # _consider/guardrail_decision) must refuse while a runner is open.
+        from datetime import timedelta
+
+        trader, fake, contract, patch = self._fake_trader()
+        base = datetime(2026, 12, 10, 10, 0, tzinfo=ET)
+        with patch("trader.front_contract", return_value=contract):
+            trader._submit_bracket("SPY", "BUY", (6000.50, 6006.00, 6012.00, 5994.00), base)
+        fake.qty = 1.0  # 1 runner contract remains
+        trades_before = len(fake.trades)
+        with patch("trader.front_contract", return_value=contract):
+            line = trader._submit_bracket("SPY", "BUY", (6000.50, 6006.00, 6012.00, 5994.00), base + timedelta(minutes=1))
+        self.assertIn("flat-before-entry", line)
+        self.assertEqual(len(fake.trades), trades_before)
+
+    def test_unverifiable_live_state_fails_closed(self):
+        # If IBKR positions cannot be read, the entry is blocked rather
+        # than waved through on internal state alone.
+        trader, fake, contract, patch = self._fake_trader()
+        base = datetime(2026, 12, 10, 10, 0, tzinfo=ET)
+
+        def _boom():
+            raise RuntimeError("gateway hiccup")
+
+        fake.positions = _boom
+        line = trader._consider("SPY", "BUY", self._fresh_alert(base), base, 0.0)
+        self.assertIn("flat-before-entry: live IBKR state unverified", line)
+        self.assertEqual(fake.trades, [])
+
+    def test_max_concurrent_two_allows_other_symbol_while_runner_open(self):
+        # The global leg of the lock only applies at max_concurrent == 1;
+        # with a cap of 2 a runner on SPY blocks SPY but not QQQ.
+        from datetime import timedelta
+
+        trader, fake, contract, patch = self._fake_trader()
+        trader._max_concurrent = 2
+        base = datetime(2026, 12, 10, 10, 0, tzinfo=ET)
+        with patch("trader.front_contract", return_value=contract):
+            trader._submit_bracket("SPY", "BUY", (6000.50, 6006.00, 6012.00, 5994.00), base)
+        fake.qty = 1.0  # runner remains after TP1+TP2
+        state = trader._scaled_positions["SPY"]
+        state["parent_trade"].orderStatus.status = "Filled"
+        state["parent_trade"].orderStatus.filled = 3.0
+        state["tp1_trade"].orderStatus.status = "Filled"
+        state["tp1_trade"].orderStatus.filled = 1.0
+        state["tp2_trade"].orderStatus.status = "Filled"
+        state["tp2_trade"].orderStatus.filled = 1.0
+        trader._manage_scaled_exits(base + timedelta(minutes=4))
+        self.assertTrue(state["trailing_active"])
+        with patch("trader.front_contract", return_value=contract):
+            line = trader._consider(
+                "QQQ", "SELL",
+                self._fresh_alert(base + timedelta(minutes=4), symbol="QQQ", direction="SHORT", reference=20000.0),
+                base + timedelta(minutes=4), 0.0,
+            )
+        self.assertTrue(line.startswith("submitted SELL QQQ"), line)
+
+    def test_cooldown_deferred_until_live_position_zero(self):
+        # Journal says the trade closed, but IBKR still shows the runner:
+        # the cooldown must not start until the live position reaches 0.
+        from datetime import timedelta
+
+        trader, fake, contract, _patch = self._fake_trader()
+        base = datetime(2026, 12, 10, 10, 0, tzinfo=ET)
+        trader._record_open_trade("SPY", "BUY", (6000.50, 6006.00, 6012.00, 5994.00), contract, base)
+        trader._record_journal_exit("SPY", "TP1", 6006.00, 1, base + timedelta(minutes=2))
+        closed = trader._record_journal_exit("SPY", "STOP", 5994.00, 2, base + timedelta(minutes=4))
+        self.assertIsNotNone(closed)
+        fake.qty = 1.0  # runner still open at IBKR despite journal close
+        trader._finish_journal_trade("SPY", base + timedelta(minutes=4))
+        self.assertIsNone(trader.cooldown_kind("SPY"))
+        self.assertFalse(trader._trades[-1].get("_cooldown_recorded"))
+        fake.qty = 0.0
+        trader._finish_journal_trade("SPY", base + timedelta(minutes=5))
+        self.assertEqual(trader.cooldown_kind("SPY"), "loss")
+        self.assertTrue(trader._trades[-1].get("_cooldown_recorded"))
 
 
 if __name__ == "__main__":
