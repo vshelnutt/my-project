@@ -98,29 +98,56 @@ class SettingsTests(unittest.TestCase):
                 "RSI_OVERBOUGHT": 75,
                 "UNUSED_FLAG": True,
                 "ENABLE_AUTO_TRADE": False,
-                "MAX_SHARES_PER_TRADE": 4,
+                "MAX_SHARES_PER_TRADE": 3,
                 "STOP_LOSS_PCT": 0.25,
                 "TAKE_PROFIT_PCT": 0.5,
                 "MAX_DAILY_LOSS": 250,
             },
             self.path,
         )
-        self.assertEqual(load_settings(self.path)["MAX_SHARES_PER_TRADE"], 4)
+        self.assertEqual(load_settings(self.path)["MAX_SHARES_PER_TRADE"], 3)
         self.assertNotIn("UNUSED_FLAG", saved)
         self.assertFalse(saved["ENABLE_AUTO_TRADE"])
         with self.assertRaises(ValueError):
             validate_settings({**saved, "RSI_OVERSOLD": 80, "RSI_OVERBOUGHT": 70})
 
     def test_lowercase_aliases_drive_canonical_values(self):
+        # order_qty is locked to exactly 3: a coerced 2 comes back as 3.
         loaded = coerce_settings({"order_qty": 2, "stop_pct": 0.12, "target_pct": 0.24, "trail_pct": 0.10})
-        self.assertEqual(loaded["MAX_SHARES_PER_TRADE"], 2)
+        self.assertEqual(loaded["MAX_SHARES_PER_TRADE"], 3)
+        self.assertEqual(loaded["order_qty"], 3)
         self.assertEqual(loaded["STOP_LOSS_PCT"], 0.12)
         self.assertEqual(loaded["TAKE_PROFIT_PCT"], 0.24)
         self.assertEqual(loaded["TRAIL_PCT"], 0.10)
-        saved = save_settings({"order_qty": 4, "trail_pct": 0.15}, self.path)
-        self.assertEqual(saved["MAX_SHARES_PER_TRADE"], 4)
+        with self.assertRaises(ValueError):
+            save_settings({"order_qty": 4, "trail_pct": 0.15}, self.path)
+        saved = save_settings({"order_qty": 3, "trail_pct": 0.15}, self.path)
+        self.assertEqual(saved["MAX_SHARES_PER_TRADE"], 3)
         self.assertEqual(saved["TRAIL_PCT"], 0.15)
-        self.assertEqual(load_settings(self.path)["order_qty"], 4)
+        self.assertEqual(load_settings(self.path)["order_qty"], 3)
+
+    def test_order_qty_locked_to_three_when_toggling_concurrent_to_two_max(self):
+        # Regression: toggling MAX_CONCURRENT_POSITIONS to 2 Max must
+        # never change/divide order_qty; it stays locked at 3.
+        saved = save_settings({"MAX_CONCURRENT_POSITIONS": 2}, self.path)
+        self.assertEqual(saved["MAX_CONCURRENT_POSITIONS"], 2)
+        self.assertEqual(saved["max_concurrent_positions"], 2)
+        self.assertEqual(saved["MAX_SHARES_PER_TRADE"], 3)
+        self.assertEqual(saved["order_qty"], 3)
+        loaded = load_settings(self.path)
+        self.assertEqual(loaded["MAX_CONCURRENT_POSITIONS"], 2)
+        self.assertEqual(loaded["MAX_SHARES_PER_TRADE"], 3)
+        # Any other saved quantity is rejected outright.
+        with self.assertRaises(ValueError):
+            save_settings({"order_qty": 1}, self.path)
+        with self.assertRaises(ValueError):
+            validate_settings({**coerce_settings({}), "MAX_SHARES_PER_TRADE": 1})
+        # And a stale on-disk 1 coerces back to the locked 3 on load.
+        self.path.write_text('{"MAX_SHARES_PER_TRADE": 1, "MAX_CONCURRENT_POSITIONS": 2}', encoding="utf-8")
+        loaded = load_settings(self.path)
+        self.assertEqual(loaded["MAX_SHARES_PER_TRADE"], 3)
+        self.assertEqual(loaded["order_qty"], 3)
+        self.assertEqual(loaded["MAX_CONCURRENT_POSITIONS"], 2)
 
     def test_flatten_request_is_one_shot(self):
         request_flatten(self.flatten)
@@ -150,10 +177,10 @@ class SettingsTests(unittest.TestCase):
     def test_tiered_bracket_description_mirrors_three_leg_split(self):
         from web_dashboard import tiered_bracket_description
 
-        self.assertEqual(tiered_bracket_description(3), "TP1 (1) -> TP2 (1) -> Runner Trail (1)")
-        self.assertEqual(tiered_bracket_description(4), "TP1 (1) -> TP2 (1) -> Runner Trail (2)")
-        self.assertEqual(tiered_bracket_description(2), "TP1 (1) -> TP2 (1) -> Runner Trail (0)")
-        self.assertEqual(tiered_bracket_description(None), "TP1 (1) -> TP2 (1) -> Runner Trail (1)")
+        self.assertEqual(tiered_bracket_description(3), "TP1 (1) -> TP2 (1M 50 EMA) -> Runner Trail (1)")
+        self.assertEqual(tiered_bracket_description(4), "TP1 (1) -> TP2 (1M 50 EMA) -> Runner Trail (2)")
+        self.assertEqual(tiered_bracket_description(2), "TP1 (1) -> TP2 (1M 50 EMA) -> Runner Trail (0)")
+        self.assertEqual(tiered_bracket_description(None), "TP1 (1) -> TP2 (1M 50 EMA) -> Runner Trail (1)")
 
     def test_labels_map_to_cme_roots(self):
         self.assertEqual(set(SYMBOLS), {"SPY", "QQQ", "IWM"})

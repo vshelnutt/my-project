@@ -322,7 +322,8 @@ function activeFor(state, symbol) {
   const stopPct = Number(settings.STOP_LOSS_PCT != null ? settings.STOP_LOSS_PCT : settings.stop_pct);
   const targetPct = Number(settings.TAKE_PROFIT_PCT != null ? settings.TAKE_PROFIT_PCT : settings.target_pct);
   const trailPct = Number(settings.TRAIL_PCT != null ? settings.TRAIL_PCT : settings.trail_pct);
-  const b = entry ? bracketFor(side, entry, stopPct, targetPct, tick, trailPct) : null;
+  const rowEma = (((state.symbols || {})[symbol] || {}).ema50_1m) != null ? ((state.symbols || {})[symbol].ema50_1m) : ((((state.symbols || {})[symbol] || {}).ema50 || {})["1"]);
+  const b = entry ? bracketFor(side, entry, stopPct, targetPct, tick, trailPct, rowEma) : null;
   const live = (((state.symbols || {})[symbol] || {}).price || {})["1"];
   let upl = null;
   if (entry && live != null && !Number.isNaN(Number(live))) {
@@ -337,6 +338,8 @@ function activeFor(state, symbol) {
     stage: "INITIAL",
     tp1: b ? b.tp1 : null,
     tp2: b ? b.tp2 : null,
+    tp2_label: "TP2 (1M 50 EMA)",
+    ema50: rowEma,
     stop_price: b ? b.stop : null
   };
 }
@@ -347,7 +350,7 @@ function positionBanner(state, symbol) {
   const stage = a.stage ? "<span class='stage'>" + esc(a.stage) + "</span>" : "";
   const head = esc(a.side) + " ×" + esc(a.qty_open) + " · ENTRY " + num(a.entry_price)
     + " · " + moneyText(a.unrealized_pnl) + stage;
-  const levels = "TP1 " + num(a.tp1) + " · TP2 " + num(a.tp2) + " · STOP " + num(a.stop_price);
+  const levels = "TP1 " + num(a.tp1) + " · TP2 (1M 50 EMA) " + num(a.tp2) + " · STOP " + num(a.stop_price);
   return "<span class='pos-banner " + cls + "'>" + head + "<span class='lvl'>" + levels + "</span></span>";
 }
 function statusFor(row, entry, pos, th) {
@@ -367,7 +370,9 @@ function roundTick(price, tick) {
   if (!tick || tick <= 0) return Number(price);
   return Number((Math.round(Number(price) / tick) * tick).toFixed(2));
 }
-/* Mirror trader.scaled_bracket_prices: TP1 at 0.5x target, TP2 at 1.0x target,
+/* Mirror trader.scaled_bracket_prices: TP1 at 0.5x target, TP2 (1M 50 EMA)
+   at the live 1m 50-EMA clamped by the minimum-profit floor
+   max(Stop %*1.25, 0.15%) (static 1.0x target only as fallback),
    single fixed hard stop at Stop % held until BOTH TP1 and TP2 fill,
    trailing distance at TRAIL_PCT (default 0.12%) of entry, armed only
    after TP1+TP2 fill on the runner. Legs mirror trader.split_take_profit_quantities. */
@@ -380,22 +385,33 @@ function splitLegs(orderQty) {
 }
 function tierDescription(orderQty) {
   const legs = splitLegs(orderQty);
-  if (legs.runner > 0) return "TP1 (" + legs.tp1 + ") -> TP2 (" + legs.tp2 + ") -> Runner Trail (" + legs.runner + ")";
-  if (legs.tp2 > 0) return "TP1 (" + legs.tp1 + ") -> TP2 (" + legs.tp2 + ") -> Runner Trail (0)";
+  if (legs.runner > 0) return "TP1 (" + legs.tp1 + ") -> TP2 (1M 50 EMA) -> Runner Trail (" + legs.runner + ")";
+  if (legs.tp2 > 0) return "TP1 (" + legs.tp1 + ") -> TP2 (1M 50 EMA) -> Runner Trail (0)";
   return "TP1 (" + legs.tp1 + ") -> Runner Trail (0)";
 }
-function bracketFor(side, reference, stopPct, targetPct, tick, trailPct) {
+function bracketFor(side, reference, stopPct, targetPct, tick, trailPct, ema50) {
   const ref = Number(reference);
   if (!Number.isFinite(ref) || ref <= 0) return null;
   if (!Number.isFinite(stopPct) || !Number.isFinite(targetPct) || stopPct <= 0 || targetPct <= 0) return null;
   const dir = side === "LONG" ? 1 : -1;
   const stopDist = ref * stopPct / 100;
   const targetDist = ref * targetPct / 100;
+  const tp1 = roundTick(ref + dir * 0.5 * targetDist, tick);
+  let tp2 = roundTick(ref + dir * targetDist, tick);
+  const ema = Number(ema50);
+  if (ema50 != null && Number.isFinite(ema) && ema > 0) {
+    const floorPct = Math.max(stopPct * 1.25, 0.15);
+    const floorPx = roundTick(ref + dir * ref * floorPct / 100, tick);
+    const emaPx = roundTick(ema, tick);
+    tp2 = dir > 0 ? Math.max(emaPx, floorPx) : Math.min(emaPx, floorPx);
+    const beyondTp1 = roundTick(tp1 + dir * tick, tick);
+    tp2 = dir > 0 ? Math.max(tp2, beyondTp1) : Math.min(tp2, beyondTp1);
+  }
   return {
     side: side,
     entry: ref,
-    tp1: roundTick(ref + dir * 0.5 * targetDist, tick),
-    tp2: roundTick(ref + dir * targetDist, tick),
+    tp1: tp1,
+    tp2: tp2,
     stop: roundTick(ref - dir * stopDist, tick),
     trail: Math.max(roundTick(ref * (Number.isFinite(Number(trailPct)) && Number(trailPct) > 0 ? Number(trailPct) : 0.12) / 100, tick), tick),
     tick: tick
@@ -430,7 +446,7 @@ function bracketCells(b, orderQty) {
   const runnerSub = legs.runner > 0 ? "TRAIL AFTER TP1+TP2" : "NO TRAIL (NO RUNNER)";
   return "<div class='cells'>"
     + "<div class='bcell tp'><div class='lab'>TP1 (" + legs.tp1 + ")</div><div class='val'>" + val(b && b.tp1) + "</div><div class='sub'>0.5× · SCALE-OUT</div></div>"
-    + "<div class='bcell tp'><div class='lab'>TP2 (" + legs.tp2 + ")</div><div class='val'>" + val(b && b.tp2) + "</div><div class='sub'>1.0× · SCALE-OUT</div></div>"
+    + "<div class='bcell tp'><div class='lab'>TP2 (1M 50 EMA)</div><div class='val'>" + val(b && b.tp2) + "</div><div class='sub'>1M 50 EMA · SCALE-OUT</div></div>"
     + "<div class='bcell runner'><div class='lab'>RUNNER TRAIL (" + legs.runner + ")</div><div class='val'>" + (b && legs.runner > 0 ? num(b.trail) + " PTS" : "—") + "</div><div class='sub'>" + runnerSub + "</div></div>"
     + "<div class='bcell stop'><div class='lab'>STOP</div><div class='val'>" + val(b && b.stop) + "</div><div class='sub'>FIXED UNTIL TP1+TP2</div></div>"
     + "</div>";
@@ -490,13 +506,14 @@ function bracketSection(state, symbol, row, pos) {
   const orderQty = settings.MAX_SHARES_PER_TRADE != null ? settings.MAX_SHARES_PER_TRADE : settings.order_qty;
   const tick = TICKS[ROOTS[symbol]] || 0.25;
   const live = (row.price || {})["1"];
+  const rowEma50 = row.ema50_1m != null ? row.ema50_1m : ((row.ema50 || {})["1"]);
   const tierDesc = state.bracket_description || tierDescription(orderQty == null ? 3 : orderQty);
   const meta = tierDesc + " · STOP " + num(stopPct) + "% · TARGET " + num(targetPct) + "% · TRAIL " + num(trailPct) + "% · QTY " + (orderQty == null ? "—" : esc(orderQty)) + " · TICK " + tick;
   if (pos) {
     const side = Number(pos.qty) > 0 ? "LONG" : "SHORT";
     const anchor = Number(pos.avg_cost) > 0 ? Number(pos.avg_cost) : Number(live);
     const act = activeFor(state, symbol);
-    const synth = bracketFor(side, anchor, stopPct, targetPct, tick, trailPct);
+    const synth = bracketFor(side, anchor, stopPct, targetPct, tick, trailPct, (act && act.ema50 != null ? act.ema50 : rowEma50));
     const b = act && act.tp1 != null && act.tp2 != null && act.stop_price != null
       ? { side: side, entry: Number(act.entry_price) || anchor, tp1: Number(act.tp1), tp2: Number(act.tp2), stop: Number(act.stop_price), trail: synth ? synth.trail : tick, tick: tick }
       : synth;
@@ -505,8 +522,8 @@ function bracketSection(state, symbol, row, pos) {
       + "<div class='bracket-cols single'><div><div class='side-label " + side.toLowerCase() + "'>" + side + " · IN POSITION</div>" + bracketCells(b, orderQty) + "</div></div>"
       + progressBar(b, live) + "</div>";
   }
-  const longB = bracketFor("LONG", live, stopPct, targetPct, tick, trailPct);
-  const shortB = bracketFor("SHORT", live, stopPct, targetPct, tick, trailPct);
+  const longB = bracketFor("LONG", live, stopPct, targetPct, tick, trailPct, rowEma50);
+  const shortB = bracketFor("SHORT", live, stopPct, targetPct, tick, trailPct, rowEma50);
   return "<div class='bracket'><div class='bracket-head'><span class='bracket-title'>PROJECTED FUTURES BRACKET</span>"
     + "<span class='bracket-meta'>" + meta + " · FROM LIVE PRICE " + num(live) + "</span></div>"
     + "<div class='bracket-cols'>"

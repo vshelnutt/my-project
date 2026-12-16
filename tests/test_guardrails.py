@@ -19,7 +19,9 @@ from trader import (
     confluence_ok,
     entry_offset_dollars,
     guardrail_decision,
+    initial_stop_breached,
     intent_from_alert,
+    order_qty_ok,
     loss_limit_breached,
     marketable_limit,
     next_trailing_stop,
@@ -653,38 +655,170 @@ class ScaledExitTests(unittest.TestCase):
         self.assertEqual(trader._position_rows(), [])
         self.assertNotIn("SPY", trader.snapshot()["active_positions"])
 
-    def test_two_contract_never_trails_no_runner_after_tp1_tp2(self):
+    def test_two_contract_entry_refused_by_strict_qty_guard(self):
+        # Strict all-or-nothing: order_qty != 3 refuses the entry outright
+        # (no orders, no bracket state), log error via the skip line.
+        for bad_qty in (1, 2, 4):
+            trader, fake, contract, patch = self._fake_trader()
+            trader._max_shares = bad_qty
+            trader._max_concurrent = 2  # the "2 Max" toggle must not matter
+            now = datetime(2026, 12, 10, 10, 0, tzinfo=ET)
+            with patch("trader.front_contract", return_value=contract):
+                line = trader._submit_bracket("SPY", "BUY", (6000.50, 6006.00, 6012.00, 5994.00), now)
+            self.assertIn("exactly 3 contracts", line)
+            self.assertEqual(fake.trades, [])
+            self.assertNotIn("SPY", trader._scaled_positions)
+            self.assertFalse(order_qty_ok(bad_qty))
+        self.assertTrue(order_qty_ok(3))
+        # Guardrail layer agrees, even when quantity == max_shares.
+        allowed, reason = guardrail_decision(
+            symbol="SPY", side="BUY", quantity=2, max_shares=2, position_qty=0.0,
+            pending_entries=0, max_positions=1, last_order_at=None, now=1_000.0,
+            cooldown_seconds=300, daily_pnl=0.0, max_daily_loss=MAX_DAILY_LOSS,
+            halted=False, fresh=True, score=4,
+        )
+        self.assertFalse(allowed)
+        self.assertIn("exactly 3", reason)
+
+    def test_strict_three_contract_entry_when_concurrent_toggled_to_two_max(self):
+        # Regression for the IWM 1-contract entry report: with concurrent
+        # toggled to 2 Max, a tampered order_qty=1 is refused by both
+        # _consider and _submit_bracket; nothing is submitted.
         trader, fake, contract, patch = self._fake_trader()
-        trader._max_shares = 2
+        trader._max_shares = 1
+        trader._max_concurrent = 2
+        base = datetime(2026, 12, 10, 10, 0, tzinfo=ET)  # 09:00 CT, in RTH
+        line = trader._consider("IWM", "BUY", self._fresh_alert(base, symbol="IWM"), base, 0.0)
+        self.assertIn("exactly 3", line)
+        self.assertEqual(fake.trades, [])
+        with patch("trader.front_contract", return_value=contract):
+            line = trader._submit_bracket("IWM", "BUY", (2400.0, 2406.00, 2412.00, 2388.00), base)
+        self.assertIn("exactly 3", line)
+        self.assertEqual(fake.trades, [])
+
+    def test_initial_stop_breach_helper_boundaries(self):
+        self.assertTrue(initial_stop_breached("BUY", 5994.0, 5994.0))   # equality breaches
+        self.assertTrue(initial_stop_breached("BUY", 5990.0, 5994.0))
+        self.assertFalse(initial_stop_breached("BUY", 5994.25, 5994.0))
+        self.assertTrue(initial_stop_breached("SELL", 6006.0, 6006.0))  # equality breaches
+        self.assertTrue(initial_stop_breached("SELL", 6010.0, 6006.0))
+        self.assertFalse(initial_stop_breached("SELL", 6005.75, 6006.0))
+        self.assertFalse(initial_stop_breached("BUY", None, 5994.0))
+        self.assertFalse(initial_stop_breached("BUY", 5990.0, None))
+        self.assertFalse(initial_stop_breached("BUY", 5990.0, 0))
+
+    def test_watchdog_flattens_remaining_one_contract_after_tp1_stop_breach(self):
+        # Task scenario (QQQ/MNQH7): TP1 filled, 2 remain; the working
+        # stop then closes only 1 of 2 and price is at/past the initial
+        # stop with 1 contract still held. The hard watchdog must cancel
+        # every working order for the symbol and market-flatten that
+        # last contract — never leave it naked past the initial stop.
+        trader, fake, contract, patch = self._fake_trader()
         now = datetime(2026, 12, 10, 10, 0, tzinfo=ET)
         with patch("trader.front_contract", return_value=contract):
             trader._submit_bracket("SPY", "BUY", (6000.50, 6006.00, 6012.00, 5994.00), now)
-        fake.qty = 2.0  # entry filled
+        fake.qty = 3.0
         state = trader._scaled_positions["SPY"]
-        self.assertEqual(state["quantity"], 2)
-        self.assertEqual((state["tp1_qty"], state["tp2_qty"], state["runner_qty"]), (1, 1, 0))
-
-        # TP1 alone on qty 2: fixed stop held (resized to 1), still no trail.
+        self.assertEqual(state["stop_price_initial"], 5994.00)
+        # TP1 fills: stop resized 3 -> 2, TP2 still working.
         state["tp1_trade"].orderStatus.status = "Filled"
         state["tp1_trade"].orderStatus.filled = 1.0
+        fake.qty = 2.0
+        trader._manage_scaled_exits(now)
+        self.assertEqual(state["stop_order"].totalQuantity, 2)
+        # Bug state: that stop closes only 1 of the 2; 1 remains held.
+        state["stop_trade"].orderStatus.status = "Filled"
+        state["stop_trade"].orderStatus.filled = 1.0
         fake.qty = 1.0
-        actions = trader._manage_scaled_exits()
-        self.assertTrue(any("TP1 filled" in a and "no trail until TP2" in a for a in actions))
-        self.assertFalse(state["trailing_active"])
-        self.assertIsNone(state["trailing_order"])
-        self.assertEqual(state["stop_order"].totalQuantity, 1)
-        self.assertNotIn(state["stop_order"], fake.cancelled)
+        trades_before = len(fake.trades)
+        # Price exactly AT the initial stop breaches (LONG: <=).
+        actions = trader._manage_scaled_exits(now, price_hints={"SPY": 5994.0})
+        self.assertTrue(any("hard initial-stop watchdog SPY" in a for a in actions), actions)
+        self.assertTrue(any("market-flattened x1" in a for a in actions), actions)
+        # TP2 (the only still-working order) was cancelled by the watchdog.
+        self.assertIn(state["tp2_trade"].order, fake.cancelled)
+        # Exactly one new order: a MARKET SELL x1 flatten of the remainder.
+        new_orders = [t.order for t in fake.trades[trades_before:]]
+        self.assertEqual(len(new_orders), 1)
+        self.assertEqual(new_orders[0].orderType, "MKT")
+        self.assertEqual(new_orders[0].action, "SELL")
+        self.assertEqual(new_orders[0].totalQuantity, 1)
+        # Bracket state dropped and the journal trade closed (TP1 + STOP).
+        self.assertNotIn("SPY", trader._scaled_positions)
+        journal = trader._trades[-1]
+        self.assertEqual(journal["status"], "CLOSED")
+        self.assertEqual({item["type"] for item in journal["exits"]}, {"TP1", "STOP"})
 
-        # TP2 closes the last contract (no runner): fixed stop cancelled,
-        # and no trailing order is ever placed.
-        state["tp2_trade"].orderStatus.status = "Filled"
-        state["tp2_trade"].orderStatus.filled = 1.0
-        fake.qty = 0.0
-        actions = trader._manage_scaled_exits()
-        self.assertTrue(any("no runner trail" in a for a in actions))
-        self.assertFalse(state["trailing_active"])
-        self.assertIsNone(state["trailing_order"])
-        self.assertIn(state["stop_order"], fake.cancelled)
+    def test_watchdog_no_action_above_stop_or_when_flat(self):
+        trader, fake, contract, patch = self._fake_trader()
+        now = datetime(2026, 12, 10, 10, 0, tzinfo=ET)
+        with patch("trader.front_contract", return_value=contract):
+            trader._submit_bracket("SPY", "SELL", (5999.50, 5994.00, 5988.00, 6006.00), now)
+        fake.qty = -3.0
+        state = trader._scaled_positions["SPY"]
+        trades_before = len(fake.trades)
+        # SHORT: price below the 6006 initial stop -> no breach.
+        actions = trader._manage_scaled_exits(now, price_hints={"SPY": 6005.75})
+        self.assertFalse(any("watchdog" in a for a in actions), actions)
+        self.assertEqual(len(fake.trades), trades_before)
+        # SHORT at/above the initial stop -> watchdog buys back all 3.
+        actions = trader._manage_scaled_exits(now, price_hints={"SPY": 6006.0})
+        self.assertTrue(any("hard initial-stop watchdog SPY" in a and "x3" in a for a in actions), actions)
+        flat_order = fake.trades[-1].order
+        self.assertEqual((flat_order.orderType, flat_order.action, flat_order.totalQuantity), ("MKT", "BUY", 3))
+        self.assertNotIn("SPY", trader._scaled_positions)
+
+    def test_place_qualifies_position_contract_missing_exchange(self):
+        # Regression (Error 321 "Missing order exchange", 2026-12-16):
+        # contracts from ib.positions() carry exchange="" and IBKR
+        # rejects orders on them instantly (watchdog flattens and
+        # restored stops never filled). _place must qualify first and
+        # fall back to the CME exchange for futures roots.
+        from ib_insync import MarketOrder
+
+        trader, fake, contract, patch = self._fake_trader()
+        self.assertEqual(getattr(contract, "exchange", ""), "")
+
+        class _Qualified:
+            symbol = "MES"
+            localSymbol = "MESH7"
+            exchange = "CME"
+            multiplier = "5"
+
+        qualified = _Qualified()
+        fake.qualifyContracts = lambda c: [qualified]
+        trader._place(contract, MarketOrder("SELL", 1))
+        self.assertIs(fake.trades[-1].contract, qualified)
+
+        # No qualifyContracts available: CME fallback sets the exchange.
+        trader2, fake2, contract2, _patch2 = self._fake_trader()
+        trader2._place(contract2, MarketOrder("SELL", 1))
+        self.assertEqual(fake2.trades[-1].contract.exchange, "CME")
+
+    def test_stop_quantity_matches_live_position_three_then_two(self):
+        # Working STP totalQuantity ALWAYS equals abs(live IBKR qty):
+        # x3 on entry, x2 after TP1 — corrected from live qty even when
+        # local done-flags misreport progress.
+        trader, fake, contract, patch = self._fake_trader()
+        now = datetime(2026, 12, 10, 10, 0, tzinfo=ET)
+        with patch("trader.front_contract", return_value=contract):
+            trader._submit_bracket("SPY", "BUY", (6000.50, 6006.00, 6012.00, 5994.00), now)
+        fake.qty = 3.0
+        state = trader._scaled_positions["SPY"]
+        stop_trade = state["stop_trade"]
+        self.assertEqual(state["stop_order"].totalQuantity, 3)
+        self.assertEqual(stop_trade.order.totalQuantity, 3)
+        # TP1 fills at IBKR (live qty 3 -> 2) but local flags lag wrong
+        # (tp2_done spuriously True would size the stop to 1 by flags).
+        state["tp1_trade"].orderStatus.status = "Filled"
+        state["tp1_trade"].orderStatus.filled = 1.0
+        fake.qty = 2.0
+        state["tp2_done"] = True
+        trader._manage_scaled_exits(now)
+        self.assertEqual(stop_trade.order.totalQuantity, 2)
+        self.assertEqual(state["stop_order"].totalQuantity, 2)
+        self.assertEqual(state["stop_order"].auxPrice, 5994.00)
+        self.assertTrue(trader._trade_working(stop_trade))
 
     # --- Strict flat-before-reentry lock ---
 

@@ -9,6 +9,7 @@ on the full fetched history before that index is chosen.
 from __future__ import annotations
 
 import logging
+import math
 from datetime import datetime
 
 import pandas as pd
@@ -93,11 +94,13 @@ def evaluate_frame(df: pd.DataFrame | None, minutes: int, now=None) -> dict | No
     # Extension-guard inputs for the chosen bar: EMA9 of closes up to this
     # bar, this bar's range/directional move, and the average range of the
     # prior 20 bars (the trigger bar itself is excluded from the average).
-    prefix = df.iloc[: index + 1]
+    position = index if index >= 0 else len(df) + index
+    # ``index`` is -1 for the live 1m bar: iloc[:index+1] would be empty,
+    # so slice by the resolved position ("closes up to this bar").
+    prefix = df.iloc[: position + 1]
     open_price = float(df["open"].iloc[index]) if "open" in df.columns else float(close)
     high_price = float(df["high"].iloc[index]) if "high" in df.columns else float(close)
     low_price = float(df["low"].iloc[index]) if "low" in df.columns else float(close)
-    position = index if index >= 0 else len(df) + index
     if "high" in df.columns and "low" in df.columns and position > 0:
         avg_range = average_range(df["high"].iloc[:position], df["low"].iloc[:position])
     elif "high" in df.columns and "low" in df.columns:
@@ -113,6 +116,12 @@ def evaluate_frame(df: pd.DataFrame | None, minutes: int, now=None) -> dict | No
         "divergence": detect_rsi_divergence(view_df, view_rsi, DIVERGENCE_LOOKBACK),
         "bars": len(df),
         "ema9": ema_last(prefix["close"].tolist()),
+        # 50-period EMA of closes up to this bar; on 1m it drives the
+        # dynamic TP2 target (TP2 (1M 50 EMA)) in the trader/dashboard.
+        "ema50": ema_last(
+            [float(c) for c in prefix["close"].tolist() if c is not None and math.isfinite(float(c))],
+            period=50,
+        ),
         "open": open_price,
         "high": high_price,
         "low": low_price,
@@ -169,6 +178,7 @@ def _alert(symbol: str, kind: str, timeframe, note: str, direction: str, data: d
         "note": note,
         "reference_price": None if reading is None else round(reading["close"], 2),
         "bar_time": None if reading is None else reading["bar"],
+        "ema50_1m": None if reading is None else reading.get("ema50"),
     }
     payload.update(_rsi_fields(data, anchor_minutes if not isinstance(timeframe, int) else timeframe))
     return payload
@@ -266,6 +276,8 @@ def scan(now=None, settings: dict | None = None) -> tuple[list[dict], list[dict]
                 "bar": {minutes: None if readings[minutes] is None else readings[minutes]["bar"] for minutes in TIMEFRAMES},
                 "close": {minutes: None if readings[minutes] is None else readings[minutes]["close"] for minutes in TIMEFRAMES},
                 "ema9": {minutes: None if readings[minutes] is None else readings[minutes].get("ema9") for minutes in TIMEFRAMES},
+                "ema50": {minutes: None if readings[minutes] is None else readings[minutes].get("ema50") for minutes in TIMEFRAMES},
+                "ema50_1m": None if readings[1] is None else readings[1].get("ema50"),
                 "avg_range": {minutes: None if readings[minutes] is None else readings[minutes].get("avg_range") for minutes in TIMEFRAMES},
                 "trigger_range": {minutes: None if readings[minutes] is None else readings[minutes].get("trigger_range") for minutes in TIMEFRAMES},
                 "trigger_move": {minutes: None if readings[minutes] is None else readings[minutes].get("trigger_move") for minutes in TIMEFRAMES},

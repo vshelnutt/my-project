@@ -37,19 +37,26 @@ _env = Environment(
 app = FastAPI(title="HAL RSI-3000", docs_url=None, redoc_url=None, openapi_url=None)
 
 
+TP2_LABEL = "TP2 (1M 50 EMA)"
+
+
 def tiered_bracket_description(order_qty) -> str:
-    """Strict 3-leg exit label, mirroring trader.split_take_profit_quantities."""
+    """Strict 3-leg exit label, mirroring trader.split_take_profit_quantities.
+
+    TP2 tracks the live 1m 50-EMA, so its leg is labelled by source
+    (``TP2 (1M 50 EMA)``, qty 1) instead of a static target multiple.
+    """
     try:
         qty = int(order_qty)
     except (TypeError, ValueError):
         qty = 3
     if qty >= 3:
-        return f"TP1 (1) -> TP2 (1) -> Runner Trail ({qty - 2})"
+        return f"TP1 (1) -> {TP2_LABEL} -> Runner Trail ({qty - 2})"
     if qty == 2:
-        return "TP1 (1) -> TP2 (1) -> Runner Trail (0)"
+        return f"TP1 (1) -> {TP2_LABEL} -> Runner Trail (0)"
     if qty == 1:
         return "TP1 (1) -> Runner Trail (0)"
-    return "TP1 (1) -> TP2 (1) -> Runner Trail (1)"
+    return f"TP1 (1) -> {TP2_LABEL} -> Runner Trail (1)"
 
 
 def _round_tick(price: float, tick: float) -> float:
@@ -58,14 +65,42 @@ def _round_tick(price: float, tick: float) -> float:
     return round(round(float(price) / tick) * tick, 2)
 
 
-def _bracket_levels(side: str, entry: float, stop_pct: float, target_pct: float, tick: float):
-    """TP1 (0.5x target) / TP2 (1.0x) / fixed stop, mirroring trader.py."""
+def _dynamic_tp2(side: str, entry: float, ema50, stop_pct: float, tick: float, fallback, tp1):
+    """TP2 (1M 50 EMA) target mirroring trader.dynamic_tp2_price.
+
+    Tick-rounded live 1m 50-EMA clamped by the minimum-profit floor
+    entry +/- entry * max(stop_pct * 1.25, 0.15%) and kept strictly
+    beyond TP1 by a tick; the static full-target fallback stands when
+    no EMA is available.
+    """
+    direction = 1.0 if side == "LONG" else -1.0
+    try:
+        ema_value = float(ema50) if ema50 is not None else None
+    except (TypeError, ValueError):
+        ema_value = None
+    if ema_value is None or ema_value <= 0 or not entry:
+        return fallback
+    floor_pct = max(float(stop_pct or 0.12) * 1.25, 0.15)
+    floor_px = _round_tick(entry + direction * entry * floor_pct / 100.0, tick)
+    ema_px = _round_tick(ema_value, tick)
+    tp2 = max(ema_px, floor_px) if direction > 0 else min(ema_px, floor_px)
+    if tp1:
+        beyond = _round_tick(float(tp1) + direction * tick, tick)
+        tp2 = max(tp2, beyond) if direction > 0 else min(tp2, beyond)
+    return tp2
+
+
+def _bracket_levels(side: str, entry: float, stop_pct: float, target_pct: float, tick: float, ema50=None):
+    """TP1 (0.5x target) / TP2 (1M 50 EMA, static fallback) / fixed stop."""
     direction = 1.0 if side == "LONG" else -1.0
     target_dist = entry * target_pct / 100.0
     stop_dist = entry * stop_pct / 100.0
+    tp1 = _round_tick(entry + direction * 0.5 * target_dist, tick)
+    tp2_static = _round_tick(entry + direction * target_dist, tick)
+    tp2 = _dynamic_tp2(side, entry, ema50, stop_pct, tick, tp2_static, tp1)
     return (
-        _round_tick(entry + direction * 0.5 * target_dist, tick),
-        _round_tick(entry + direction * target_dist, tick),
+        tp1,
+        tp2,
         _round_tick(entry - direction * stop_dist, tick),
     )
 
@@ -154,9 +189,17 @@ def build_active_positions(state: dict) -> dict:
         tp1 = scanned.get("tp1")
         tp2 = scanned.get("tp2")
         stop_price = scanned.get("stop_price")
+        # Live 1m 50-EMA for the TP2 (1M 50 EMA) readout: scanner state
+        # first, then the scan row's ema50_1m / ema50["1"].
+        row_state_for_ema = symbols_state.get(symbol) if isinstance(symbols_state.get(symbol), dict) else {}
+        ema50_value = scanned.get("ema50")
+        if ema50_value is None:
+            ema50_value = row_state_for_ema.get("ema50_1m")
+        if ema50_value is None and isinstance(row_state_for_ema.get("ema50"), dict):
+            ema50_value = row_state_for_ema["ema50"].get("1", row_state_for_ema["ema50"].get(1))
         if (tp1 is None or tp2 is None or stop_price is None) and entry_price:
             synth_tp1, synth_tp2, synth_stop = _bracket_levels(
-                side, entry_price, stop_pct, target_pct, tick
+                side, entry_price, stop_pct, target_pct, tick, ema50=ema50_value
             )
             tp1 = synth_tp1 if tp1 is None else tp1
             tp2 = synth_tp2 if tp2 is None else tp2
@@ -190,6 +233,8 @@ def build_active_positions(state: dict) -> dict:
             "stage": stage,
             "tp1": round(float(tp1), 2) if tp1 is not None else None,
             "tp2": round(float(tp2), 2) if tp2 is not None else None,
+            "tp2_label": scanned.get("tp2_label") or TP2_LABEL,
+            "ema50": ema50_value,
             "stop_price": round(float(stop_price), 2) if stop_price is not None else None,
         }
     return active

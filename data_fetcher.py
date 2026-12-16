@@ -894,6 +894,34 @@ def fetch_bars(symbol_key: str, interval_minutes: int) -> pd.DataFrame | None:
     return frame.copy()
 
 
+def one_minute_ema50(symbol_key: str, frame: pd.DataFrame | None = None) -> float | None:
+    """50-period EMA of the 1-minute closes for ``symbol_key``, or None.
+
+    Drives the dynamic TP2 target (``TP2 (1M 50 EMA)``): computed off the
+    same front-month 1m frame the scanner already subscribes to
+    (``fetch_bars(symbol, 1)``), seeded exactly like the other EMAs in
+    ``indicators`` (SMA seed at bar 50, then 2/(50+1) smoothing). Returns
+    None with fewer than 50 finite closes or no frame.
+    """
+    if frame is None:
+        frame = fetch_bars(symbol_key, 1)
+    if frame is None or frame.empty or "close" not in frame.columns:
+        return None
+    import math
+
+    from indicators import ema_last
+
+    # Drop non-finite closes: a stray NaN inside the first 50 bars would
+    # otherwise prevent the EMA seed entirely (the seed window refuses
+    # any NaN), leaving the trader with no TP2 EMA target.
+    closes = [
+        float(v)
+        for v in frame["close"].tolist()
+        if v is not None and math.isfinite(float(v))
+    ]
+    return ema_last(closes, period=50)
+
+
 def front_contract_labels() -> dict[str, str]:
     """Equity label -> resolved front-month ``localSymbol`` (e.g. SPY -> MESZ6).
 

@@ -4,13 +4,18 @@ ENABLE_AUTO_TRADE defaults to False. When it is turned on, orders go to the
 paper gateway (port 4002) only. An entry needs a triple-timeframe RSI
 direction and a confluence score of at least 2 out of 4. Each entry uses
 the configured order quantity (3 contracts by default) split into three
-legs: 1 contract at TP1 (half target), 1 at TP2 (full target), and
-1 runner. One fixed hard stop protects every remaining contract until
+legs: 1 contract at TP1 (half target), 1 at TP2, and 1 runner.
+TP2 tracks the live 1-minute 50-EMA: it is placed at the tick-rounded
+EMA clamped by a minimum-profit floor entry*(1 +/- max(stop_pct*1.25,
+0.15%)) so it never sits closer than that floor (or TP1), is modified
+in place (same orderId) each cycle when the EMA target moves by at
+least a tick, and is market-closed at once when live price has already
+crossed the updated target. One fixed hard stop protects every remaining contract until
 BOTH TP1 and TP2 have filled; no trailing stop is attached on entry or
 after TP1 alone. Only once both TPs filled and a runner remains is the
 fixed stop cancelled and a TRAIL (TRAIL_PCT of entry) placed on the
-runner. With order_qty < 3 there is no runner, so no trail is ever
-placed. Exits are STANDALONE orders (no parentId, no OCA group), never
+runner. order_qty is locked to exactly 3 (settings + entry guard):
+any other quantity refuses the entry. Exits are STANDALONE orders (no parentId, no OCA group), never
 bracket-attached children: live probing on 2026-12-16 proved IBKR
 rewrites bracket children to the parent quantity (a TP1 submitted x1
 sold x3 @ TP1), and bracket siblings cancel each other on fill. The
@@ -87,6 +92,7 @@ from config import (
     MAX_SIGNAL_AGE_SECONDS,
     ORDER_COOLDOWN_SECONDS,
     ORDER_REF,
+    REQUIRED_ORDER_QTY,
     ROLLOVER_DAYS_BEFORE_EXPIRY,
     RUNNER_TRAIL_TIGHTEN_AT_PCT,
     RUNNER_TRAIL_TIGHTENED_PCT,
@@ -99,6 +105,7 @@ from config import (
 )
 from data_fetcher import ET, contract_label, resolve_front_contract
 from ib_loop import ensure_event_loop
+from indicators import ema_last
 from settings_store import ROOT, coerce_settings, hhmm_minutes, load_settings
 
 log = logging.getLogger("scanner.trader")
@@ -118,6 +125,33 @@ def runner_remaining(total: int, tp1_filled: bool, tp2_filled: bool) -> int:
 def trailing_allowed(total: int, tp1_filled: bool, tp2_filled: bool) -> bool:
     """True only after BOTH TP1 and TP2 filled with a runner still open."""
     return runner_remaining(total, tp1_filled, tp2_filled) > 0
+
+
+def order_qty_ok(quantity) -> bool:
+    """Strict all-or-nothing entry size: exactly 3 contracts, never 1/2/4."""
+    try:
+        return float(quantity).is_integer() and int(float(quantity)) == int(REQUIRED_ORDER_QTY)
+    except (TypeError, ValueError):
+        return False
+
+
+def initial_stop_breached(side: str, price, initial_stop_price) -> bool:
+    """True when live price has reached/breached the initial hard stop.
+
+    LONG/BUY: ``price <= initial_stop_price``. SHORT/SELL:
+    ``price >= initial_stop_price``. Equality counts as a breach.
+    Unusable prices never breach (no quote, no watchdog action).
+    """
+    try:
+        live = float(price) if price is not None else None
+        stop = float(initial_stop_price) if initial_stop_price is not None else None
+    except (TypeError, ValueError):
+        return False
+    if not live or not stop or live <= 0 or stop <= 0:
+        return False
+    if str(side).upper() in ("SELL", "SHORT"):
+        return live >= stop
+    return live <= stop
 
 
 # Runner trailing distance (percent of entry); armed only after TP1+TP2 fill.
@@ -268,6 +302,138 @@ def scaled_bracket_prices(
             return limit, tp1, tp2, stop
         return None
     return None
+
+
+# TP2 tracks the live 1-minute 50-period EMA (labelled in the dashboard
+# readouts as "TP2 (1M 50 EMA)"). The EMA target is clamped to a minimum
+# profit floor so TP2 can never sit closer to entry than that floor:
+# floor_pct = max(stop_pct * 1.25, 0.15) in percent units (0.15% = the
+# 0.0015 fraction in entry * (1 +/- max(stop_pct * 1.25, 0.0015))).
+TP2_EMA_PERIOD = 50
+TP2_LABEL = "TP2 (1M 50 EMA)"
+TP2_MIN_FLOOR_PCT = 0.15
+
+
+def tp2_profit_floor_pct(stop_pct: float) -> float:
+    """Minimum TP2 profit distance from entry, in percent of entry."""
+    try:
+        stop = float(stop_pct)
+    except (TypeError, ValueError):
+        stop = 0.0
+    if stop <= 0:
+        return TP2_MIN_FLOOR_PCT
+    return max(stop * 1.25, TP2_MIN_FLOOR_PCT)
+
+
+def tp2_floor_price(side: str, entry_price: float, stop_pct: float, tick: float = 0.01) -> float:
+    """Tick-rounded minimum-profit floor price for a LONG/SHORT TP2 target."""
+    entry = float(entry_price or 0)
+    dist = entry * tp2_profit_floor_pct(stop_pct) / 100.0
+    if str(side).upper() in ("SELL", "SHORT"):
+        return round_tick(entry - dist, tick)
+    return round_tick(entry + dist, tick)
+
+
+def dynamic_tp2_price(
+    side: str,
+    entry_price: float,
+    ema50: float | None,
+    stop_pct: float,
+    tick: float = 0.01,
+    fallback: float | None = None,
+    tp1_price: float | None = None,
+) -> float | None:
+    """Tick-rounded 1m 50-EMA TP2 target, clamped by the profit floor.
+
+    LONG (BUY): max(EMA50, entry * (1 + floor)) tick-rounded.
+    SHORT (SELL): min(EMA50, entry * (1 - floor)) tick-rounded.
+    With no usable EMA the tick-rounded ``fallback`` (the static full
+    target) is kept. A final guard keeps TP2 strictly beyond TP1 by at
+    least one tick in the profit direction.
+    """
+    try:
+        entry = float(entry_price or 0)
+    except (TypeError, ValueError):
+        entry = 0.0
+    if entry <= 0 or tick <= 0:
+        return round_tick(float(fallback), tick) if fallback else None
+    is_buy = str(side).upper() not in ("SELL", "SHORT")
+    floor_px = tp2_floor_price("BUY" if is_buy else "SELL", entry, stop_pct, tick)
+    try:
+        ema_value = float(ema50) if ema50 is not None else None
+    except (TypeError, ValueError):
+        ema_value = None
+    if ema_value is None or ema_value <= 0 or math.isnan(ema_value):
+        if fallback:
+            return round_tick(float(fallback), tick)
+        return floor_px
+    ema_px = round_tick(ema_value, tick)
+    tp2 = max(ema_px, floor_px) if is_buy else min(ema_px, floor_px)
+    try:
+        tp1_value = float(tp1_price) if tp1_price is not None else None
+    except (TypeError, ValueError):
+        tp1_value = None
+    if tp1_value and tp1_value > 0:
+        if is_buy:
+            tp2 = max(tp2, round_tick(tp1_value + tick, tick))
+        else:
+            tp2 = min(tp2, round_tick(tp1_value - tick, tick))
+    return tp2
+
+
+def tp2_crossed(side: str, price: float | None, tp2_price: float | None) -> bool:
+    """True when the live price has already crossed the TP2 target."""
+    try:
+        live = float(price) if price is not None else None
+        target = float(tp2_price) if tp2_price is not None else None
+    except (TypeError, ValueError):
+        return False
+    if not live or not target or live <= 0 or target <= 0:
+        return False
+    if str(side).upper() in ("SELL", "SHORT"):
+        return live <= target
+    return live >= target
+
+
+def ema50_from_closes(values) -> float | None:
+    """Last seeded 50-period EMA of a close series, or None.
+
+    Non-finite closes are dropped first: IB frames can carry a stray
+    NaN close inside the first 50 bars, and ``indicators.ema_series``
+    refuses to seed over any NaN in the seed window.
+    """
+    try:
+        closes = [
+            float(v)
+            for v in (values or [])
+            if v is not None and math.isfinite(float(v))
+        ]
+    except (TypeError, ValueError):
+        return None
+    if len(closes) < TP2_EMA_PERIOD:
+        return None
+    return ema_last(closes, TP2_EMA_PERIOD)
+
+
+def ema50_from_bars(bars) -> float | None:
+    """1m 50-EMA from a bar frame (``close`` column) or close-like rows."""
+    if bars is None:
+        return None
+    closes = None
+    if hasattr(bars, "columns"):
+        if "close" not in bars.columns:
+            return None
+        closes = list(bars["close"])
+    elif isinstance(bars, (list, tuple)):
+        closes = []
+        for bar in bars:
+            if isinstance(bar, dict):
+                closes.append(bar.get("close"))
+            else:
+                closes.append(getattr(bar, "close", bar))
+    else:
+        closes = list(bars)
+    return ema50_from_closes(closes)
 
 
 def split_take_profit_quantities(total: int) -> tuple[int, int, int]:
@@ -432,6 +598,8 @@ def guardrail_decision(
         return False, flat_block_reason
     if max_concurrent_positions is not None and int(concurrent_positions) >= int(max_concurrent_positions):
         return False, "max concurrent positions reached"
+    if not order_qty_ok(quantity):
+        return False, f"order quantity must be exactly {int(REQUIRED_ORDER_QTY)} contracts"
     if quantity < 1 or quantity > max_shares:
         return False, "order size exceeds max shares per trade"
     if loss_limit_breached(daily_pnl, max_daily_loss):
@@ -766,6 +934,19 @@ class PaperTrader:
         self._load_exit_cooldowns()
         # Live scaled brackets keyed by equity label, for TP/trailing management.
         self._scaled_positions: dict[str, dict] = {}
+        # 1m 50-EMA hints keyed by equity label (fed by main.py from the
+        # scan rows and by process() from alerts). ``ema50_provider`` may
+        # be set (callable(symbol) -> float|None, or a dict) by tests /
+        # embedders to supply the EMA without the data feed; when set it
+        # is authoritative. With neither, _live_ema50 reads the shared
+        # data feed only when it is already connected (never opens a
+        # socket itself), else TP2 keeps its static fallback target.
+        self._ema50_hints: dict[str, float] = {}
+        # Live 1m price hints keyed by equity label (fed by main.py from
+        # the scan rows each cycle). Used by the hard initial-stop
+        # watchdog for open symbols with no fresh alert this cycle.
+        self._price_hints: dict[str, float] = {}
+        self.ema50_provider = None
 
     def process(self, alerts: list[dict], now: datetime | None = None, settings: dict | None = None) -> list[str]:
         """Apply guardrails and, when enabled, submit brackets. Returns log lines.
@@ -786,6 +967,14 @@ class PaperTrader:
 
         self._logged_disabled = False
         self._max_shares = int(active["MAX_SHARES_PER_TRADE"])
+        if not order_qty_ok(self._max_shares):
+            # Defense in depth (settings already lock order_qty to 3):
+            # refuse every new entry this cycle; open-position exit
+            # management/watchdog below still runs.
+            log.error(
+                "order_qty=%s is not exactly %s contracts; refusing all new entries",
+                self._max_shares, REQUIRED_ORDER_QTY,
+            )
         self._max_loss = float(active["MAX_DAILY_LOSS"])
         self._stop_pct = float(active["STOP_LOSS_PCT"])
         self._target_pct = float(active["TAKE_PROFIT_PCT"])
@@ -847,6 +1036,33 @@ class PaperTrader:
             for alert in alerts
             if isinstance(alert, dict) and alert.get("symbol") and alert.get("reference_price")
         }
+        # Scanner-row price hints (main.py) fill symbols with no fresh
+        # alert, so the initial-stop watchdog sees a live price for
+        # every open position each cycle.
+        for hint_symbol, hint_price in (getattr(self, "_price_hints", None) or {}).items():
+            try:
+                hint_value = float(hint_price)
+            except (TypeError, ValueError):
+                continue
+            if hint_value > 0:
+                price_hints.setdefault(str(hint_symbol), hint_value)
+        # Alert-carried 1m 50-EMA values refresh the TP2 tracking hints
+        # (main.py also seeds hints from the scan rows each cycle, which
+        # covers open positions on symbols with no fresh alert).
+        for alert in alerts:
+            if not isinstance(alert, dict) or not alert.get("symbol"):
+                continue
+            raw_ema = alert.get("ema50_1m")
+            if raw_ema is None and isinstance(alert.get("ema50"), dict):
+                raw_ema = alert["ema50"].get(1, alert["ema50"].get("1"))
+            elif raw_ema is None:
+                raw_ema = alert.get("ema50")
+            try:
+                ema_value = float(raw_ema) if raw_ema is not None else None
+            except (TypeError, ValueError):
+                ema_value = None
+            if ema_value is not None and ema_value > 0:
+                self._ema50_hints[str(alert["symbol"])] = ema_value
         actions.extend(self._manage_scaled_exits(current, price_hints=price_hints))
         # Start any deferred post-exit cooldown whose trade is now verified
         # flat at IBKR (e.g. a flatten that filled between cycles).
@@ -1028,6 +1244,8 @@ class PaperTrader:
                     "stage": stage,
                     "tp1": round(float(state.get("tp1_price") or 0), 2) or None,
                     "tp2": round(float(state.get("tp2_price") or 0), 2) or None,
+                    "tp2_label": state.get("tp2_label") or TP2_LABEL,
+                    "ema50": state.get("ema50"),
                     "stop_price": round(float(stop_price or 0), 2) or None,
                 }
                 continue
@@ -1050,6 +1268,19 @@ class PaperTrader:
             tp1 = tp2 = stop = None
             if prices is not None:
                 _limit, tp1, tp2, stop = prices
+            synth_ema50 = self._live_ema50(symbol)
+            if synth_ema50 and entry > 0:
+                dynamic_tp2 = dynamic_tp2_price(
+                    "BUY" if qty > 0 else "SELL",
+                    entry,
+                    synth_ema50,
+                    float(getattr(self, "_stop_pct", 0.12) or 0.12),
+                    tick,
+                    fallback=tp2,
+                    tp1_price=tp1,
+                )
+                if dynamic_tp2:
+                    tp2 = dynamic_tp2
             active[symbol] = {
                 "side": side_name,
                 "qty_open": int(abs(qty)) if float(abs(qty)).is_integer() else abs(qty),
@@ -1058,6 +1289,8 @@ class PaperTrader:
                 "stage": "INITIAL",
                 "tp1": tp1,
                 "tp2": tp2,
+                "tp2_label": TP2_LABEL,
+                "ema50": synth_ema50,
                 "stop_price": stop,
             }
         return active
@@ -1988,6 +2221,17 @@ class PaperTrader:
         now: datetime,
     ) -> str:
         assert self.ib is not None
+        # Strict 3-contract all-or-nothing guard: never submit a
+        # 1- or 2-contract entry (the TP1/TP2/runner split needs 3).
+        if not order_qty_ok(getattr(self, "_max_shares", None)):
+            log.error(
+                "Refusing %s %s entry: order_qty=%s is not exactly %s contracts",
+                symbol, side, getattr(self, "_max_shares", None), REQUIRED_ORDER_QTY,
+            )
+            return (
+                f"skip {symbol} {side}: order quantity must be exactly "
+                f"{int(REQUIRED_ORDER_QTY)} contracts (order_qty={getattr(self, '_max_shares', None)})"
+            )
         # Defense in depth: _consider already enforces this via the
         # guardrails, but no caller may submit an entry bracket while a
         # position, internal trade, or working order is still open.
@@ -2048,6 +2292,25 @@ class PaperTrader:
             tp1 = round_tick(float(tp1) + shift, tick)
             tp2 = round_tick(float(tp2) + shift, tick)
             stop = round_tick(float(stop) + shift, tick)
+        # TP2 tracks the live 1m 50-EMA instead of the static full target:
+        # at entry it is placed at the tick-rounded EMA clamped by the
+        # minimum-profit floor off the ACTUAL fill price. With no EMA
+        # available it keeps the fill-shifted static target as fallback;
+        # per-cycle reconciliation re-anchors deferred (unfilled-entry)
+        # exits the same way once the position appears.
+        tp2_ema50 = self._live_ema50(symbol)
+        if entry_filled and len(prices) == 4 and tp2_qty and tp2_ema50:
+            dynamic_tp2 = dynamic_tp2_price(
+                side,
+                float(fill_price),
+                tp2_ema50,
+                float(getattr(self, "_stop_pct", 0.12) or 0.12),
+                tick,
+                fallback=float(tp2),
+                tp1_price=float(tp1),
+            )
+            if dynamic_tp2:
+                tp2 = dynamic_tp2
         geometry_ok = (
             stop > 0
             and (stop < fill_price < tp1 <= tp2 if side == "BUY" else tp2 <= tp1 < fill_price < stop)
@@ -2080,10 +2343,12 @@ class PaperTrader:
 
         log.info(
             "Scaled bracket %s %s %s localSymbol=%s qty=%s type=MKT fill=%s limit=%s tp1=%s tp2=%s stop=%s status=%s "
-            "tp1_qty=%s tp2_qty=%s runner_qty=%s exits=%s",
+            "tp1_qty=%s tp2_qty=%s runner_qty=%s exits=%s tp2_source=%s ema50=%s",
             exchange, side, symbol, contract_label(contract), quantity, fill_price, limit, tp1, tp2, stop,
             parent_trade.orderStatus.status, tp1_qty, tp2_qty, runner_qty,
             "armed" if entry_filled else "deferred-until-fill",
+            TP2_LABEL if tp2_ema50 else "static-fallback",
+            tp2_ema50,
         )
         # Any dead protective exit right after a fill flattens the symbol.
         if entry_filled and children:
@@ -2101,6 +2366,10 @@ class PaperTrader:
             "entry_time": self._as_wall(now).isoformat(),
             "tp1_price": float(tp1),
             "tp2_price": float(tp2),
+            "tp2_label": TP2_LABEL,
+            "ema50": float(tp2_ema50) if tp2_ema50 else None,
+            "tp2_ema50": float(tp2_ema50) if tp2_ema50 else None,
+            "stop_pct": float(getattr(self, "_stop_pct", 0.12) or 0.12),
             "stop_price_initial": float(stop),
             "reference_price": float(fill_price),
             "tick": tick,
@@ -2143,7 +2412,41 @@ class PaperTrader:
     # Backwards-compatible alias used by older callers/tests.
     _submit_scaled_bracket = _submit_bracket
 
+    def _qualified_contract(self, contract):
+        """Contract ready for order routing (exchange populated).
+
+        Contracts taken from ``ib.positions()`` carry an EMPTY exchange;
+        IBKR rejects every order on them instantly (Error 321 "Missing
+        order exchange") — proven live 2026-12-16 when watchdog market
+        flattens and restored stops placed on position contracts never
+        filled. Qualify via IBKR first; for CME futures roots fall back
+        to the CME exchange so a placement can never die that way.
+        """
+        if contract is None or self.ib is None:
+            return contract
+        if getattr(contract, "exchange", ""):
+            return contract
+        qualify = getattr(self.ib, "qualifyContracts", None)
+        if callable(qualify):
+            try:
+                qualified = qualify(contract)
+                if isinstance(qualified, (list, tuple)):
+                    qualified = qualified[0] if qualified else None
+                if qualified is not None:
+                    if getattr(qualified, "exchange", ""):
+                        return qualified
+                    contract = qualified
+            except Exception:
+                log.debug("qualifyContracts failed; using CME exchange fallback", exc_info=True)
+        try:
+            if getattr(contract, "symbol", "") in FUTURE_TICK and not getattr(contract, "exchange", ""):
+                contract.exchange = CME_EXCHANGE
+        except Exception:
+            log.debug("Could not set exchange fallback on contract", exc_info=True)
+        return contract
+
     def _place(self, contract, order):
+        contract = self._qualified_contract(contract)
         order.outsideRth = True
         order.tif = "GTC"
         order.orderRef = ORDER_REF
@@ -2210,9 +2513,14 @@ class PaperTrader:
         done/dead one is replaced with a fresh StopOrder at the same price.
         """
         assert self.ib is not None
-        stop_order = state.get("stop_order")
+        # ``remaining`` must always be abs(live IBKR position qty) at the
+        # call sites (3 on entry, 2 after TP1, 1 after TP2): the working
+        # STP then matches what IBKR actually holds, so it can neither
+        # under-close (stray naked contract) nor over-close (flip).
+        stop_order = state.get("stop_order") or getattr(state.get("stop_trade"), "order", None)
         if stop_order is None or int(remaining) <= 0:
             return
+        state["stop_order"] = stop_order
         stop_price = float(
             getattr(stop_order, "auxPrice", 0)
             or state.get("stop_price_initial")
@@ -2222,7 +2530,9 @@ class PaperTrader:
         if self._trade_working(state.get("stop_trade")):
             stop_order.totalQuantity = int(remaining)
             try:
-                state["stop_trade"] = self.ib.placeOrder(state["contract"], stop_order)
+                state["stop_trade"] = self.ib.placeOrder(
+                    self._qualified_contract(state["contract"]), stop_order
+                )
                 return
             except Exception:
                 log.warning("Stop quantity resize failed for %s", symbol, exc_info=True)
@@ -2232,6 +2542,49 @@ class PaperTrader:
         state["stop_trade"] = self._place(state["contract"], fresh)
         state["stop_order"] = fresh
         log.info("Stop re-placed fresh for %s x%s @ %s (previous stop was done)", symbol, remaining, stop_price)
+
+    def _live_ema50(self, symbol: str) -> float | None:
+        """Live 1-minute 50-period EMA for ``symbol`` (SPY/QQQ/IWM), or None.
+
+        Resolution order: explicit ``ema50_provider`` (authoritative when
+        set), then scanner hints (``_ema50_hints``, fed each cycle by
+        main.py / alert enrichment), then the shared data_fetcher 1m
+        frame -- but only when that feed is already connected, so a
+        trader-only/test process never opens a market-data socket here.
+        None means "no EMA available": callers keep the static TP2 target.
+        """
+        provider = getattr(self, "ema50_provider", None)
+        if provider is not None:
+            value = None
+            try:
+                if callable(provider):
+                    value = provider(symbol)
+                elif isinstance(provider, dict):
+                    value = provider.get(symbol)
+            except Exception:
+                log.debug("ema50_provider failed for %s", symbol, exc_info=True)
+                return None
+            try:
+                number = float(value) if value is not None else None
+            except (TypeError, ValueError):
+                number = None
+            return number if (number is not None and number > 0 and not math.isnan(number)) else None
+        hint = (getattr(self, "_ema50_hints", None) or {}).get(symbol)
+        try:
+            hint_value = float(hint) if hint is not None else None
+        except (TypeError, ValueError):
+            hint_value = None
+        if hint_value is not None and hint_value > 0 and not math.isnan(hint_value):
+            return hint_value
+        try:
+            from data_fetcher import connection_status, fetch_bars
+
+            if not connection_status().get("connected"):
+                return None
+            return ema50_from_bars(fetch_bars(symbol, 1))
+        except Exception:
+            log.debug("1m 50-EMA fetch failed for %s", symbol, exc_info=True)
+            return None
 
     def _live_price(self, contract) -> float | None:
         """Best available live price for ``contract`` via reqTickers, or None."""
@@ -2314,6 +2667,21 @@ class PaperTrader:
         exit_types = {str(item.get("type") or "").upper() for item in exits}
         exited_qty = sum(int(item.get("qty") or 0) for item in exits)
         side = str((journal or {}).get("side") or ("BUY" if qty > 0 else "SELL")).upper()
+        # Stale-journal guard: an OPEN journal trade from an older trade
+        # whose side disagrees with the LIVE qty sign (e.g. Dec-15 QQQ
+        # LONG journal vs today's live SHORT) must not supply levels —
+        # rebuilding from it re-arms wrong-side exits. Synthesize from
+        # the live quantity/average cost instead.
+        if journal is not None and qty and side != ("BUY" if qty > 0 else "SELL"):
+            log.warning(
+                "Recovered %s: journal side %s disagrees with live qty %s; "
+                "ignoring stale journal levels", symbol, side, qty,
+            )
+            journal = None
+            exits = []
+            exit_types = set()
+            exited_qty = 0
+            side = "BUY" if qty > 0 else "SELL"
         exit_side = "SELL" if side == "BUY" else "BUY"
         entry = float((journal or {}).get("entry_price") or entry_quote or 0)
         root = SYMBOLS.get(symbol, "")
@@ -2356,6 +2724,10 @@ class PaperTrader:
             "entry_time": (journal or {}).get("entry_time"),
             "tp1_price": float(tp1 or 0),
             "tp2_price": float(tp2 or 0),
+            "tp2_label": TP2_LABEL,
+            "ema50": None,
+            "tp2_ema50": None,
+            "stop_pct": float(getattr(self, "_stop_pct", 0.12) or 0.12),
             "stop_price_initial": float(stop or 0),
             "reference_price": entry,
             "tick": tick,
@@ -2408,6 +2780,20 @@ class PaperTrader:
                     state["tp1_trade"] = trade
                 elif state["tp2_price"] and abs(lmt - state["tp2_price"]) < 1e-9:
                     state["tp2_trade"] = trade
+                elif (
+                    state["tp2_trade"] is None
+                    and not state["tp2_done"]
+                    and state["tp1_price"]
+                    and (
+                        lmt > state["tp1_price"]
+                        if state["side"] == "BUY"
+                        else lmt < state["tp1_price"]
+                    )
+                ):
+                    # TP2 tracks the 1m 50-EMA, so its resting price may
+                    # have moved from the journal level before the restart.
+                    state["tp2_trade"] = trade
+                    state["tp2_price"] = lmt
         return state
 
     def _maybe_tighten_runner(self, symbol: str, state: dict, price: float | None) -> list[str]:
@@ -2450,7 +2836,9 @@ class PaperTrader:
         order.orderRef = ORDER_REF
         order.account = self.account or ""
         try:
-            state["trailing_trade"] = self.ib.placeOrder(state["contract"], order)
+            state["trailing_trade"] = self.ib.placeOrder(
+                self._qualified_contract(state["contract"]), order
+            )
         except Exception:
             log.warning("Runner trail tighten placement failed %s", symbol, exc_info=True)
             return []
@@ -2463,6 +2851,90 @@ class PaperTrader:
         return [
             f"runner trail tightened {symbol}: profit >+{RUNNER_TRAIL_TIGHTEN_AT_PCT:g}% "
             f"from entry, trail {base_pct:g}% -> {effective:g}% (stop {new_stop})"
+        ]
+
+    def _cancel_working_orders_for_symbol(self, symbol: str) -> int:
+        """Cancel every working IBKR order attributed to ``symbol``."""
+        if self.ib is None:
+            return 0
+        cancelled = 0
+        try:
+            trades = list(self.ib.openTrades())
+        except Exception:
+            log.warning("Watchdog cancel: openTrades failed for %s", symbol, exc_info=True)
+            return 0
+        for trade in trades:
+            if not self._order_is_working(trade):
+                continue
+            try:
+                if display_name(trade.contract.symbol) != symbol:
+                    continue
+            except Exception:
+                continue
+            try:
+                self.ib.cancelOrder(trade.order)
+                cancelled += 1
+            except Exception:
+                log.warning("Watchdog cancel failed for %s order %s", symbol, getattr(trade.order, "orderId", ""), exc_info=True)
+        return cancelled
+
+    def _watchdog_flatten_if_breached(self, symbol, state, qty, price, when, contract=None) -> list[str]:
+        """Hard initial-stop watchdog for one open symbol.
+
+        Every cycle: if the symbol holds any position (``qty != 0``) and
+        live ``price`` has reached/breached the trade's
+        ``initial_stop_price`` in the trade's favour direction (LONG
+        ``price <= stop``, SHORT ``price >= stop``), cancel ALL working
+        orders for the symbol and market-flatten the ENTIRE remaining
+        live position. Backstop to the working STP: even if that STP
+        was mis-sized (e.g. closed only 1 of 2 contracts after TP1) or
+        orphaned, no contract can ride past the initial stop naked.
+        """
+        assert self.ib is not None
+        try:
+            live_qty = float(qty or 0)
+        except (TypeError, ValueError):
+            return []
+        if live_qty == 0:
+            return []
+        side = str(state.get("side") or ("BUY" if live_qty > 0 else "SELL"))
+        stop_price = float(state.get("stop_price_initial") or 0)
+        if not initial_stop_breached(side, price, stop_price):
+            return []
+        held = int(round(abs(live_qty)))
+        if held <= 0:
+            return []
+        contract = contract or state.get("contract")
+        if contract is None:
+            log.error("Hard initial-stop watchdog %s: no contract to flatten x%s", symbol, held)
+            return [
+                f"hard initial-stop watchdog {symbol}: price {float(price):g} breached "
+                f"initial stop {stop_price:g} but no contract available to flatten x{held}"
+            ]
+        exit_side = "SELL" if live_qty > 0 else "BUY"
+        log.error(
+            "Hard initial-stop watchdog %s: price %s breached initial stop %s (side %s); "
+            "cancelling all working orders and market-flattening x%s",
+            symbol, price, stop_price, side, held,
+        )
+        cancelled = self._cancel_working_orders_for_symbol(symbol)
+        self._place(contract, MarketOrder(exit_side, held))
+        # Journal: account every not-yet-exited contract as STOP at the
+        # breach price so the trade closes (TP1 x1 + STOP x2 after TP1).
+        journal = self._open_journal_trade(symbol)
+        if journal is not None:
+            recorded = sum(int(item.get("qty") or 0) for item in journal.get("exits") or [])
+            total = int(journal.get("quantity") or state.get("quantity") or held)
+            account_qty = max(held, total - recorded) if total else held
+            closed = self._record_journal_exit(symbol, "STOP", float(price), account_qty, when)
+            if closed is None and self._open_journal_trade(symbol) is not None:
+                self._record_journal_exit(symbol, "FLATTEN", float(price), account_qty, when)
+        self._scaled_positions.pop(symbol, None)
+        self._finish_journal_trade(symbol, when)
+        return [
+            f"hard initial-stop watchdog {symbol}: price {float(price):g} breached "
+            f"initial stop {stop_price:g}; cancelled {cancelled} working order(s), "
+            f"market-flattened x{held} @ {float(price):g}"
         ]
 
     def _reconcile_symbol(self, symbol, qty, entry_quote, contract, working, when, price_hints) -> list[str]:
@@ -2485,6 +2957,8 @@ class PaperTrader:
         if held <= 0:
             return actions
         hint = (price_hints or {}).get(symbol)
+        if not hint:
+            hint = (getattr(self, "_price_hints", None) or {}).get(symbol)
         price = float(hint) if hint else self._live_price(state.get("contract") or contract)
         if price:
             state["last_price"] = price
@@ -2495,11 +2969,119 @@ class PaperTrader:
                     if state.get("side") == "BUY"
                     else min(float(state.get("best_price") or entry), price)
                 )
+        # Hard initial-stop watchdog FIRST, every cycle: price at/past
+        # the initial stop with any live quantity -> cancel everything
+        # for the symbol and market-flatten the whole remainder, before
+        # any TP/stop restore logic can re-arm partial protection.
+        watchdog = self._watchdog_flatten_if_breached(
+            symbol, state, qty, price, when, contract=contract
+        )
+        if watchdog:
+            return watchdog
         exit_side = str(state.get("exit_side") or ("SELL" if state.get("side") == "BUY" else "BUY"))
         tp1_done = bool(state.get("tp1_done")) or self._trade_filled(state.get("tp1_trade"))
         tp2_done = bool(state.get("tp2_done")) or self._trade_filled(state.get("tp2_trade"))
         tp2_price = float(state.get("tp2_price") or 0)
         tp2_qty = int(state.get("tp2_qty") or 0)
+        # Dynamic TP2: track the live 1m 50-EMA every cycle while TP2 is
+        # still working. Recompute the tick-rounded, profit-floor-clamped
+        # target; if live price already crossed the updated target,
+        # market-close the TP2 leg at once (cancelling any resting TP2
+        # limit first, then the usual TP1+TP2 runner-trail activation).
+        # Otherwise modify the resting TP2 limit in place (same orderId)
+        # when the target moved by at least one tick. With no EMA
+        # available the static target stands and the legacy missed-TP2
+        # handling below applies unchanged.
+        if not tp2_done and tp2_qty > 0 and not state.get("trailing_active"):
+            entry_for_tp2 = float(state.get("entry_price") or 0)
+            tick_for_tp2 = float(
+                state.get("tick") or FUTURE_TICK.get(SYMBOLS.get(symbol, ""), 0.01)
+            )
+            ema50 = self._live_ema50(symbol)
+            if ema50 and entry_for_tp2 > 0:
+                state["ema50"] = float(ema50)
+                state["tp2_ema50"] = float(ema50)
+                new_tp2 = dynamic_tp2_price(
+                    str(state.get("side") or "BUY"),
+                    entry_for_tp2,
+                    float(ema50),
+                    float(state.get("stop_pct") or getattr(self, "_stop_pct", 0.12) or 0.12),
+                    tick_for_tp2,
+                    fallback=tp2_price or None,
+                    tp1_price=float(state.get("tp1_price") or 0) or None,
+                )
+                if new_tp2 and held >= 2 and tp2_crossed(state.get("side"), price, new_tp2):
+                    if self._trade_working(state.get("tp2_trade")):
+                        try:
+                            self.ib.cancelOrder(state["tp2_trade"].order)
+                        except Exception:
+                            log.warning("Cancel crossed TP2 failed %s", symbol, exc_info=True)
+                    close_trade = self._place(
+                        state["contract"], MarketOrder(exit_side, tp2_qty)
+                    )
+                    if tp1_done and not state.get("tp1_done"):
+                        state["tp1_done"] = True
+                        self._record_journal_exit(
+                            symbol, "TP1", state.get("tp1_price"), int(state.get("tp1_qty") or 0), when
+                        )
+                    state["tp2_price"] = float(new_tp2)
+                    state["tp2_done"] = True
+                    tp2_done = True
+                    tp2_price = float(new_tp2)
+                    state["tp2_trade"] = close_trade
+                    self._record_journal_exit(symbol, "TP2", float(new_tp2), tp2_qty, when)
+                    remaining_after_tp2 = max(0, held - tp2_qty)
+                    actions.append(
+                        f"TP2 crossed {symbol}: live {price:g} past updated 1m 50-EMA "
+                        f"{TP2_LABEL} {float(new_tp2):g} (EMA50 {float(ema50):g}); "
+                        f"market-closed TP2 leg x{tp2_qty}"
+                    )
+                    if trailing_allowed(
+                        int(state.get("quantity") or 0),
+                        bool(state.get("tp1_done")),
+                        True,
+                    ):
+                        actions.extend(
+                            self._activate_trailing(symbol, state, max(1, remaining_after_tp2))
+                        )
+                        actions.extend(self._maybe_tighten_runner(symbol, state, price))
+                    elif remaining_after_tp2 > 0:
+                        self._resize_fixed_stop(symbol, state, remaining_after_tp2)
+                        actions.append(
+                            f"TP2 filled {symbol}: stop qty -> {remaining_after_tp2} "
+                            "(fixed stop held, no trail until TP1+TP2 with a runner)"
+                        )
+                    return actions
+                if new_tp2:
+                    if (
+                        tp2_price > 0
+                        and abs(float(new_tp2) - tp2_price) >= tick_for_tp2 - 1e-9
+                        and self._trade_working(state.get("tp2_trade"))
+                    ):
+                        tp2_order = state["tp2_trade"].order
+                        old_tp2 = tp2_price
+                        tp2_order.lmtPrice = float(new_tp2)
+                        try:
+                            state["tp2_trade"] = self.ib.placeOrder(
+                                self._qualified_contract(state["contract"]), tp2_order
+                            )
+                        except Exception:
+                            log.warning("TP2 modify failed %s", symbol, exc_info=True)
+                            tp2_order.lmtPrice = old_tp2
+                        else:
+                            state["tp2_price"] = float(new_tp2)
+                            tp2_price = float(new_tp2)
+                            actions.append(
+                                f"TP2 updated {symbol}: 1m 50-EMA target {old_tp2:g} -> "
+                                f"{float(new_tp2):g} ({TP2_LABEL}, modified order "
+                                f"{getattr(tp2_order, 'orderId', '')})"
+                            )
+                    else:
+                        # Not working yet (deferred/restore below) or a
+                        # sub-tick/no move: sync state so a restored TP2
+                        # is placed at the dynamic target.
+                        state["tp2_price"] = float(new_tp2)
+                        tp2_price = float(new_tp2)
         crossed_tp2 = bool(
             price
             and tp2_price > 0
@@ -2710,11 +3292,27 @@ class PaperTrader:
         actions: list[str] = []
         actions.extend(self._reconcile_open_positions(when, price_hints=price_hints))
         for symbol, state in list(self._scaled_positions.items()):
+            if self._scaled_positions.get(symbol) is not state:
+                continue  # watchdog/reconcile already closed this bracket
             # Clean up finished brackets.
             try:
                 held_qty = self._positions().get(symbol, 0.0)
             except Exception:
                 held_qty = None
+            # Hard initial-stop watchdog backstop (reconcile above is the
+            # primary path): fresh hint/quote only, never a stale price.
+            if held_qty:
+                backstop_price = (price_hints or {}).get(symbol) or (
+                    getattr(self, "_price_hints", None) or {}
+                ).get(symbol)
+                if not backstop_price:
+                    backstop_price = self._live_price(state.get("contract"))
+                watchdog = self._watchdog_flatten_if_breached(
+                    symbol, state, held_qty, backstop_price, when
+                )
+                if watchdog:
+                    actions.extend(watchdog)
+                    continue
             # A TP limit that filled this cycle must be recorded below before
             # any flat-position cleanup mislabels it as a trailing-stop exit.
             _tp_pending = (
@@ -2797,7 +3395,23 @@ class PaperTrader:
                 remaining = stop_quantity_after_fills(
                     total_qty, bool(state["tp1_done"]), bool(state["tp2_done"])
                 )
-                if trailing_allowed(total_qty, bool(state["tp1_done"]), bool(state["tp2_done"])):
+                # The working STP must ALWAYS match abs(live IBKR qty)
+                # (3 -> 2 after TP1), even if local done-flags lag.
+                live_remaining = int(round(abs(float(held_qty)))) if held_qty else None
+                if live_remaining is not None:
+                    remaining = live_remaining
+                # Trail only when flags AND live qty agree a runner is
+                # left: a stale tp2_done flag with 2 live contracts must
+                # resize the fixed stop to 2, never arm a trail.
+                runner_qty_live = int(state.get("runner_qty") or 0)
+                trailing_ok = trailing_allowed(
+                    total_qty, bool(state["tp1_done"]), bool(state["tp2_done"])
+                ) and (
+                    live_remaining is None
+                    or runner_qty_live <= 0
+                    or live_remaining <= runner_qty_live
+                )
+                if trailing_ok:
                     # BOTH TP1 and TP2 filled and a runner remains: this is
                     # the only point a trailing stop may be attached.
                     actions.extend(self._activate_trailing(symbol, state, remaining))
@@ -2900,7 +3514,9 @@ class PaperTrader:
             state["trailing_order"].totalQuantity = remaining
             state["trailing_qty"] = remaining
             try:
-                state["trailing_trade"] = self.ib.placeOrder(state["contract"], state["trailing_order"])
+                state["trailing_trade"] = self.ib.placeOrder(
+                    self._qualified_contract(state["contract"]), state["trailing_order"]
+                )
             except Exception:
                 log.warning("Trailing stop resize failed for %s", symbol, exc_info=True)
                 return [f"TP1+TP2 filled {symbol}: trailing stop resize failed"]
@@ -2924,7 +3540,9 @@ class PaperTrader:
         trail_order.orderRef = ORDER_REF
         trail_order.account = self.account or ""
         try:
-            trail_trade = self.ib.placeOrder(state["contract"], trail_order)
+            trail_trade = self.ib.placeOrder(
+                self._qualified_contract(state["contract"]), trail_order
+            )
         except Exception:
             log.warning("Trailing stop placement failed for %s", symbol, exc_info=True)
             return [f"TP1+TP2 filled {symbol}: trailing stop failed"]

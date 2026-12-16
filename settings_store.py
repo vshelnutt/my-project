@@ -26,6 +26,7 @@ from config import (
     MAX_DAILY_LOSS,
     MAX_SHARES_PER_TRADE,
     RSI_OVERBOUGHT,
+    REQUIRED_ORDER_QTY,
     RSI_OVERSOLD,
     RTH_END_CT,
     RTH_START_CT,
@@ -217,6 +218,17 @@ def interpret_settings(raw: dict | None, *, strict: bool) -> dict:
         if strict:
             raise ValueError("MAX_SHARES_PER_TRADE must be a whole number")
         shares = DEFAULTS["MAX_SHARES_PER_TRADE"]
+    # Strict 3-contract lock (all-or-nothing): order_qty is ALWAYS 3 so
+    # the TP1 (1) -> TP2 (1) -> Runner (1) system never runs half-baked
+    # at 1 or 2 contracts. Toggling MAX_CONCURRENT_POSITIONS (e.g. to
+    # 2 Max) never touches this value, and saving any other quantity is
+    # rejected (strict) or coerced back to 3 (load/coerce).
+    if int(shares) != int(REQUIRED_ORDER_QTY):
+        if strict:
+            raise ValueError(
+                f"MAX_SHARES_PER_TRADE must be exactly {int(REQUIRED_ORDER_QTY)} contracts"
+            )
+        shares = DEFAULTS["MAX_SHARES_PER_TRADE"]
 
     raw_concurrent, _ = _pick(source, "MAX_CONCURRENT_POSITIONS", *_ALIASES["MAX_CONCURRENT_POSITIONS"])
     concurrent = _minutes_value(
@@ -401,6 +413,8 @@ def assemble_state(
             "signal": row.get("signal") or "",
             "local_symbol": row.get("local_symbol"),
             "ema9": row.get("ema9"),
+            "ema50": row.get("ema50"),
+            "ema50_1m": row.get("ema50_1m"),
             "avg_range": row.get("avg_range"),
             "trigger_range": row.get("trigger_range"),
             "trigger_move": row.get("trigger_move"),

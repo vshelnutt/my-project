@@ -69,6 +69,8 @@ def _plain_rows(rows: list[dict]) -> list[dict]:
                 "signal": row.get("signal") or "",
                 "local_symbol": row.get("local_symbol"),
                 "ema9": {str(k): (None if (row.get("ema9") or {}).get(k) is None else round(float(row["ema9"][k]), 2)) for k in (1, 3, 5)} if isinstance(row.get("ema9"), dict) else row.get("ema9"),
+                "ema50": {str(k): (None if (row.get("ema50") or {}).get(k) is None else round(float(row["ema50"][k]), 2)) for k in (1, 3, 5)} if isinstance(row.get("ema50"), dict) else row.get("ema50"),
+                "ema50_1m": (None if row.get("ema50_1m") is None else round(float(row["ema50_1m"]), 2)) if row.get("ema50_1m") is not None else ((row.get("ema50") or {}).get(1) if isinstance(row.get("ema50"), dict) else None),
                 "avg_range": row.get("avg_range"),
                 "trigger_range": row.get("trigger_range"),
                 "trigger_move": row.get("trigger_move"),
@@ -308,6 +310,32 @@ def _cycle(book: MasterBook, trader: PaperTrader) -> int:
             f"(single best this cycle; max concurrent {settings.get('MAX_CONCURRENT_POSITIONS', 3)}): {kept}",
             flush=True,
         )
+    # Seed the trader's live 1m 50-EMA hints from this cycle's scan rows
+    # so TP2 tracking updates even for open positions with no fresh alert.
+    try:
+        trader._ema50_hints = {
+            row["symbol"]: float(row["ema50_1m"])
+            for row in rows
+            if isinstance(row, dict)
+            and row.get("symbol")
+            and row.get("ema50_1m") is not None
+        }
+    except Exception:
+        logging.getLogger("scanner").debug("EMA50 hint seeding failed", exc_info=True)
+    # Seed live 1m price hints from the scan rows so the trader's hard
+    # initial-stop watchdog can flatten open positions on symbols with
+    # no fresh alert this cycle (process() also reads reqTickers).
+    try:
+        trader._price_hints = {
+            row["symbol"]: float(row["close"][1])
+            for row in rows
+            if isinstance(row, dict)
+            and row.get("symbol")
+            and isinstance(row.get("close"), dict)
+            and row["close"].get(1) is not None
+        }
+    except Exception:
+        logging.getLogger("scanner").debug("Price hint seeding failed", exc_info=True)
     actions = trader.process(ranked, settings=settings)
     for line in actions:
         print(line, flush=True)

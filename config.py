@@ -109,6 +109,11 @@ RTH_END_CT = "14:55"
 ENABLE_AUTO_TRADE = False
 
 MAX_SHARES_PER_TRADE = 3
+# Strict all-or-nothing entry size: the TP1 (1) -> TP2 (1) -> Runner (1)
+# scaled system only ever runs at exactly 3 contracts. Any other
+# order_qty is refused at entry (settings lock + trader guard), never
+# silently traded at 1 or 2 contracts.
+REQUIRED_ORDER_QTY = 3
 MAX_OPEN_POSITIONS_PER_SYMBOL = 1
 ORDER_COOLDOWN_SECONDS = 300
 STOP_LOSS_DOLLARS = 0.25
