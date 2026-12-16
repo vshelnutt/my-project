@@ -78,11 +78,20 @@ class _FakeIB:
         self.account_summary = {}  # tag -> float
         self.pnl_value = float("nan")
         self.fresh_pnl_value = float("nan")
+        self.sleeps = []
+        self.req_positions_calls = 0
+        self.req_executions_calls = 0
+        self.req_executions_filters = []
+        self.executions_payload = []
+        # When set, reqPositions() clears positions_map (fills "clear"
+        # only on the forced re-request, like a slow flatten fill).
+        self.clear_positions_on_req_positions = False
 
     def isConnected(self):
         return True
 
-    def sleep(self, _s):
+    def sleep(self, seconds):
+        self.sleeps.append(seconds)
         return None
 
     def placeOrder(self, contract, order):
@@ -127,14 +136,30 @@ class _FakeIB:
     def cancelPnL(self, account):
         self.cancelled_pnl.append(account)
 
-    def reqAccountSummary(self, account, tag, group=""):
-        if tag not in self.account_summary:
-            return []
-        return [SimpleNamespace(tag=tag, value=str(self.account_summary[tag]))]
+    def reqPositions(self):
+        self.req_positions_calls += 1
+        if self.clear_positions_on_req_positions:
+            self.positions_map.clear()
+        return self.positions()
 
-    def accountSummary(self, account):
+    def reqExecutions(self, exec_filter=None):
+        self.req_executions_calls += 1
+        self.req_executions_filters.append(exec_filter)
+        return list(self.executions_payload)
+
+    def reqAccountSummary(self, *args, **kwargs):
+        # ib_insync's real signature is reqAccountSummary() (all accounts);
+        # accept the older (account, tag, group) shape too.
+        if args and isinstance(args[1] if len(args) > 1 else "", str) and "," not in str(args[1] if len(args) > 1 else ""):
+            tag = args[1]
+            if tag not in self.account_summary:
+                return []
+            return [SimpleNamespace(tag=tag, value=str(self.account_summary[tag]))]
+        return self.accountSummary()
+
+    def accountSummary(self, account=""):
         return [
-            SimpleNamespace(tag=tag, value=str(value))
+            SimpleNamespace(tag=tag, value=str(value), account="DU1")
             for tag, value in self.account_summary.items()
         ]
 
@@ -190,15 +215,21 @@ class DailyPnlTests(unittest.TestCase):
         self.assertEqual(value, -65.0)
         self.assertEqual(trader._pnl_day, date(2026, 12, 16))
         self.assertIn("DU1", fake.cancelled_pnl)
+        # Split fields come from the same IBKR account values.
+        acct = trader._account_pnl(now)
+        self.assertEqual(acct["realized_pnl"], -40.0)
+        self.assertEqual(acct["unrealized_pnl"], -25.0)
 
-    def test_new_day_with_no_sources_resets_to_zero(self):
+    def test_new_day_with_no_sources_is_none_never_stale_or_invented(self):
         trader, fake, _c = _fake_trader()
         trader._pnl = SimpleNamespace(dailyPnL=161.52)
         trader._pnl_day = date(2026, 12, 15)
         fake.fresh_pnl_value = float("nan")
         fake.account_summary = {}
         now = datetime(2026, 12, 16, 0, 30, tzinfo=CT)
-        self.assertEqual(trader._daily_pnl(now), 0.0)
+        # No IBKR source yet: None (unknown), never yesterday's 161.52
+        # and never a locally invented 0.0.
+        self.assertIsNone(trader._daily_pnl(now))
 
     def test_same_day_fresh_req_pnl_wins(self):
         trader, fake, _c = _fake_trader()
@@ -209,7 +240,10 @@ class DailyPnlTests(unittest.TestCase):
         self.assertEqual(trader._daily_pnl(now), -123.25)
         self.assertEqual(fake.cancelled_pnl, [])
 
-    def test_journal_today_realized_fallback_when_ib_pnl_unavailable(self):
+    def test_journal_never_supplies_pnl_when_ibkr_unavailable(self):
+        # SSOT rule (2026-12-16 flatten audit): local journal math must
+        # never stand in for IBKR P&L, even when the journal has today's
+        # exits. No IBKR source -> None, full stop.
         trader, fake, contract = _fake_trader()
         base = datetime(2026, 12, 16, 9, 51, tzinfo=CT)
         trader._record_open_trade("IWM", "BUY", (2604.60, 2607.50, 2610.70, 2601.30), contract, base)
@@ -217,23 +251,61 @@ class DailyPnlTests(unittest.TestCase):
         trader._pnl = SimpleNamespace(dailyPnL=float("nan"))
         trader._pnl_day = date(2026, 12, 16)
         fake.account_summary = {}
-        value = trader._daily_pnl(base + timedelta(minutes=20))
-        # (2600.9-2604.6)*3*5 = -55.5 realized today (IWM root M2K, $5/pt).
-        self.assertEqual(value, -55.5)
+        self.assertIsNone(trader._daily_pnl(base + timedelta(minutes=20)))
+        acct = trader._account_pnl(base + timedelta(minutes=20))
+        self.assertIsNone(acct["realized_pnl"])
+        self.assertIsNone(acct["daily_pnl"])
 
-    def test_yesterdays_journal_exits_do_not_count_today(self):
-        trader, fake, contract = _fake_trader()
-        yesterday = datetime(2026, 12, 15, 15, 0, tzinfo=CT)
-        trader._record_open_trade("SPY", "BUY", (6000.50, 6006.00, 6012.00, 5994.00), contract, yesterday)
-        trader._record_journal_exit("SPY", "TP1", 6006.00, 1, yesterday + timedelta(minutes=5))
+    def test_account_values_win_over_stale_req_pnl_after_flatten(self):
+        # The reported freeze: dashboard stuck at 161.52 while IBKR's
+        # account values already moved (+$800 flatten). AccountValues
+        # RealizedPnL is authoritative and wins over the lagging
+        # reqPnL subscription object.
+        trader, fake, _c = _fake_trader()
+        trader._pnl = SimpleNamespace(dailyPnL=161.52, realizedPnL=161.52, unrealizedPnL=800.0)
+        trader._pnl_day = date(2026, 12, 16)
+        fake.account_summary = {
+            "RealizedPnL": 961.52,
+            "UnrealizedPnL": 0.0,
+            "NetLiquidation": 50123.45,
+        }
+        now = datetime(2026, 12, 16, 11, 0, tzinfo=CT)
+        acct = trader._account_pnl(now)
+        self.assertEqual(acct["realized_pnl"], 961.52)
+        self.assertEqual(acct["unrealized_pnl"], 0.0)
+        self.assertEqual(acct["net_liquidation"], 50123.45)
+        self.assertEqual(acct["daily_pnl"], 961.52)
+
+    def test_snapshot_emits_split_ibkr_pnl_fields(self):
+        trader, fake, _c = _fake_trader()
         trader._pnl = SimpleNamespace(dailyPnL=float("nan"))
         trader._pnl_day = date(2026, 12, 16)
+        fake.account_summary = {
+            "RealizedPnL": -40.0,
+            "UnrealizedPnL": 15.5,
+            "NetLiquidation": 49975.5,
+        }
+        snap = trader.snapshot()
+        self.assertEqual(snap["realized_pnl"], -40.0)
+        self.assertEqual(snap["unrealized_pnl"], 15.5)
+        self.assertEqual(snap["net_liquidation"], 49975.5)
+        self.assertEqual(snap["daily_pnl"], -24.5)
+
+    def test_req_pnl_fields_used_when_account_values_missing(self):
+        trader, fake, _c = _fake_trader()
+        trader._pnl = SimpleNamespace(dailyPnL=-10.0, realizedPnL=-30.0, unrealizedPnL=20.0)
+        trader._pnl_day = date(2026, 12, 16)
         fake.account_summary = {}
-        self.assertIsNone(trader._daily_pnl(datetime(2026, 12, 16, 9, 0, tzinfo=CT)))
+        now = datetime(2026, 12, 16, 10, 0, tzinfo=CT)
+        acct = trader._account_pnl(now)
+        self.assertEqual(acct["realized_pnl"], -30.0)
+        self.assertEqual(acct["unrealized_pnl"], 20.0)
+        self.assertEqual(acct["daily_pnl"], -10.0)
+        self.assertIsNone(acct["net_liquidation"])
 
 
 class DashboardDailyPnlTests(unittest.TestCase):
-    def test_stale_runtime_state_pnl_zeroed_by_dashboard(self):
+    def test_stale_runtime_state_pnl_cleared_by_dashboard(self):
         from web_dashboard import _visible_state
 
         state = {
@@ -241,10 +313,22 @@ class DashboardDailyPnlTests(unittest.TestCase):
             "symbols": {},
             "recent_alerts": [],
             "active_alerts": [],
-            "paper": {"daily_pnl": 161.52, "positions": [], "fills": []},
+            "paper": {
+                "daily_pnl": 161.52,
+                "realized_pnl": 161.52,
+                "unrealized_pnl": 10.0,
+                "net_liquidation": 50000.0,
+                "positions": [],
+                "fills": [],
+            },
         }
         out = _visible_state(dict(state, paper=dict(state["paper"])))
-        self.assertEqual(out["paper"]["daily_pnl"], 0.0)
+        # Stale-day snapshot: IBKR values unknown -> None, never frozen,
+        # never a locally invented 0.0.
+        self.assertIsNone(out["paper"]["daily_pnl"])
+        self.assertIsNone(out["paper"]["realized_pnl"])
+        self.assertIsNone(out["paper"]["unrealized_pnl"])
+        self.assertIsNone(out["paper"]["net_liquidation"])
 
     def test_today_runtime_state_pnl_kept(self):
         from web_dashboard import _visible_state
@@ -412,6 +496,58 @@ class RunnerTrailTightenTests(unittest.TestCase):
             base + timedelta(minutes=7), price_hints={"SPY": 6030.0}
         )
         self.assertEqual(len(fake.trades), trades_before)
+
+
+class PostFlattenSyncTests(unittest.TestCase):
+    def test_emergency_flatten_reconciles_positions_executions_and_pnl(self):
+        trader, fake, contract = _fake_trader()
+        base = datetime(2026, 12, 16, 11, 0, tzinfo=CT)
+        fake.positions_map["QQQ"] = (2.0, 26086.0)
+        fake.price_map["MNQ"] = 26100.0
+        fake.account_summary = {
+            "RealizedPnL": 961.52,
+            "UnrealizedPnL": 0.0,
+            "NetLiquidation": 50123.45,
+        }
+        # The flatten fill only becomes visible once positions are
+        # re-requested from IBKR (the 2s retry), like a real fill lag.
+        fake.clear_positions_on_req_positions = True
+        with patch("trader.front_contract", return_value=contract):
+            lines = trader.emergency_flatten(base)
+        joined = " | ".join(lines)
+        self.assertIn("flatten sent for QQQ", joined)
+        self.assertIn("post-flatten sync", joined)
+        self.assertIn("961.52", joined)  # refreshed IBKR realized PnL logged
+        # Forced sync really queried IBKR across all client IDs and
+        # refreshed the reqPnL subscription.
+        self.assertGreaterEqual(fake.req_positions_calls, 1)
+        self.assertGreaterEqual(fake.req_executions_calls, 1)
+        filt = fake.req_executions_filters[0]
+        # ExecutionFilter(clientId=0) = all clients, or None fallback.
+        self.assertTrue(filt is None or getattr(filt, "clientId", 0) == 0)
+        self.assertIn("DU1", fake.cancelled_pnl)
+        # The 2-second retry wait happened before the successful sync.
+        self.assertIn(2, fake.sleeps)
+        snap = trader.snapshot()
+        self.assertEqual(snap["realized_pnl"], 961.52)
+        self.assertEqual(snap["positions"], [])
+
+    def test_resubscribe_all_refreshes_pnl_positions_executions_account(self):
+        trader, fake, _c = _fake_trader()
+        fake.account_summary = {"RealizedPnL": 5.0, "UnrealizedPnL": 1.0}
+        trader._resubscribe_all()
+        self.assertGreaterEqual(fake.req_positions_calls, 1)
+        self.assertGreaterEqual(fake.req_executions_calls, 1)
+        self.assertIsNotNone(trader._pnl)
+        acct = trader._account_pnl(datetime(2026, 12, 16, 10, 0, tzinfo=CT))
+        self.assertEqual(acct["realized_pnl"], 5.0)
+
+    def test_disconnect_handler_drops_stale_pnl_and_marks_dirty(self):
+        trader, fake, _c = _fake_trader()
+        trader._pnl = SimpleNamespace(dailyPnL=161.52)
+        trader._handle_disconnect()
+        self.assertFalse(trader.connected)
+        self.assertIsNone(trader._pnl)
 
 
 if __name__ == "__main__":

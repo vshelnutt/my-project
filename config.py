@@ -22,6 +22,17 @@ IB_PAPER_CLIENT_ID = int(os.getenv("IB_PAPER_CLIENT_ID", "11"))
 # It never collides with the scanner data client (1) or the paper trader (11).
 IB_EOD_CLIENT_ID = int(os.getenv("IB_EOD_CLIENT_ID", "99"))
 
+# Dedicated read-only client for the fills audit (audit_today_fills.py).
+# Execution/position queries are ACCOUNT-wide, not per-client: the audit
+# and the trader's post-flatten sync both use ExecutionFilter(clientId=0),
+# which asks IBKR for fills from ALL client IDs, so fills placed by the
+# paper trader (11), TWS, or a manual flatten are never missed. (The
+# Gateway "Master API Client Id" setting is the streaming equivalent:
+# setting it to 11 would also route every client's execDetails to the
+# paper trader. It is a Gateway-side option; ExecutionFilter(0) needs
+# no Gateway change.)
+IB_AUDIT_CLIENT_ID = int(os.getenv("IB_AUDIT_CLIENT_ID", "98"))
+
 # Orders are refused on port 4001 and on any account that is not a paper DU* id.
 ALLOW_LIVE_ORDERS = False
 

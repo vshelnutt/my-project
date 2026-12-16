@@ -12,10 +12,21 @@ fixed stop cancelled and a TRAIL (TRAIL_PCT of entry) placed on the
 runner. With order_qty < 3 there is no runner, so no trail is ever
 placed. A daily loss breach cancels those orders, flattens the strategy
 symbols, and stops new entries until the next ET date. Daily PnL is
-today-only on the America/Chicago trading day: at the CT boundary the
-reqPnL subscription is cancelled and re-subscribed (account-summary /
-today-journal fallbacks cross-check it), so yesterday's figure never
-carries over. Every cycle also reconciles live IBKR positions against
+today-only on the America/Chicago trading day and is a SINGLE SOURCE
+OF TRUTH from IBKR: realized/unrealized/net-liquidation come from the
+accountValues stream (RealizedPnL/UnrealizedPnL/NetLiquidation tags,
+freshly requested each snapshot) with the reqPnL subscription fields
+as the only fallback. Local journal math NEVER supplies P&L; when no
+IBKR source is live the value is None (unknown), never a carried or
+invented number. At the CT boundary the reqPnL subscription is
+cancelled and re-subscribed so yesterday's figure never carries over.
+Emergency Flatten (and the kill switch) runs a forced post-flatten
+sync: reqExecutions (ExecutionFilter clientId=0, i.e. ALL client IDs,
+so manual/other-client fills are never missed), a fresh reqPositions,
+and a renewed reqPnL subscription, repeated after a 2-second retry
+wait so the dashboard settles to IBKR's numbers as fills clear. On
+every (re)connect the trader re-subscribes reqPnL, positions,
+executions, and account values. Every cycle also reconciles live IBKR positions against
 openTrades(): lost bracket state is rebuilt from the journal, missing
 TP1/TP2/stop children are restored, a TP2 leg price has already crossed
 is market-closed with the runner trail armed at once, and the runner
@@ -712,6 +723,8 @@ class PaperTrader:
         self.connected = False
         self._pnl = None
         self._pnl_day = None  # America/Chicago date the reqPnL sub belongs to
+        self._subs_dirty = False  # set on (dis)connect; resubscribe next chance
+        self._events_wired = False
         self._halted = False
         self._halt_day = None
         self._halt_logged = False
@@ -789,6 +802,8 @@ class PaperTrader:
         self._roll_pnl_day(current)
         if not self._ensure_connected():
             return self._record(["paper gateway unavailable; entries skipped"])
+        if self._subs_dirty:
+            self._resubscribe_all()
 
         assert self.ib is not None
         self.ib.sleep(0.2)
@@ -852,22 +867,55 @@ class PaperTrader:
         if not held:
             return self._record(["flatten: no open paper positions"])
         self._flatten_positions(current)
-        return self._record([f"flatten sent for {', '.join(held)}"])
+        lines = [f"flatten sent for {', '.join(held)}"]
+        # Forced post-flatten reconciliation: fills/PnL at IBKR lag the
+        # order placement, so re-query positions, executions (all
+        # client IDs), and PnL now and again after a 2s retry wait.
+        # Without this the dashboard badge froze at its pre-flatten
+        # value while IBKR had already booked the closing fills.
+        try:
+            lines.extend(self._post_flatten_sync(held))
+        except Exception:
+            log.warning("Post-flatten sync failed", exc_info=True)
+            lines.append("post-flatten sync failed; next cycle will re-read IBKR state")
+        return self._record(lines)
 
     def snapshot(self) -> dict:
-        """Paper P&L, positions, and the local fill log. Safe when disconnected."""
+        """Paper P&L, positions, and the local fill log. Safe when disconnected.
+
+        P&L fields are IBKR's own numbers only (accountValues
+        RealizedPnL/UnrealizedPnL/NetLiquidation, fresh request, with
+        reqPnL fields as fallback): realized_pnl, unrealized_pnl,
+        net_liquidation, and daily_pnl (realized+unrealized, or the
+        reqPnL dailyPnL when only one split leg is available). No
+        local/journal arithmetic ever fills these in.
+        """
+        # A socket that dropped since the last cycle reconnects here
+        # (throttled inside _ensure_connected) instead of serving a
+        # frozen badge until the next scan cycle.
+        if self.connected and self.ib is not None:
+            try:
+                alive = self.ib.isConnected()
+            except Exception:
+                alive = False
+            if not alive:
+                self._ensure_connected()
         connected = bool(self.connected and self.ib is not None and self.ib.isConnected())
+        if connected and self._subs_dirty:
+            self._resubscribe_all()
         positions: list[dict] = []
-        pnl = None
+        acct = {"realized_pnl": None, "unrealized_pnl": None, "net_liquidation": None, "daily_pnl": None, "source": None}
         account = self.account if connected else None
         if connected:
             try:
                 positions = self._position_rows()
-                pnl = self._daily_pnl()
+                acct = self._account_pnl()
             except Exception:
                 log.warning("Paper snapshot failed", exc_info=True)
                 connected = False
                 account = None
+                acct = {"realized_pnl": None, "unrealized_pnl": None, "net_liquidation": None, "daily_pnl": None, "source": None}
+        pnl = acct.get("daily_pnl")
         if connected:
             status = "connected"
         elif self._enabled:
@@ -888,6 +936,10 @@ class PaperTrader:
             "connected": connected,
             "account": account,
             "daily_pnl": None if pnl is None else round(float(pnl), 2),
+            "realized_pnl": None if acct.get("realized_pnl") is None else round(float(acct["realized_pnl"]), 2),
+            "unrealized_pnl": None if acct.get("unrealized_pnl") is None else round(float(acct["unrealized_pnl"]), 2),
+            "net_liquidation": None if acct.get("net_liquidation") is None else round(float(acct["net_liquidation"]), 2),
+            "pnl_source": acct.get("source"),
             "daily_pnl_date": self._ct_today().isoformat(),
             "positions": positions,
             "active_positions": self._active_positions_snapshot(positions),
@@ -1032,8 +1084,44 @@ class PaperTrader:
             self.ib.disconnect()
         self.connected = False
 
+    def _wire_ib_events(self, ib) -> None:
+        """Mark subscriptions dirty on Gateway (re)connect / drop.
+
+        ib_insync fires connectedEvent/disconnectedEvent on the same
+        IB object across reconnects, so handlers are attached once at
+        creation. A disconnect drops the (possibly stale) reqPnL
+        object immediately; a connect flags _subs_dirty so the next
+        _ensure_connected/snapshot/process re-subscribes everything.
+        """
+        if self._events_wired or ib is None:
+            return
+        self._events_wired = True
+        for event_name, handler in (
+            ("connectedEvent", self._handle_connected),
+            ("disconnectedEvent", self._handle_disconnect),
+        ):
+            event = getattr(ib, event_name, None)
+            if event is None:
+                continue
+            try:
+                event += handler
+            except Exception:
+                log.debug("Could not wire %s", event_name, exc_info=True)
+
+    def _handle_connected(self, *args) -> None:
+        self._subs_dirty = True
+        log.info("IBKR paper socket (re)connected; subscriptions marked dirty")
+
+    def _handle_disconnect(self, *args) -> None:
+        self.connected = False
+        self._pnl = None  # never serve a subscription from a dead socket
+        self._subs_dirty = True
+        log.warning("IBKR paper socket disconnected; PnL/execution subscriptions dropped")
+
     def _ensure_connected(self) -> bool:
         if self.connected and self.ib is not None and self.ib.isConnected() and self.account:
+            if self._subs_dirty:
+                self._resubscribe_all()
             return True
         if time.monotonic() < self._next_connect_attempt:
             return False
@@ -1043,6 +1131,7 @@ class PaperTrader:
             if self.ib is None:
                 self.ib = IB()
                 self.ib.RequestTimeout = 20
+                self._wire_ib_events(self.ib)
             if self.ib.isConnected():
                 # Cleanly cancel the old PnL subscription before dropping
                 # the socket so a reconnect never inherits yesterday's
@@ -1074,7 +1163,11 @@ class PaperTrader:
                 return False
             self.account = account
             self._pnl = None  # drop any stale object; subscribe fresh below
-            self._subscribe_pnl()
+            # Reconnect resilience: every fresh session re-subscribes
+            # reqPnL, positions, executions (all client IDs), and
+            # account values, so a Gateway reset never leaves the
+            # dashboard reading a dead subscription.
+            self._resubscribe_all()
             self.ib.sleep(1.0)
             self.connected = True
             self._logged_pnl_gap = False
@@ -1106,9 +1199,143 @@ class PaperTrader:
                 except Exception:
                     log.debug("cancelPnL failed", exc_info=True)
         request = getattr(self.ib, "reqPnL", None)
-        self._pnl = request(self.account) if callable(request) else None
+        try:
+            self._pnl = request(self.account) if callable(request) else None
+        except Exception:
+            log.debug("reqPnL subscribe failed", exc_info=True)
+            self._pnl = None
         self._pnl_day = self._ct_today()
         return self._pnl
+
+    def _refresh_executions(self) -> list:
+        """Fresh executions from IBKR for ALL client IDs (never missed).
+
+        ``ExecutionFilter()`` defaults to clientId=0, which IBKR
+        reads as "every client on this account" — the same query the
+        EOD fallback (read-only client 99) uses to recover fills the
+        paper trader (client 11) placed. Manual/TWS flatten fills are
+        therefore visible here too. Falls back to the no-filter
+        request, then the local executions cache.
+        """
+        if self.ib is None:
+            return []
+        request = getattr(self.ib, "reqExecutions", None)
+        if callable(request):
+            fills = None
+            exec_filter = None
+            try:
+                from ib_insync import ExecutionFilter
+
+                exec_filter = ExecutionFilter()
+            except Exception:
+                exec_filter = None
+            try:
+                fills = request(exec_filter) if exec_filter is not None else request()
+            except TypeError:
+                try:
+                    fills = request()
+                except Exception:
+                    log.debug("reqExecutions failed", exc_info=True)
+                    fills = None
+            except Exception:
+                log.debug("reqExecutions failed", exc_info=True)
+                fills = None
+            if fills is not None:
+                return list(fills)
+        executions = getattr(self.ib, "executions", None)
+        if callable(executions):
+            try:
+                return list(executions())
+            except Exception:
+                return []
+        return []
+
+    def _request_positions(self) -> None:
+        """Force a fresh reqPositions round-trip (best effort)."""
+        if self.ib is None:
+            return
+        request = getattr(self.ib, "reqPositions", None)
+        if not callable(request):
+            return
+        try:
+            request()
+        except TypeError:
+            try:
+                request(self.account)  # type: ignore[arg-type]
+            except Exception:
+                log.debug("reqPositions failed", exc_info=True)
+        except Exception:
+            log.debug("reqPositions failed", exc_info=True)
+
+    def _resubscribe_all(self) -> None:
+        """(Re)subscribe every account stream after a (re)connect.
+
+        reqPnL (fresh object), positions, executions (all client
+        IDs), and the accountValues/account-summary stream. Safe on
+        partial fakes: missing pieces are skipped, never fatal.
+        """
+        if self.ib is None or not self.account:
+            return
+        self._subscribe_pnl()
+        self._request_positions()
+        self._refresh_executions()
+        self._account_values()
+        self._subs_dirty = False
+
+    def _post_flatten_sync(self, symbols: list[str]) -> list[str]:
+        """Forced IBKR reconciliation right after flatten orders are sent.
+
+        Two passes with a 2-second retry wait between them: refresh
+        executions (all client IDs) and positions from IBKR, renew
+        the reqPnL subscription, and re-read the authoritative
+        account values, so the next snapshot/dashboard poll shows
+        IBKR's realized P&L instead of the pre-flatten figure while
+        fills are still clearing.
+        """
+        held = [str(s) for s in symbols]
+        lines: list[str] = []
+        remaining = list(held)
+        for attempt in (1, 2):
+            if attempt == 2:
+                try:
+                    self.ib.sleep(2)
+                except Exception:
+                    time.sleep(2)
+            fills = self._refresh_executions()
+            self._request_positions()
+            try:
+                self.ib.sleep(0.2)
+            except Exception:
+                pass
+            try:
+                positions = self._positions()
+            except Exception:
+                positions = {}
+            self._subscribe_pnl()
+            acct = self._account_pnl()
+
+            def _fmt(value, signed=True):
+                if value is None:
+                    return "—"
+                return f"{float(value):+.2f}" if signed else f"{float(value):.2f}"
+
+            remaining = [s for s in held if float(positions.get(s, 0) or 0) != 0]
+            lines.append(
+                f"post-flatten sync attempt {attempt}: "
+                f"positions={positions or 'flat'} executions={len(fills)} "
+                f"realized={_fmt(acct.get('realized_pnl'))} "
+                f"unrealized={_fmt(acct.get('unrealized_pnl'))} "
+                f"net_liq={_fmt(acct.get('net_liquidation'), signed=False)} "
+                f"daily={_fmt(acct.get('daily_pnl'))} source={acct.get('source') or '—'}"
+            )
+        if remaining:
+            lines.append(
+                f"post-flatten sync: still open {', '.join(remaining)} at IBKR; "
+                "flatten orders may still be working"
+            )
+        else:
+            lines.append("post-flatten sync: flat confirmed at IBKR")
+        return lines
 
     def _roll_pnl_day(self, now: datetime | None = None) -> bool:
         """Reset daily PnL at the Chicago trading-day boundary.
@@ -1133,105 +1360,151 @@ class PaperTrader:
         self._subscribe_pnl()
         return True
 
-    def _account_summary_pnl(self) -> float | None:
-        """Today-only fallback: RealizedPnL + UnrealizedPnL from IBKR."""
-        if self.ib is None or not self.account:
+    @staticmethod
+    def _clean_number(value) -> float | None:
+        """Float or None; IBKR NaN placeholders are 'not yet', not 0."""
+        if value is None or isinstance(value, bool):
             return None
-        total = 0.0
-        found = False
-        for tag in ("RealizedPnL", "UnrealizedPnL"):
-            rows = None
-            request = getattr(self.ib, "reqAccountSummary", None)
-            if callable(request):
+        try:
+            number = float(value)
+        except (TypeError, ValueError):
+            return None
+        return None if math.isnan(number) else number
+
+    def _account_values(self) -> dict[str, float]:
+        """Fresh IBKR account values by tag (authoritative, requested now).
+
+        ib_insync's ``reqAccountSummary()`` takes NO account argument
+        (all accounts, subscription kept updated, blocks until filled)
+        — the previous code called it as ``(account, tag, "")`` per
+        tag, which raised TypeError and silently fell back to the
+        stale ``accountSummary()`` cache. That stale cache is how the
+        badge froze. Here the no-arg request runs first, then the
+        populated summary stream is read and filtered to our account.
+        The (account, tags, group) shape is still tried for other
+        client doubles.
+        """
+        values: dict[str, float] = {}
+        if self.ib is None or not self.account:
+            return values
+        request = getattr(self.ib, "reqAccountSummary", None)
+        if callable(request):
+            for args in (
+                (),
+                (self.account,),
+                (self.account, "RealizedPnL,UnrealizedPnL,NetLiquidation", ""),
+            ):
                 try:
-                    rows = request(self.account, tag, "")
+                    request(*args)
+                    break
                 except TypeError:
-                    try:
-                        rows = request(self.account, tag)
-                    except Exception:
-                        rows = None
+                    continue
+                except Exception:
+                    log.debug("reqAccountSummary failed", exc_info=True)
+                    break
+        summary = getattr(self.ib, "accountSummary", None)
+        rows = None
+        if callable(summary):
+            for args in ((self.account,), ()):
+                try:
+                    rows = summary(*args)
+                    break
+                except TypeError:
+                    continue
                 except Exception:
                     rows = None
-            if not rows:
-                summary = getattr(self.ib, "accountSummary", None)
-                if callable(summary):
-                    try:
-                        rows = summary(self.account)
-                    except Exception:
-                        rows = None
-            for row in rows or []:
-                if getattr(row, "tag", None) != tag:
-                    continue
-                try:
-                    value = float(getattr(row, "value", None))
-                except (TypeError, ValueError):
-                    continue
-                if math.isnan(value):
-                    continue
-                total += value
-                found = True
-        return total if found else None
+                    break
+        for row in rows or []:
+            row_account = getattr(row, "account", "") or ""
+            if row_account and row_account != self.account:
+                continue
+            tag = getattr(row, "tag", None)
+            value = self._clean_number(getattr(row, "value", None))
+            if tag and value is not None:
+                values[str(tag)] = value
+        return values
 
-    def _journal_today_realized(self, now: datetime | None = None) -> float | None:
-        """Today-only realized PnL from journal exits stamped today (CT)."""
-        today = self._ct_today(now)
-        total = 0.0
-        found = False
-        for trade in self._trades or []:
-            for item in trade.get("exits") or []:
-                stamp = item.get("time")
-                if not stamp:
-                    continue
-                try:
-                    moment = datetime.fromisoformat(str(stamp))
-                except ValueError:
-                    continue
-                if moment.tzinfo is None:
-                    moment = moment.replace(tzinfo=CT)
-                if moment.astimezone(CT).date() != today:
-                    continue
-                try:
-                    total += float(item.get("pnl") or 0)
-                except (TypeError, ValueError):
-                    continue
-                found = True
-        return total if found else None
+    def _account_pnl(self, now: datetime | None = None) -> dict:
+        """Split P&L from IBKR only. Never local/journal math.
 
-    def _daily_pnl(self, now: datetime | None = None) -> float | None:
-        """Live today-only daily PnL, never yesterday's carried figure.
-
-        Order: fresh reqPnL belonging to today's Chicago date, then the
-        reqAccountSummary RealizedPnL+UnrealizedPnL cross-check, then
-        today's journal-realized exits. Right after the CT day roll,
-        with no IBKR source live yet, this returns 0.0 (the reset)
-        instead of the stale subscription value.
+        realized/unrealized/net_liquidation: accountValues tags
+        (RealizedPnL / UnrealizedPnL / NetLiquidation) when present,
+        else the same-day reqPnL subscription fields. daily_pnl:
+        realized+unrealized when both split legs are known (this
+        beats a lagging cached reqPnL dailyPnL — the freeze), else
+        the reqPnL dailyPnL. All None when IBKR has not answered yet.
         """
-        rolled = self._roll_pnl_day(now)
+        acct = {
+            "realized_pnl": None,
+            "unrealized_pnl": None,
+            "net_liquidation": None,
+            "daily_pnl": None,
+            "source": None,
+        }
+        if self.ib is None or not self.account:
+            return acct
+        try:
+            self._roll_pnl_day(now)
+        except Exception:
+            log.debug("PnL day roll failed", exc_info=True)
         today = self._pnl_day or self._ct_today(now)
-        if self._pnl is not None and self._pnl_day == today:
-            value = getattr(self._pnl, "dailyPnL", None)
-            if value is not None and not (isinstance(value, float) and math.isnan(value)):
-                try:
-                    result = float(value)
-                except (TypeError, ValueError):
-                    result = None
-                if result is not None and not math.isnan(result):
-                    self._logged_pnl_gap = False
-                    return result
-        fallback = self._account_summary_pnl()
-        if fallback is not None:
+        values = self._account_values()
+        realized = values.get("RealizedPnL")
+        unrealized = values.get("UnrealizedPnL")
+        net_liquidation = values.get("NetLiquidation")
+        from_account_values = realized is not None and unrealized is not None
+
+        def _req_pnl_fields():
+            if self._pnl is None or self._pnl_day != today:
+                return None, None, None
+            return (
+                self._clean_number(getattr(self._pnl, "dailyPnL", None)),
+                self._clean_number(getattr(self._pnl, "realizedPnL", None)),
+                self._clean_number(getattr(self._pnl, "unrealizedPnL", None)),
+            )
+
+        pnl_daily, pnl_realized, pnl_unrealized = _req_pnl_fields()
+        if realized is None and unrealized is None and pnl_daily is None:
+            # A fresh reqPnL subscription starts as NaN placeholders
+            # until the farm answers (verified live: account summary
+            # carries NetLiquidation but no RealizedPnL tag, so the
+            # split legs ride on reqPnL). Pump the event loop once
+            # and re-read instead of serving empty/None after a
+            # post-flatten resubscribe.
+            try:
+                self.ib.sleep(1)
+            except Exception:
+                pass
+            pnl_daily, pnl_realized, pnl_unrealized = _req_pnl_fields()
+        if realized is None:
+            realized = pnl_realized
+        if unrealized is None:
+            unrealized = pnl_unrealized
+
+        daily = None
+        source = None
+        if realized is not None and unrealized is not None:
+            daily = realized + unrealized
+            source = "accountValues" if from_account_values else "reqPnL"
+        elif pnl_daily is not None:
+            daily = pnl_daily
+            source = "reqPnL"
+
+        acct["realized_pnl"] = realized
+        acct["unrealized_pnl"] = unrealized
+        acct["net_liquidation"] = net_liquidation
+        acct["daily_pnl"] = daily
+        acct["source"] = source
+        if daily is not None:
             self._logged_pnl_gap = False
-            return fallback
-        journal = self._journal_today_realized(now)
-        if journal is not None:
-            self._logged_pnl_gap = False
-            return journal
-        if rolled:
-            return 0.0
-        if not self._logged_pnl_gap:
+        elif not self._logged_pnl_gap:
             log.warning("Account daily PnL is not available yet; loss kill switch waits for it")
             self._logged_pnl_gap = True
-        return None
+        return acct
+
+    def _daily_pnl(self, now: datetime | None = None) -> float | None:
+        """IBKR daily P&L (see _account_pnl). None = IBKR has not answered."""
+        return self._account_pnl(now)["daily_pnl"]
 
     def _roll_halt_day(self, now: datetime):
         today = now.astimezone(ET).date() if now.tzinfo else now.date()
@@ -2499,8 +2772,18 @@ class PaperTrader:
         log.error("KILL SWITCH: %s", reason)
         self._halted = True
         self._halt_day = datetime.now(ET).date()
+        try:
+            held = list(self._positions())
+        except Exception:
+            held = []
         self._cancel_our_orders()
         self._flatten_positions(datetime.now(ET))
+        if held:
+            try:
+                for line in self._post_flatten_sync(held):
+                    log.error("%s", line)
+            except Exception:
+                log.warning("Post-flatten sync failed after kill switch", exc_info=True)
 
     def _cancel_our_orders(self):
         # Cancels every remaining child (TP1, TP2, fixed stop, trailing stop)

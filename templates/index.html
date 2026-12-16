@@ -177,7 +177,10 @@ td.wrap{white-space:normal}
       <span class="badge contract" id="contract-SPY">SPY <b>MES</b></span>
       <span class="badge contract" id="contract-QQQ">QQQ <b>MNQ</b></span>
       <span class="badge contract" id="contract-IWM">IWM <b>M2K</b></span>
-      <span id="pnlBadge" class="badge">DAILY PNL —</span>
+      <span id="realizedBadge" class="badge" title="IBKR account RealizedPnL (today)">REALIZED —</span>
+      <span id="unrealizedBadge" class="badge" title="IBKR account UnrealizedPnL">UNREALIZED —</span>
+      <span id="netLiqBadge" class="badge" title="IBKR NetLiquidation">NET LIQ —</span>
+      <span id="pnlBadge" class="badge" title="IBKR daily P&L (reqPnL)">DAILY PNL —</span>
       <span id="killBadge" class="badge">LOSS GUARD OK</span>
       <label class="badge qty-ctl" title="Order quantity (contracts)">QTY
         <input id="orderQtyTop" type="number" min="1" max="500" step="1" aria-label="Order quantity in contracts">
@@ -570,10 +573,20 @@ function renderHeader(state) {
     if (el) el.innerHTML = esc(symbol) + " <b>" + esc(contractLabel(row, symbol)) + "</b>";
   });
   const paper = state.paper || {};
-  const pnl = paper.daily_pnl;
-  const pnlBadge = $("pnlBadge");
-  pnlBadge.textContent = "DAILY PNL " + (pnl == null ? "—" : (Number(pnl) > 0 ? "+" : "") + Number(pnl).toFixed(2));
-  pnlBadge.className = "badge" + (pnl == null ? "" : Number(pnl) >= 0 ? " pnl-pos" : " pnl-neg");
+  // Every P&L badge is bound directly to IBKR's own account values as
+  // written by the scanner (accountValues RealizedPnL/UnrealizedPnL/
+  // NetLiquidation, reqPnL daily). No client-side or journal math.
+  const money = (v, signed) => v == null ? "—" : (signed && Number(v) > 0 ? "+" : "") + Number(v).toFixed(2);
+  const paintBadge = (id, label, v, signed) => {
+    const el = $(id);
+    if (!el) return;
+    el.textContent = label + " " + money(v, signed);
+    el.className = "badge" + (v == null ? "" : signed && Number(v) < 0 ? " pnl-neg" : signed ? " pnl-pos" : "");
+  };
+  paintBadge("realizedBadge", "REALIZED", paper.realized_pnl, true);
+  paintBadge("unrealizedBadge", "UNREALIZED", paper.unrealized_pnl, true);
+  paintBadge("netLiqBadge", "NET LIQ", paper.net_liquidation, false);
+  paintBadge("pnlBadge", "DAILY PNL", paper.daily_pnl, true);
   const kill = $("killBadge");
   if (paper.halted) {
     kill.textContent = "KILL SWITCH ACTIVE";
@@ -644,8 +657,13 @@ function render(state) {
   renderSelector(state, th);
   renderDetail(state, th);
   const paper = state.paper || {};
-  const pnl = paper.daily_pnl;
-  $("pnl").textContent = "Daily P&L " + (pnl == null ? "—" : (Number(pnl) > 0 ? "+" : "") + Number(pnl).toFixed(2)) + (paper.status ? " · " + paper.status : "") + (paper.halted ? " · KILL SWITCH ACTIVE" : "");
+  const moneyText2 = (v, signed) => v == null ? "—" : (signed && Number(v) > 0 ? "+" : "") + Number(v).toFixed(2);
+  $("pnl").textContent = "IBKR Realized " + moneyText2(paper.realized_pnl, true)
+    + " · Unrealized " + moneyText2(paper.unrealized_pnl, true)
+    + " · Net Liq " + moneyText2(paper.net_liquidation, false)
+    + " · Daily " + moneyText2(paper.daily_pnl, true)
+    + (paper.pnl_source ? " (" + paper.pnl_source + ")" : "")
+    + (paper.status ? " · " + paper.status : "") + (paper.halted ? " · KILL SWITCH ACTIVE" : "");
   const positions = paper.positions || [];
   rows($("pos"), positions.map((row) => "<tr><td>" + esc(row.symbol) + "</td><td>" + num(row.qty) + "</td><td>" + num(row.avg_cost) + "</td></tr>").join(""));
   const fills = paper.fills || [];

@@ -238,10 +238,12 @@ def _publish(rows, alerts, fresh, paper, settings, stamp, flatten_lines, trendli
 
 def _write_error(name: str) -> None:
     previous = read_state() or {}
-    # Never persist yesterday's daily_pnl through an overnight error:
-    # the badge/kill switch must reset on the Chicago trading day.
+    # Never persist yesterday's IBKR P&L through an overnight error:
+    # a stale-day snapshot's P&L fields clear to None (unknown) on the
+    # Chicago trading day — never carried, never invented as 0.0.
     paper = previous.get("paper") if isinstance(previous.get("paper"), dict) else None
-    if paper is not None and paper.get("daily_pnl") is not None:
+    pnl_fields = ("daily_pnl", "realized_pnl", "unrealized_pnl", "net_liquidation")
+    if paper is not None and any(paper.get(field) is not None for field in pnl_fields):
         from zoneinfo import ZoneInfo
 
         ct = ZoneInfo("America/Chicago")
@@ -252,7 +254,8 @@ def _write_error(name: str) -> None:
             stale = False
         if stale:
             paper = dict(paper)
-            paper["daily_pnl"] = 0.0
+            for field in pnl_fields:
+                paper[field] = None
             previous["paper"] = paper
     settings = load_settings()
     previous["timestamp"] = datetime.now(ET).strftime("%Y-%m-%d %H:%M:%S ET")

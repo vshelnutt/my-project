@@ -202,19 +202,27 @@ def _state_ct_date(state: dict):
 
 
 def _apply_today_only_pnl(state: dict) -> dict:
-    """Never show yesterday's frozen DAILY PNL badge.
+    """Never show yesterday's frozen P&L badges.
 
-    The trader resets daily_pnl at the Chicago day boundary; this is
-    the dashboard-side guard for a stale runtime_state.json (scanner
-    down/errored overnight): a snapshot from an earlier CT date reads
-    as 0.0 instead of carrying yesterday's figure.
+    The trader binds every P&L field to IBKR (accountValues/reqPnL)
+    for the current Chicago day; this is the dashboard-side guard
+    for a stale runtime_state.json (scanner down/errored overnight):
+    a snapshot from an earlier CT date has its IBKR P&L fields
+    cleared to None (unknown) instead of carrying yesterday's
+    figure — and never a locally invented 0.0.
     """
     paper = state.get("paper") if isinstance(state.get("paper"), dict) else None
-    if paper is None or paper.get("daily_pnl") is None:
+    if paper is None:
+        return state
+    if all(
+        paper.get(field) is None
+        for field in ("daily_pnl", "realized_pnl", "unrealized_pnl", "net_liquidation")
+    ):
         return state
     ref_date = _state_ct_date(state)
     if ref_date is not None and ref_date != datetime.now(CT_ZONE).date():
-        paper["daily_pnl"] = 0.0
+        for field in ("daily_pnl", "realized_pnl", "unrealized_pnl", "net_liquidation"):
+            paper[field] = None
     return state
 
 
