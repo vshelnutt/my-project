@@ -11,13 +11,25 @@ after TP1 alone. Only once both TPs filled and a runner remains is the
 fixed stop cancelled and a TRAIL (TRAIL_PCT of entry) placed on the
 runner. With order_qty < 3 there is no runner, so no trail is ever
 placed. A daily loss breach cancels those orders, flattens the strategy
-symbols, and stops new entries until the next ET date.
+symbols, and stops new entries until the next ET date. Daily PnL is
+today-only on the America/Chicago trading day: at the CT boundary the
+reqPnL subscription is cancelled and re-subscribed (account-summary /
+today-journal fallbacks cross-check it), so yesterday's figure never
+carries over. Every cycle also reconciles live IBKR positions against
+openTrades(): lost bracket state is rebuilt from the journal, missing
+TP1/TP2/stop children are restored, a TP2 leg price has already crossed
+is market-closed with the runner trail armed at once, and the runner
+trail steps down 0.12% -> 0.06% once unrealized profit exceeds +0.40%.
 
-Strict flat-before-reentry lock: no new entry is submitted while the
-target symbol (or, when max_concurrent_positions == 1, any symbol) has
-a non-zero live/internal position or any working order at IBKR. The
-per-symbol post-exit cooldown starts only when the final contract has
-closed and the live position is verified at 0.
+Strict flat-before-reentry lock, per symbol by default: no new entry is
+submitted while the SAME symbol has a non-zero live/internal position or
+any working order at IBKR, so MES/MNQ/M2K each hold at most one active
+trade (max_concurrent_positions defaults to 3). Setting
+max_concurrent_positions == 1 restores the global lock across all symbols.
+The per-symbol post-exit cooldown starts only when the final contract has
+closed and the live position is verified at 0. Within one scan cycle the
+single best-signal arbitrator still submits only the strongest qualifying
+signal; other symbols may enter on later cycles while a trade is open.
 """
 
 from __future__ import annotations
@@ -45,6 +57,7 @@ from config import (
     IB_HOST,
     IB_PAPER_CLIENT_ID,
     IB_PAPER_PORT,
+    MAX_CONCURRENT_POSITIONS as DEFAULT_MAX_CONCURRENT_POSITIONS,
     MAX_DAILY_LOSS,
     MAX_OPEN_POSITIONS_PER_SYMBOL,
     MAX_SHARES_PER_TRADE,
@@ -52,6 +65,8 @@ from config import (
     ORDER_COOLDOWN_SECONDS,
     ORDER_REF,
     ROLLOVER_DAYS_BEFORE_EXPIRY,
+    RUNNER_TRAIL_TIGHTEN_AT_PCT,
+    RUNNER_TRAIL_TIGHTENED_PCT,
     STOP_LOSS_DOLLARS,
     SYMBOLS,
     TAKE_PROFIT_DOLLARS,
@@ -84,6 +99,38 @@ def trailing_allowed(total: int, tp1_filled: bool, tp2_filled: bool) -> bool:
 
 # Runner trailing distance (percent of entry); armed only after TP1+TP2 fill.
 DEFAULT_TRAIL_PCT = float(TRAIL_PCT)
+
+
+def trade_profit_pct(entry_price: float, price: float, side: str) -> float:
+    """Signed unrealized profit percent from entry, in the trade's favour."""
+    try:
+        entry = float(entry_price)
+        current = float(price)
+    except (TypeError, ValueError):
+        return 0.0
+    if entry <= 0 or current <= 0:
+        return 0.0
+    direction = 1.0 if str(side).upper() in ("BUY", "LONG") else -1.0
+    return direction * (current - entry) / entry * 100.0
+
+
+def effective_runner_trail_pct(
+    entry_price: float,
+    price: float,
+    side: str,
+    base_trail_pct: float = DEFAULT_TRAIL_PCT,
+) -> float:
+    """Runner trail distance, stepped down past +0.40% unrealized profit.
+
+    Once the runner is more than RUNNER_TRAIL_TIGHTEN_AT_PCT (0.40%) in
+    profit from entry, the trailing distance tightens from the base
+    TRAIL_PCT (0.12%) to RUNNER_TRAIL_TIGHTENED_PCT (0.06%) to lock in
+    the big move. Exactly +0.40% does not trigger the step-down.
+    """
+    base = float(base_trail_pct or DEFAULT_TRAIL_PCT)
+    if trade_profit_pct(entry_price, price, side) > float(RUNNER_TRAIL_TIGHTEN_AT_PCT):
+        return min(base, float(RUNNER_TRAIL_TIGHTENED_PCT))
+    return base
 
 
 def loss_limit_breached(daily_pnl: float | None, max_daily_loss: float) -> bool:
@@ -577,19 +624,52 @@ def select_best_signals(
     settings: dict | None = None,
     max_concurrent: int | None = None,
 ) -> list[dict]:
-    """Top ``max_concurrent`` ranked signals (default 1: single best signal only)."""
+    """Top ``max_concurrent`` ranked signals (default: configured cap, 3)."""
     if max_concurrent is None:
         raw = _settings_value(
-            settings, "max_concurrent_positions", "MAX_CONCURRENT_POSITIONS", default=1
+            settings,
+            "max_concurrent_positions",
+            "MAX_CONCURRENT_POSITIONS",
+            default=DEFAULT_MAX_CONCURRENT_POSITIONS,
         )
         try:
             max_concurrent = int(raw)
         except (TypeError, ValueError):
-            max_concurrent = 1
+            max_concurrent = int(DEFAULT_MAX_CONCURRENT_POSITIONS)
     limit = max(0, int(max_concurrent))
     if limit == 0:
         return []
     return rank_signals(alerts, rows, settings)[:limit]
+
+
+def select_single_best(
+    alerts: list[dict],
+    rows=None,
+    settings: dict | None = None,
+) -> list[dict]:
+    """Single best-signal arbitrator for one scan cycle.
+
+    At most one signal submits per cycle (the strongest HA-RSI extreme),
+    even when max_concurrent_positions allows 1 trade per index (3)
+    across cycles. A cap of 0 still blocks every cycle.
+    """
+    raw = _settings_value(
+        settings,
+        "max_concurrent_positions",
+        "MAX_CONCURRENT_POSITIONS",
+        default=DEFAULT_MAX_CONCURRENT_POSITIONS,
+    )
+    try:
+        cap = int(raw)
+    except (TypeError, ValueError):
+        cap = int(DEFAULT_MAX_CONCURRENT_POSITIONS)
+    if cap <= 0:
+        return []
+    return rank_signals(alerts, rows, settings)[:1]
+
+
+# Backwards-compatible name for the per-cycle arbitrator.
+arbitrate_single_best = select_single_best
 
 
 arbitrate_signals = select_best_signals
@@ -631,6 +711,7 @@ class PaperTrader:
         self.account: str | None = None
         self.connected = False
         self._pnl = None
+        self._pnl_day = None  # America/Chicago date the reqPnL sub belongs to
         self._halted = False
         self._halt_day = None
         self._halt_logged = False
@@ -647,7 +728,8 @@ class PaperTrader:
         self._trail_pct = DEFAULT_TRAIL_PCT
         self._enabled = False
         # Smart anti-overtrading settings (refreshed from settings.json each cycle).
-        self._max_concurrent = 1
+        # Default 3 = 1 active trade per index; 1 = global lock.
+        self._max_concurrent = int(DEFAULT_MAX_CONCURRENT_POSITIONS)
         self._cooldown_loss_minutes = 20.0
         self._cooldown_win_minutes = 5.0
         self._rth_start = "08:45"
@@ -689,9 +771,11 @@ class PaperTrader:
         if self._trail_pct <= 0:
             self._trail_pct = DEFAULT_TRAIL_PCT
         try:
-            self._max_concurrent = int(active.get("MAX_CONCURRENT_POSITIONS", 1))
+            self._max_concurrent = int(
+                active.get("MAX_CONCURRENT_POSITIONS", DEFAULT_MAX_CONCURRENT_POSITIONS)
+            )
         except (TypeError, ValueError):
-            self._max_concurrent = 1
+            self._max_concurrent = int(DEFAULT_MAX_CONCURRENT_POSITIONS)
         self._cooldown_loss_minutes = float(active.get("COOLDOWN_LOSS_MINUTES", 20))
         self._cooldown_win_minutes = float(active.get("COOLDOWN_WIN_MINUTES", 5))
         self._rth_start = str(active.get("RTH_START_CT", "08:45") or "")
@@ -699,6 +783,10 @@ class PaperTrader:
 
         current = now or datetime.now(ET)
         self._roll_halt_day(current)
+        # Daily PnL is today-only (America/Chicago): roll the reqPnL
+        # subscription at the CT trading-day boundary so yesterday's
+        # figure can never freeze on the badge / kill switch.
+        self._roll_pnl_day(current)
         if not self._ensure_connected():
             return self._record(["paper gateway unavailable; entries skipped"])
 
@@ -727,13 +815,20 @@ class PaperTrader:
 
         self._batch_pending.clear()
         actions: list[str] = []
-        actions.extend(self._manage_scaled_exits(current))
+        price_hints = {
+            str(alert.get("symbol")): float(alert["reference_price"])
+            for alert in alerts
+            if isinstance(alert, dict) and alert.get("symbol") and alert.get("reference_price")
+        }
+        actions.extend(self._manage_scaled_exits(current, price_hints=price_hints))
         # Start any deferred post-exit cooldown whose trade is now verified
         # flat at IBKR (e.g. a flatten that filled between cycles).
         self._reconcile_closed_trade_cooldowns(current)
-        # Single best-signal arbitrator: correlated index signals in one cycle
-        # collapse to the strongest HA-RSI extreme (top max_concurrent).
-        alerts = select_best_signals(alerts, settings=active, max_concurrent=self._max_concurrent)
+        # Single best-signal arbitrator: correlated index signals in ONE
+        # cycle collapse to the strongest HA-RSI extreme only. Other
+        # symbols may still enter on later cycles (up to the per-index
+        # max_concurrent cap) while this trade stays open.
+        alerts = select_single_best(alerts, settings=active)
         for alert in alerts:
             parsed = intent_from_alert(alert)
             if parsed is None:
@@ -793,13 +888,104 @@ class PaperTrader:
             "connected": connected,
             "account": account,
             "daily_pnl": None if pnl is None else round(float(pnl), 2),
+            "daily_pnl_date": self._ct_today().isoformat(),
             "positions": positions,
+            "active_positions": self._active_positions_snapshot(positions),
             "halted": self._halted,
             "fills": list(self._journal[-40:]),
             "status": status,
             "cooldowns": cooldowns,
             "max_concurrent_positions": self._max_concurrent,
         }
+
+    def _active_positions_snapshot(self, live_positions: list[dict] | None = None) -> dict:
+        """Per-symbol active-trade map for the dashboard banner.
+
+        Keyed by SPY/QQQ/IWM with side, qty_open, entry_price,
+        unrealized_pnl (None here; the dashboard fills it from the live
+        scanner price), stage (INITIAL / TP1 HIT / RUNNER TRAIL), and the
+        tp1/tp2/stop_price levels. Live IBKR quantity wins when present;
+        scaled-bracket state supplies the rest, with a bracket synthesized
+        from the live average cost after a restart loses local state.
+        """
+        live = {
+            row["symbol"]: row
+            for row in (live_positions or [])
+            if isinstance(row, dict) and row.get("symbol") in TRADE_SYMBOLS
+        }
+        active: dict[str, dict] = {}
+        for symbol in TRADE_SYMBOLS:
+            state = self._scaled_positions.get(symbol)
+            live_row = live.get(symbol)
+            if state is None and live_row is None:
+                continue
+            if state is not None:
+                total = int(state.get("quantity") or 0)
+                remaining = stop_quantity_after_fills(
+                    total, bool(state.get("tp1_done")), bool(state.get("tp2_done"))
+                )
+                if state.get("trailing_active"):
+                    remaining = int(state.get("trailing_qty") or remaining)
+                qty_open = abs(float(live_row["qty"])) if live_row else float(remaining)
+                if qty_open <= 0:
+                    continue
+                side = "LONG" if state.get("side") == "BUY" else "SHORT"
+                if live_row and float(live_row.get("qty") or 0) != 0:
+                    side = "LONG" if float(live_row["qty"]) > 0 else "SHORT"
+                entry = float(state.get("entry_price") or 0)
+                stage = (
+                    "RUNNER TRAIL"
+                    if state.get("trailing_active")
+                    else "TP1 HIT"
+                    if state.get("tp1_done")
+                    else "INITIAL"
+                )
+                stop_price = (
+                    state.get("current_trailing_stop") or state.get("stop_price")
+                    if state.get("trailing_active")
+                    else state.get("stop_price_initial") or state.get("stop_price")
+                )
+                active[symbol] = {
+                    "side": side,
+                    "qty_open": int(qty_open) if float(qty_open).is_integer() else qty_open,
+                    "entry_price": round(entry, 2) if entry else None,
+                    "unrealized_pnl": None,
+                    "stage": stage,
+                    "tp1": round(float(state.get("tp1_price") or 0), 2) or None,
+                    "tp2": round(float(state.get("tp2_price") or 0), 2) or None,
+                    "stop_price": round(float(stop_price or 0), 2) or None,
+                }
+                continue
+            # Live position with no in-memory bracket (e.g. after a restart):
+            # synthesize INITIAL levels from the live average cost.
+            qty = float(live_row.get("qty") or 0)
+            if qty == 0:
+                continue
+            entry = float(live_row.get("avg_cost") or 0)
+            side_name = "LONG" if qty > 0 else "SHORT"
+            root = SYMBOLS.get(symbol, "")
+            tick = FUTURE_TICK.get(root, 0.01)
+            prices = scaled_bracket_prices(
+                "BUY" if qty > 0 else "SELL",
+                entry,
+                stop_dollars=dollars_from_percent(entry, self._stop_pct),
+                target_dollars=dollars_from_percent(entry, self._target_pct),
+                tick=tick,
+            ) if entry > 0 else None
+            tp1 = tp2 = stop = None
+            if prices is not None:
+                _limit, tp1, tp2, stop = prices
+            active[symbol] = {
+                "side": side_name,
+                "qty_open": int(abs(qty)) if float(abs(qty)).is_integer() else abs(qty),
+                "entry_price": round(entry, 2) if entry else None,
+                "unrealized_pnl": None,
+                "stage": "INITIAL",
+                "tp1": tp1,
+                "tp2": tp2,
+                "stop_price": stop,
+            }
+        return active
 
     def _record(self, lines: list[str]) -> list[str]:
         stamp = datetime.now(ET).strftime("%Y-%m-%d %H:%M:%S ET")
@@ -833,6 +1019,8 @@ class PaperTrader:
     def shutdown(self):
         # On disconnect, drop local trailing state; live child orders share
         # ORDER_REF and are cancelled by flatten/kill-switch while connected.
+        # The next connect reconciles any surviving live position against
+        # ib.openTrades() before managing exits (see _reconcile_* below).
         self._scaled_positions.clear()
         if self.ib is not None and self.ib.isConnected():
             if self.account and self._pnl is not None:
@@ -840,6 +1028,7 @@ class PaperTrader:
                     self.ib.cancelPnL(self.account)
                 except Exception:
                     log.debug("cancelPnL failed", exc_info=True)
+            self._pnl = None
             self.ib.disconnect()
         self.connected = False
 
@@ -855,6 +1044,15 @@ class PaperTrader:
                 self.ib = IB()
                 self.ib.RequestTimeout = 20
             if self.ib.isConnected():
+                # Cleanly cancel the old PnL subscription before dropping
+                # the socket so a reconnect never inherits yesterday's
+                # stale dailyPnL object.
+                if self.account and self._pnl is not None:
+                    try:
+                        self.ib.cancelPnL(self.account)
+                    except Exception:
+                        log.debug("cancelPnL on reconnect failed", exc_info=True)
+                self._pnl = None
                 self.ib.disconnect()
             self.ib.connect(
                 IB_HOST,
@@ -875,7 +1073,8 @@ class PaperTrader:
                 self.connected = False
                 return False
             self.account = account
-            self._pnl = self.ib.reqPnL(account)
+            self._pnl = None  # drop any stale object; subscribe fresh below
+            self._subscribe_pnl()
             self.ib.sleep(1.0)
             self.connected = True
             self._logged_pnl_gap = False
@@ -886,17 +1085,153 @@ class PaperTrader:
             self.connected = False
             return False
 
-    def _daily_pnl(self) -> float | None:
-        if self._pnl is None:
+    @staticmethod
+    def _ct_today(now: datetime | None = None):
+        """America/Chicago trading-day date for ``now`` (naive = CT wall)."""
+        current = now or datetime.now(CT)
+        if current.tzinfo is None:
+            return current.replace(tzinfo=CT).date()
+        return current.astimezone(CT).date()
+
+    def _subscribe_pnl(self):
+        """Cancel any old reqPnL subscription and subscribe fresh for today."""
+        if self.ib is None or not self.account:
+            self._pnl = None
             return None
-        value = self._pnl.dailyPnL
-        if value is None or (isinstance(value, float) and math.isnan(value)):
-            if not self._logged_pnl_gap:
-                log.warning("Account daily PnL is not available yet; loss kill switch waits for it")
-                self._logged_pnl_gap = True
+        if self._pnl is not None:
+            cancel = getattr(self.ib, "cancelPnL", None)
+            if callable(cancel):
+                try:
+                    cancel(self.account)
+                except Exception:
+                    log.debug("cancelPnL failed", exc_info=True)
+        request = getattr(self.ib, "reqPnL", None)
+        self._pnl = request(self.account) if callable(request) else None
+        self._pnl_day = self._ct_today()
+        return self._pnl
+
+    def _roll_pnl_day(self, now: datetime | None = None) -> bool:
+        """Reset daily PnL at the Chicago trading-day boundary.
+
+        Returns True only when the day actually rolled (an existing
+        subscription belonged to an earlier CT date): the stale reqPnL
+        subscription is cancelled and re-subscribed so yesterday's
+        figure is never carried over.
+        """
+        today = self._ct_today(now)
+        if self._pnl_day is None:
+            self._pnl_day = today
+            return False
+        if today == self._pnl_day:
+            return False
+        log.info(
+            "New Chicago trading day %s; resetting daily PnL (stale subscription from %s)",
+            today,
+            self._pnl_day,
+        )
+        self._pnl_day = today
+        self._subscribe_pnl()
+        return True
+
+    def _account_summary_pnl(self) -> float | None:
+        """Today-only fallback: RealizedPnL + UnrealizedPnL from IBKR."""
+        if self.ib is None or not self.account:
             return None
-        self._logged_pnl_gap = False
-        return float(value)
+        total = 0.0
+        found = False
+        for tag in ("RealizedPnL", "UnrealizedPnL"):
+            rows = None
+            request = getattr(self.ib, "reqAccountSummary", None)
+            if callable(request):
+                try:
+                    rows = request(self.account, tag, "")
+                except TypeError:
+                    try:
+                        rows = request(self.account, tag)
+                    except Exception:
+                        rows = None
+                except Exception:
+                    rows = None
+            if not rows:
+                summary = getattr(self.ib, "accountSummary", None)
+                if callable(summary):
+                    try:
+                        rows = summary(self.account)
+                    except Exception:
+                        rows = None
+            for row in rows or []:
+                if getattr(row, "tag", None) != tag:
+                    continue
+                try:
+                    value = float(getattr(row, "value", None))
+                except (TypeError, ValueError):
+                    continue
+                if math.isnan(value):
+                    continue
+                total += value
+                found = True
+        return total if found else None
+
+    def _journal_today_realized(self, now: datetime | None = None) -> float | None:
+        """Today-only realized PnL from journal exits stamped today (CT)."""
+        today = self._ct_today(now)
+        total = 0.0
+        found = False
+        for trade in self._trades or []:
+            for item in trade.get("exits") or []:
+                stamp = item.get("time")
+                if not stamp:
+                    continue
+                try:
+                    moment = datetime.fromisoformat(str(stamp))
+                except ValueError:
+                    continue
+                if moment.tzinfo is None:
+                    moment = moment.replace(tzinfo=CT)
+                if moment.astimezone(CT).date() != today:
+                    continue
+                try:
+                    total += float(item.get("pnl") or 0)
+                except (TypeError, ValueError):
+                    continue
+                found = True
+        return total if found else None
+
+    def _daily_pnl(self, now: datetime | None = None) -> float | None:
+        """Live today-only daily PnL, never yesterday's carried figure.
+
+        Order: fresh reqPnL belonging to today's Chicago date, then the
+        reqAccountSummary RealizedPnL+UnrealizedPnL cross-check, then
+        today's journal-realized exits. Right after the CT day roll,
+        with no IBKR source live yet, this returns 0.0 (the reset)
+        instead of the stale subscription value.
+        """
+        rolled = self._roll_pnl_day(now)
+        today = self._pnl_day or self._ct_today(now)
+        if self._pnl is not None and self._pnl_day == today:
+            value = getattr(self._pnl, "dailyPnL", None)
+            if value is not None and not (isinstance(value, float) and math.isnan(value)):
+                try:
+                    result = float(value)
+                except (TypeError, ValueError):
+                    result = None
+                if result is not None and not math.isnan(result):
+                    self._logged_pnl_gap = False
+                    return result
+        fallback = self._account_summary_pnl()
+        if fallback is not None:
+            self._logged_pnl_gap = False
+            return fallback
+        journal = self._journal_today_realized(now)
+        if journal is not None:
+            self._logged_pnl_gap = False
+            return journal
+        if rolled:
+            return 0.0
+        if not self._logged_pnl_gap:
+            log.warning("Account daily PnL is not available yet; loss kill switch waits for it")
+            self._logged_pnl_gap = True
+        return None
 
     def _roll_halt_day(self, now: datetime):
         today = now.astimezone(ET).date() if now.tzinfo else now.date()
@@ -1212,11 +1547,15 @@ class PaperTrader:
     def _entry_flat_block(self, symbol: str) -> str | None:
         """Strict flat-before-reentry reason for ``symbol``, or None when flat.
 
-        Blocks when the target symbol has any non-zero live position (even
-        1 runner contract left after TP1/TP2), any internal scaled state,
-        or any working order at IBKR. With max_concurrent_positions == 1
-        the same checks apply across ALL symbols. Fails closed: any live
-        state that cannot be verified blocks the entry.
+        Per-symbol isolation (the default, max_concurrent_positions == 3):
+        blocks ONLY when the target symbol itself has any non-zero live
+        position (even 1 runner contract left after TP1/TP2), any internal
+        scaled state, or any working order at IBKR. A position, runner, or
+        working exit on another symbol (e.g. MES while entering MNQ) does
+        not block this symbol. Only in explicit 1-Global mode
+        (max_concurrent_positions == 1) do the same checks apply across ALL
+        symbols. Fails closed: any live state that cannot be verified
+        blocks the entry.
         """
         unverified = "flat-before-entry: live IBKR state unverified"
         if self.ib is None:
@@ -1444,6 +1783,9 @@ class PaperTrader:
             "trailing_order": None,
             "trailing_qty": 0,
             "trail_pct": float(getattr(self, "_trail_pct", DEFAULT_TRAIL_PCT) or DEFAULT_TRAIL_PCT),
+            "trail_pct_effective": float(getattr(self, "_trail_pct", DEFAULT_TRAIL_PCT) or DEFAULT_TRAIL_PCT),
+            "runner_trail_tightened": False,
+            "last_price": None,
             "tp1_done": False,
             "tp2_done": False,
             "trailing_active": False,
@@ -1496,18 +1838,417 @@ class PaperTrader:
         return float(fallback or 0)
 
     def _resize_fixed_stop(self, symbol: str, state: dict, remaining: int) -> None:
-        """Shrink the fixed hard stop to ``remaining`` contracts (price unchanged)."""
+        """Shrink the fixed hard stop to ``remaining`` contracts (price unchanged).
+
+        Live IBKR cancels the STP sibling when TP1 fills (seen 2026-12-16:
+        re-placing the done order raises ib_insync's AssertionError and
+        left TP2/stop orphaned). A working stop is resized in place; a
+        done/dead one is replaced with a fresh StopOrder at the same price.
+        """
         assert self.ib is not None
         stop_order = state.get("stop_order")
         if stop_order is None or int(remaining) <= 0:
             return
-        stop_order.totalQuantity = int(remaining)
-        try:
-            state["stop_trade"] = self.ib.placeOrder(state["contract"], stop_order)
-        except Exception:
-            log.warning("Stop quantity resize failed for %s", symbol, exc_info=True)
+        stop_price = float(
+            getattr(stop_order, "auxPrice", 0)
+            or state.get("stop_price_initial")
+            or state.get("stop_price")
+            or 0
+        )
+        if self._trade_working(state.get("stop_trade")):
+            stop_order.totalQuantity = int(remaining)
+            try:
+                state["stop_trade"] = self.ib.placeOrder(state["contract"], stop_order)
+                return
+            except Exception:
+                log.warning("Stop quantity resize failed for %s", symbol, exc_info=True)
+        if stop_price <= 0:
+            return
+        fresh = StopOrder(str(state.get("exit_side") or "SELL"), int(remaining), stop_price)
+        state["stop_trade"] = self._place(state["contract"], fresh)
+        state["stop_order"] = fresh
+        log.info("Stop re-placed fresh for %s x%s @ %s (previous stop was done)", symbol, remaining, stop_price)
 
-    def _manage_scaled_exits(self, now: datetime | None = None) -> list[str]:
+    def _live_price(self, contract) -> float | None:
+        """Best available live price for ``contract`` via reqTickers, or None."""
+        if self.ib is None or contract is None:
+            return None
+        request = getattr(self.ib, "reqTickers", None)
+        if not callable(request):
+            return None
+        try:
+            tickers = request(contract)
+        except Exception:
+            log.debug("reqTickers failed", exc_info=True)
+            return None
+        if not tickers:
+            return None
+        ticker = tickers[0]
+        for attr in ("marketPrice", "last", "close"):
+            value = getattr(ticker, attr, None)
+            try:
+                value = value() if callable(value) else value
+                price = float(value)
+            except (TypeError, ValueError):
+                continue
+            if price > 0 and not math.isnan(price):
+                return price
+        return None
+
+    @staticmethod
+    def _trade_working(trade) -> bool:
+        return trade is not None and PaperTrader._order_is_working(trade)
+
+    def _live_position_detail(self) -> dict:
+        """{symbol: (qty, entry_quote, contract)} from live IBKR positions."""
+        detail: dict[str, tuple[float, float, object]] = {}
+        assert self.ib is not None
+        for position in self.ib.positions():
+            if self.account and position.account not in {"", self.account}:
+                continue
+            symbol = display_name(position.contract.symbol)
+            if symbol in TRADE_SYMBOLS and position.position != 0:
+                detail[symbol] = (
+                    float(position.position),
+                    quote_from_cost(position.avgCost, position.contract.multiplier),
+                    position.contract,
+                )
+        return detail
+
+    def _working_trades_by_symbol(self) -> dict[str, list]:
+        grouped: dict[str, list] = {symbol: [] for symbol in TRADE_SYMBOLS}
+        if self.ib is None:
+            return grouped
+        try:
+            trades = list(self.ib.openTrades())
+        except Exception:
+            log.debug("openTrades failed during reconciliation", exc_info=True)
+            return grouped
+        for trade in trades:
+            if not self._order_is_working(trade):
+                continue
+            if getattr(getattr(trade, "order", None), "orderRef", None) not in (None, "", ORDER_REF):
+                continue
+            try:
+                symbol = display_name(trade.contract.symbol)
+            except Exception:
+                continue
+            if symbol in grouped:
+                grouped[symbol].append(trade)
+        return grouped
+
+    def _build_recovered_state(self, symbol, qty, entry_quote, contract, working, when) -> dict:
+        """Rebuild a scaled-bracket state for a live position after a restart.
+
+        Journal levels/legs win; fills the journal missed (process died
+        between the IBKR fill and _manage_scaled_exits) are inferred from
+        the live quantity deficit, in TP1-then-TP2 order, at the limit
+        prices. Working IBKR orders are matched back onto their legs.
+        """
+        journal = self._open_journal_trade(symbol)
+        exits = (journal or {}).get("exits") or []
+        exit_types = {str(item.get("type") or "").upper() for item in exits}
+        exited_qty = sum(int(item.get("qty") or 0) for item in exits)
+        side = str((journal or {}).get("side") or ("BUY" if qty > 0 else "SELL")).upper()
+        exit_side = "SELL" if side == "BUY" else "BUY"
+        entry = float((journal or {}).get("entry_price") or entry_quote or 0)
+        root = SYMBOLS.get(symbol, "")
+        tick = float(FUTURE_TICK.get(root, 0.01))
+        tp1 = (journal or {}).get("tp1")
+        tp2 = (journal or {}).get("tp2")
+        stop = (journal or {}).get("stop")
+        if entry > 0 and (tp1 is None or tp2 is None or stop is None):
+            prices = scaled_bracket_prices(
+                side,
+                entry,
+                stop_dollars=dollars_from_percent(entry, self._stop_pct),
+                target_dollars=dollars_from_percent(entry, self._target_pct),
+                tick=tick,
+            )
+            if prices is not None:
+                _limit, synth_tp1, synth_tp2, synth_stop = prices
+                tp1 = synth_tp1 if tp1 is None else tp1
+                tp2 = synth_tp2 if tp2 is None else tp2
+                stop = synth_stop if stop is None else stop
+        quantity = int((journal or {}).get("quantity") or 0) or max(3, int(abs(qty)))
+        tp1_qty, tp2_qty, runner_qty = split_take_profit_quantities(quantity)
+        tp1_done = "TP1" in exit_types
+        tp2_done = "TP2" in exit_types
+        # Infer journal-missed TP fills from the live quantity deficit.
+        if journal is not None and entry > 0:
+            deficit = quantity - exited_qty - int(abs(qty))
+            if deficit >= tp1_qty and not tp1_done and tp1:
+                tp1_done = True
+                self._record_journal_exit(symbol, "TP1", float(tp1), tp1_qty, when)
+                deficit -= tp1_qty
+            if deficit >= tp2_qty and tp2_qty and not tp2_done and tp2:
+                tp2_done = True
+                self._record_journal_exit(symbol, "TP2", float(tp2), tp2_qty, when)
+        state = {
+            "symbol": symbol,
+            "side": side,
+            "exit_side": exit_side,
+            "entry_price": entry,
+            "entry_time": (journal or {}).get("entry_time"),
+            "tp1_price": float(tp1 or 0),
+            "tp2_price": float(tp2 or 0),
+            "stop_price_initial": float(stop or 0),
+            "reference_price": entry,
+            "tick": tick,
+            "quantity": quantity,
+            "tp1_qty": tp1_qty,
+            "tp2_qty": tp2_qty,
+            "runner_qty": runner_qty,
+            "contract": contract,
+            "local_symbol": contract_label(contract) if contract is not None else None,
+            "contract_label": contract_label(contract) if contract is not None else None,
+            "parent_trade": None,
+            "tp1_trade": None,
+            "tp2_trade": None,
+            "stop_trade": None,
+            "stop_order": None,
+            "trailing_trade": None,
+            "trailing_order": None,
+            "trailing_qty": 0,
+            "trail_pct": float(getattr(self, "_trail_pct", DEFAULT_TRAIL_PCT) or DEFAULT_TRAIL_PCT),
+            "trail_pct_effective": float(getattr(self, "_trail_pct", DEFAULT_TRAIL_PCT) or DEFAULT_TRAIL_PCT),
+            "runner_trail_tightened": False,
+            "last_price": None,
+            "tp1_done": tp1_done,
+            "tp2_done": tp2_done,
+            "trailing_active": False,
+            "stop_price": float(stop or 0),
+            "best_price": entry,
+            "recovered": True,
+        }
+        for trade in working:
+            order = trade.order
+            otype = str(getattr(order, "orderType", "") or "").upper()
+            if otype == "TRAIL":
+                state["trailing_trade"] = trade
+                state["trailing_order"] = order
+                state["trailing_active"] = True
+                state["trailing_qty"] = int(getattr(order, "totalQuantity", 0) or 0)
+                # A TRAIL only ever arms after both TPs filled.
+                state["tp1_done"] = True
+                state["tp2_done"] = True
+            elif otype in ("STP", "STOP"):
+                state["stop_trade"] = trade
+                state["stop_order"] = order
+            elif otype == "LMT":
+                try:
+                    lmt = float(getattr(order, "lmtPrice", 0) or 0)
+                except (TypeError, ValueError):
+                    continue
+                if state["tp1_price"] and abs(lmt - state["tp1_price"]) < 1e-9:
+                    state["tp1_trade"] = trade
+                elif state["tp2_price"] and abs(lmt - state["tp2_price"]) < 1e-9:
+                    state["tp2_trade"] = trade
+        return state
+
+    def _maybe_tighten_runner(self, symbol: str, state: dict, price: float | None) -> list[str]:
+        """Step the runner trail down 0.12% -> 0.06% past +0.40% profit."""
+        if not state.get("trailing_active") or state.get("runner_trail_tightened"):
+            return []
+        if price is None:
+            return []
+        entry = float(state.get("entry_price") or 0)
+        base_pct = float(
+            state.get("trail_pct") or getattr(self, "_trail_pct", DEFAULT_TRAIL_PCT) or DEFAULT_TRAIL_PCT
+        )
+        effective = effective_runner_trail_pct(entry, float(price), str(state.get("side") or ""), base_pct)
+        if effective >= base_pct:
+            return []
+        assert self.ib is not None
+        tick = float(state.get("tick") or 0.01)
+        trail = trailing_amount(entry, effective, tick)
+        current_stop = float(
+            state.get("current_trailing_stop") or breakeven_price(entry, tick)
+        )
+        best = float(state.get("best_price") or entry)
+        new_stop = next_trailing_stop(str(state.get("side") or ""), current_stop, best, trail, tick)
+        old = state.get("trailing_order")
+        if old is not None:
+            try:
+                self.ib.cancelOrder(old)
+            except Exception:
+                log.warning("Cancel trail for tighten failed %s", symbol, exc_info=True)
+        qty = int(state.get("trailing_qty") or 0) or max(1, int(state.get("runner_qty") or 1))
+        order = Order(
+            orderType="TRAIL",
+            action=state["exit_side"],
+            totalQuantity=qty,
+            auxPrice=trail,
+            trailStopPrice=new_stop,
+        )
+        order.outsideRth = True
+        order.tif = "GTC"
+        order.orderRef = ORDER_REF
+        order.account = self.account or ""
+        try:
+            state["trailing_trade"] = self.ib.placeOrder(state["contract"], order)
+        except Exception:
+            log.warning("Runner trail tighten placement failed %s", symbol, exc_info=True)
+            return []
+        state["trailing_order"] = order
+        state["trailing_qty"] = qty
+        state["trail_pct_effective"] = effective
+        state["runner_trail_tightened"] = True
+        state["current_trailing_stop"] = new_stop
+        state["stop_price"] = new_stop
+        return [
+            f"runner trail tightened {symbol}: profit >+{RUNNER_TRAIL_TIGHTEN_AT_PCT:g}% "
+            f"from entry, trail {base_pct:g}% -> {effective:g}% (stop {new_stop})"
+        ]
+
+    def _reconcile_symbol(self, symbol, qty, entry_quote, contract, working, when, price_hints) -> list[str]:
+        """One-symbol restart/orphan reconciliation. Returns log lines."""
+        assert self.ib is not None
+        actions: list[str] = []
+        state = self._scaled_positions.get(symbol)
+        recovered_now = False
+        if state is None:
+            state = self._build_recovered_state(symbol, qty, entry_quote, contract, working, when)
+            self._scaled_positions[symbol] = state
+            recovered_now = True
+            actions.append(
+                f"recovered open position {symbol} x{qty:g} after restart; "
+                "reconciling protective orders"
+            )
+        if state.get("contract") is None and contract is not None:
+            state["contract"] = contract
+        held = int(round(abs(float(qty))))
+        if held <= 0:
+            return actions
+        hint = (price_hints or {}).get(symbol)
+        price = float(hint) if hint else self._live_price(state.get("contract") or contract)
+        if price:
+            state["last_price"] = price
+            entry = float(state.get("entry_price") or 0)
+            if entry > 0:
+                state["best_price"] = (
+                    max(float(state.get("best_price") or entry), price)
+                    if state.get("side") == "BUY"
+                    else min(float(state.get("best_price") or entry), price)
+                )
+        exit_side = str(state.get("exit_side") or ("SELL" if state.get("side") == "BUY" else "BUY"))
+        tp1_done = bool(state.get("tp1_done")) or self._trade_filled(state.get("tp1_trade"))
+        tp2_done = bool(state.get("tp2_done")) or self._trade_filled(state.get("tp2_trade"))
+        tp2_price = float(state.get("tp2_price") or 0)
+        tp2_qty = int(state.get("tp2_qty") or 0)
+        crossed_tp2 = bool(
+            price
+            and tp2_price > 0
+            and (
+                price >= tp2_price
+                if state.get("side") == "BUY"
+                else price <= tp2_price
+            )
+        )
+        # Missed TP2: qty >= 2, TP2 not done, price already past TP2 and
+        # the TP2 limit is not working (orphaned/dead, or never restored).
+        # Market-close the TP2 leg now and arm the runner trail at once.
+        if not tp2_done and tp2_qty > 0 and held >= 2 and crossed_tp2:
+            if self._trade_working(state.get("tp2_trade")):
+                try:
+                    self.ib.cancelOrder(state["tp2_trade"].order)
+                except Exception:
+                    log.warning("Cancel stuck TP2 failed %s", symbol, exc_info=True)
+            close_order = LimitOrder(exit_side, tp2_qty, tp2_price)
+            close_trade = self._place(state["contract"], close_order)
+            if tp1_done and not state.get("tp1_done"):
+                state["tp1_done"] = True
+                self._record_journal_exit(
+                    symbol, "TP1", state.get("tp1_price"), int(state.get("tp1_qty") or 0), when
+                )
+            state["tp2_done"] = True
+            state["tp2_trade"] = close_trade
+            self._record_journal_exit(symbol, "TP2", tp2_price, tp2_qty, when)
+            remaining = max(1, held - tp2_qty)
+            actions.append(
+                f"TP2 missed {symbol}: price {price:g} past TP2 {tp2_price:g} with x{held} open; "
+                f"market-closed TP2 leg x{tp2_qty} and arming runner trail"
+            )
+            actions.extend(self._activate_trailing(symbol, state, remaining))
+            actions.extend(self._maybe_tighten_runner(symbol, state, price))
+            return actions
+        # Restore any missing protective legs for the open position.
+        tp1_price = float(state.get("tp1_price") or 0)
+        if (
+            not tp1_done
+            and int(state.get("tp1_qty") or 0) > 0
+            and tp1_price > 0
+            and not self._trade_working(state.get("tp1_trade"))
+        ):
+            trade = self._place(state["contract"], LimitOrder(exit_side, int(state["tp1_qty"]), tp1_price))
+            state["tp1_trade"] = trade
+            actions.append(f"restored TP1 order {symbol} x{state['tp1_qty']} @ {tp1_price:g}")
+        if (
+            not tp2_done
+            and tp2_qty > 0
+            and tp2_price > 0
+            and not self._trade_working(state.get("tp2_trade"))
+        ):
+            trade = self._place(state["contract"], LimitOrder(exit_side, tp2_qty, tp2_price))
+            state["tp2_trade"] = trade
+            actions.append(f"restored TP2 order {symbol} x{tp2_qty} @ {tp2_price:g}")
+        if not state.get("trailing_active") and not self._trade_working(state.get("stop_trade")):
+            stop_price = float(state.get("stop_price_initial") or state.get("stop_price") or 0)
+            if stop_price > 0:
+                stop_order = StopOrder(exit_side, held, stop_price)
+                state["stop_trade"] = self._place(state["contract"], stop_order)
+                state["stop_order"] = stop_order
+                actions.append(f"restored STOP order {symbol} x{held} @ {stop_price:g}")
+        elif state.get("trailing_active") and not self._trade_working(state.get("trailing_trade")):
+            if tp1_done and tp2_done:
+                state["tp1_done"] = True
+                state["tp2_done"] = True
+                state["trailing_active"] = False
+                state["trailing_order"] = None
+                actions.extend(self._activate_trailing(symbol, state, held))
+            else:
+                stop_price = float(state.get("stop_price_initial") or state.get("stop_price") or 0)
+                if stop_price > 0:
+                    stop_order = StopOrder(exit_side, held, stop_price)
+                    state["stop_trade"] = self._place(state["contract"], stop_order)
+                    state["stop_order"] = stop_order
+                    actions.append(f"restored STOP order {symbol} x{held} @ {stop_price:g}")
+        if state.get("trailing_active"):
+            actions.extend(self._maybe_tighten_runner(symbol, state, price))
+        if recovered_now and not actions:
+            actions.append(f"recovered open position {symbol} x{qty:g}; protective orders intact")
+        return actions
+
+    def _reconcile_open_positions(self, now=None, price_hints=None) -> list[str]:
+        """Reconcile live IBKR positions against openTrades() every cycle.
+
+        Runs on startup/reconnect (first cycle after connect) and on
+        every scan cycle via _manage_scaled_exits: rebuilds lost bracket
+        state, restores missing TP1/TP2/STOP children, market-closes a
+        TP2 leg price has already crossed, and steps the runner trail
+        down past +0.40%. Best-effort per symbol: one bad symbol never
+        blocks exit management for the others.
+        """
+        if not self._is_connected():
+            return []
+        when = self._as_wall(now)
+        try:
+            detail = self._live_position_detail()
+        except Exception:
+            log.warning("Open-position reconciliation failed", exc_info=True)
+            return []
+        working = self._working_trades_by_symbol()
+        actions: list[str] = []
+        for symbol, (qty, entry_quote, contract) in detail.items():
+            try:
+                actions.extend(
+                    self._reconcile_symbol(symbol, qty, entry_quote, contract, working.get(symbol) or [], when, price_hints)
+                )
+            except Exception:
+                log.warning("Reconcile failed for %s", symbol, exc_info=True)
+        return actions
+
+    def _manage_scaled_exits(self, now: datetime | None = None, price_hints: dict | None = None) -> list[str]:
         """Strict 3-leg exits: fixed stop until BOTH TP1 and TP2 fill, then trail.
 
         Legs (qty 3): TP1 x1, TP2 x1, runner x1. The initial fixed stop
@@ -1516,11 +2257,16 @@ class PaperTrader:
         TP1 alone. Only after both TP1 and TP2 have filled with a runner
         still open is the fixed stop cancelled and a TRAIL placed on the
         runner. With order_qty < 3 there is no runner, so no trail ever.
+
+        Every call first reconciles live IBKR positions against
+        openTrades() (restart recovery / orphaned TP2 / missing runner
+        trail), then manages the in-memory brackets as before.
         """
         if not self._is_connected():
             return []
         when = self._as_wall(now)
         actions: list[str] = []
+        actions.extend(self._reconcile_open_positions(when, price_hints=price_hints))
         for symbol, state in list(self._scaled_positions.items()):
             # Clean up finished brackets.
             try:
@@ -1634,16 +2380,21 @@ class PaperTrader:
                     )
             # Manual ratchet bookkeeping for the runner (IB TRAIL also ratchets).
             if state.get("trailing_active"):
-                hint = state.get("last_price")
+                hint = (price_hints or {}).get(symbol) or state.get("last_price")
                 if hint is not None:
+                    state["last_price"] = float(hint)
                     state["best_price"] = (
                         max(state["best_price"], float(hint))
                         if state["side"] == "BUY"
                         else min(state["best_price"], float(hint))
                     )
+                    # Past +0.40% unrealized profit the runner trail steps
+                    # down 0.12% -> 0.06% (once); the ratchet then uses the
+                    # tighter distance.
+                    actions.extend(self._maybe_tighten_runner(symbol, state, float(hint)))
                     trail = trailing_amount(
                         state["entry_price"],
-                        float(state.get("trail_pct") or getattr(self, "_trail_pct", DEFAULT_TRAIL_PCT) or DEFAULT_TRAIL_PCT),
+                        float(state.get("trail_pct_effective") or state.get("trail_pct") or getattr(self, "_trail_pct", DEFAULT_TRAIL_PCT) or DEFAULT_TRAIL_PCT),
                         state["tick"],
                     )
                     state["current_trailing_stop"] = next_trailing_stop(
@@ -1683,11 +2434,27 @@ class PaperTrader:
         entry = float(state["entry_price"])
         tick = float(state["tick"])
         be = breakeven_price(entry, tick)
-        trail_pct = float(
+        base_trail_pct = float(
             state.get("trail_pct") or getattr(self, "_trail_pct", DEFAULT_TRAIL_PCT) or DEFAULT_TRAIL_PCT
         )
+        # If the runner is already past +0.40% when the trail arms (e.g.
+        # TP2 was market-closed after blowing through it), arm directly
+        # at the tightened 0.06% distance.
+        seen_price = state.get("last_price") or state.get("best_price")
+        trail_pct = (
+            effective_runner_trail_pct(entry, float(seen_price), str(state.get("side") or ""), base_trail_pct)
+            if seen_price
+            else base_trail_pct
+        )
+        if trail_pct < base_trail_pct:
+            state["runner_trail_tightened"] = True
+        state["trail_pct_effective"] = trail_pct
         trail = trailing_amount(entry, trail_pct, tick)
-        if state.get("trailing_active") and state.get("trailing_order") is not None:
+        if (
+            state.get("trailing_active")
+            and state.get("trailing_order") is not None
+            and self._trade_working(state.get("trailing_trade"))
+        ):
             state["trailing_order"].totalQuantity = remaining
             state["trailing_qty"] = remaining
             try:

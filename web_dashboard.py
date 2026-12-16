@@ -12,14 +12,17 @@ from __future__ import annotations
 import re
 from datetime import datetime
 from pathlib import Path
+from zoneinfo import ZoneInfo
 
 from fastapi import Body, FastAPI, HTTPException
 from fastapi.responses import FileResponse, HTMLResponse
 from jinja2 import Environment, FileSystemLoader, select_autoescape
 
 import eod_chart
-from config import IB_PAPER_PORT, SYMBOLS
+from config import FUTURE_MULTIPLIER, FUTURE_TICK, IB_PAPER_PORT, SYMBOLS, TRADE_SYMBOLS
 from settings_store import ET, empty_state, load_settings, read_state, request_flatten, save_settings
+
+CT_ZONE = ZoneInfo("America/Chicago")
 
 ROOT = Path(__file__).resolve().parent
 TEMPLATES = ROOT / "templates"
@@ -49,13 +52,176 @@ def tiered_bracket_description(order_qty) -> str:
     return "TP1 (1) -> TP2 (1) -> Runner Trail (1)"
 
 
+def _round_tick(price: float, tick: float) -> float:
+    if tick <= 0:
+        return round(float(price), 2)
+    return round(round(float(price) / tick) * tick, 2)
+
+
+def _bracket_levels(side: str, entry: float, stop_pct: float, target_pct: float, tick: float):
+    """TP1 (0.5x target) / TP2 (1.0x) / fixed stop, mirroring trader.py."""
+    direction = 1.0 if side == "LONG" else -1.0
+    target_dist = entry * target_pct / 100.0
+    stop_dist = entry * stop_pct / 100.0
+    return (
+        _round_tick(entry + direction * 0.5 * target_dist, tick),
+        _round_tick(entry + direction * target_dist, tick),
+        _round_tick(entry - direction * stop_dist, tick),
+    )
+
+
+def build_active_positions(state: dict) -> dict:
+    """Live active-trade map keyed by SPY/QQQ/IWM for the position banner.
+
+    Combines the scanner's ``paper.active_positions`` (stage and bracket
+    levels from the scaled-bracket state) with live ``paper.positions``
+    and the scanner's live price per symbol. ``unrealized_pnl`` is filled
+    here from that live price when the scanner did not supply one. Symbols
+    with no open quantity are omitted (flat).
+    """
+    if not isinstance(state, dict):
+        return {}
+    settings = state.get("settings") if isinstance(state.get("settings"), dict) else {}
+    try:
+        stop_pct = float(settings.get("STOP_LOSS_PCT", settings.get("stop_pct", 0.12)) or 0.12)
+    except (TypeError, ValueError):
+        stop_pct = 0.12
+    try:
+        target_pct = float(
+            settings.get("TAKE_PROFIT_PCT", settings.get("target_pct", 0.24)) or 0.24
+        )
+    except (TypeError, ValueError):
+        target_pct = 0.24
+    paper = state.get("paper") if isinstance(state.get("paper"), dict) else {}
+    scanner_map = paper.get("active_positions") if isinstance(paper.get("active_positions"), dict) else {}
+    live_map: dict[str, dict] = {}
+    for row in paper.get("positions") or []:
+        if isinstance(row, dict) and row.get("symbol") in SYMBOLS:
+            try:
+                if float(row.get("qty") or 0) != 0:
+                    live_map[row["symbol"]] = row
+            except (TypeError, ValueError):
+                continue
+    symbols_state = state.get("symbols") if isinstance(state.get("symbols"), dict) else {}
+    active: dict[str, dict] = {}
+    for symbol in TRADE_SYMBOLS:
+        scanned = scanner_map.get(symbol) if isinstance(scanner_map.get(symbol), dict) else {}
+        live_row = live_map.get(symbol)
+        if not scanned and live_row is None:
+            continue
+        # Quantity: live IBKR qty wins; otherwise the scanner's open qty.
+        qty_open = None
+        if live_row is not None:
+            qty_open = abs(float(live_row.get("qty") or 0))
+        elif scanned.get("qty_open") is not None:
+            try:
+                qty_open = abs(float(scanned["qty_open"]))
+            except (TypeError, ValueError):
+                qty_open = None
+        if not qty_open:
+            continue
+        side = str(scanned.get("side") or "").upper()
+        if side in {"BUY", "LONG"}:
+            side = "LONG"
+        elif side in {"SELL", "SHORT"}:
+            side = "SHORT"
+        elif live_row is not None and float(live_row.get("qty") or 0) < 0:
+            side = "SHORT"
+        else:
+            side = "LONG"
+        entry = scanned.get("entry_price")
+        if entry is None and live_row is not None:
+            entry = live_row.get("avg_cost")
+        try:
+            entry_price = round(float(entry), 2) if entry is not None else None
+        except (TypeError, ValueError):
+            entry_price = None
+        stage = str(scanned.get("stage") or "INITIAL").upper()
+        if stage not in {"INITIAL", "TP1 HIT", "RUNNER TRAIL"}:
+            stage = "INITIAL"
+        tick = float(FUTURE_TICK.get(SYMBOLS.get(symbol, ""), 0.25))
+        tp1 = scanned.get("tp1")
+        tp2 = scanned.get("tp2")
+        stop_price = scanned.get("stop_price")
+        if (tp1 is None or tp2 is None or stop_price is None) and entry_price:
+            synth_tp1, synth_tp2, synth_stop = _bracket_levels(
+                side, entry_price, stop_pct, target_pct, tick
+            )
+            tp1 = synth_tp1 if tp1 is None else tp1
+            tp2 = synth_tp2 if tp2 is None else tp2
+            stop_price = synth_stop if stop_price is None else stop_price
+        unrealized = scanned.get("unrealized_pnl")
+        if unrealized is None and entry_price:
+            row_state = symbols_state.get(symbol) if isinstance(symbols_state.get(symbol), dict) else {}
+            prices = row_state.get("price") if isinstance(row_state.get("price"), dict) else {}
+            live_price = prices.get("1", prices.get(1))
+            if live_price is not None:
+                try:
+                    direction = 1.0 if side == "LONG" else -1.0
+                    multiplier = float(FUTURE_MULTIPLIER.get(SYMBOLS.get(symbol, ""), 1.0))
+                    unrealized = round(
+                        direction * (float(live_price) - entry_price) * qty_open * multiplier, 2
+                    )
+                except (TypeError, ValueError):
+                    unrealized = None
+        active[symbol] = {
+            "side": side,
+            "qty_open": int(qty_open) if float(qty_open).is_integer() else qty_open,
+            "entry_price": entry_price,
+            "unrealized_pnl": (
+                round(float(unrealized), 2) if unrealized is not None else None
+            ),
+            "stage": stage,
+            "tp1": round(float(tp1), 2) if tp1 is not None else None,
+            "tp2": round(float(tp2), 2) if tp2 is not None else None,
+            "stop_price": round(float(stop_price), 2) if stop_price is not None else None,
+        }
+    return active
+
+
 @app.get("/", response_class=HTMLResponse)
 def index() -> str:
     return _env.get_template("index.html").render()
 
 
+def _state_ct_date(state: dict):
+    """Chicago trading-day date a runtime_state snapshot belongs to, or None."""
+    paper = state.get("paper") if isinstance(state.get("paper"), dict) else {}
+    stamped = paper.get("daily_pnl_date")
+    if stamped:
+        try:
+            return datetime.strptime(str(stamped)[:10], "%Y-%m-%d").date()
+        except ValueError:
+            pass
+    stamp = str(state.get("timestamp") or "")
+    try:
+        moment = datetime.strptime(stamp, "%Y-%m-%d %H:%M:%S ET")
+    except ValueError:
+        return None
+    return moment.replace(tzinfo=ET).astimezone(CT_ZONE).date()
+
+
+def _apply_today_only_pnl(state: dict) -> dict:
+    """Never show yesterday's frozen DAILY PNL badge.
+
+    The trader resets daily_pnl at the Chicago day boundary; this is
+    the dashboard-side guard for a stale runtime_state.json (scanner
+    down/errored overnight): a snapshot from an earlier CT date reads
+    as 0.0 instead of carrying yesterday's figure.
+    """
+    paper = state.get("paper") if isinstance(state.get("paper"), dict) else None
+    if paper is None or paper.get("daily_pnl") is None:
+        return state
+    ref_date = _state_ct_date(state)
+    if ref_date is not None and ref_date != datetime.now(CT_ZONE).date():
+        paper["daily_pnl"] = 0.0
+    return state
+
+
 def _visible_state(state: dict) -> dict:
     """Keep the dashboard on the three equity labels. Older state files are trimmed here."""
+    _apply_today_only_pnl(state)
+    state["active_positions"] = build_active_positions(state)
     symbols = state.get("symbols")
     if isinstance(symbols, dict):
         state["symbols"] = {name: row for name, row in symbols.items() if name in SYMBOLS}
@@ -110,6 +276,7 @@ def api_state() -> dict:
         settings.get("MAX_SHARES_PER_TRADE", settings.get("order_qty", 3))
     )
     state["eod"] = _eod_status()
+    state["active_positions"] = build_active_positions(state)
     state["auto_trade"] = bool(settings["ENABLE_AUTO_TRADE"])
     state["paper_port"] = state.get("paper_port") or IB_PAPER_PORT
     return _visible_state(state)

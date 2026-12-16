@@ -71,6 +71,12 @@ body{margin:0;font:14px/1.45 ui-monospace,"SF Mono",SFMono-Regular,Menlo,Consola
 .mini-rsi span{font-size:10px;font-weight:700;color:var(--muted)}
 .cell.ob b,.cell.ob span{color:var(--bad)}
 .cell.os b,.cell.os span{color:var(--ok)}
+.pos-banner{display:block;margin-top:9px;border-radius:4px;padding:7px 9px;font-size:12px;font-weight:800;line-height:1.4;background:var(--inset);border:1px solid var(--line);color:var(--muted)}
+.pos-banner.long{background:var(--ok);border-color:var(--ok);color:#0b0e14}
+.pos-banner.short{background:var(--bad);border-color:var(--bad);color:#ffffff}
+.pos-banner .lvl{display:block;font-size:11px;font-weight:700;opacity:.88;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.pos-banner .stage{float:right;font-size:11px;letter-spacing:.05em}
+.detail .pos-banner{font-size:14px;padding:9px 12px;margin-top:10px}
 /* Detail panel: telemetry plus confluence checklist */
 .detail{margin-top:12px}
 .detail-head{display:flex;gap:10px;align-items:baseline;flex-wrap:wrap}
@@ -136,7 +142,8 @@ h2{margin:0 0 10px;font-size:14px;font-weight:800;letter-spacing:.08em;color:var
 form{display:grid;grid-template-columns:repeat(3,1fr);gap:8px}
 label{font-size:12px;color:var(--muted);display:flex;flex-direction:column;gap:4px}
 label.check{flex-direction:row;align-items:center;color:var(--ink);font-size:13px}
-input[type=number],input[type=text],input[type=password],input[type=time]{padding:6px 8px;border:1px solid var(--line);border-radius:4px;font:inherit;background:var(--inset);color:var(--ink)}
+input[type=number],input[type=text],input[type=password],input[type=time],select{padding:6px 8px;border:1px solid var(--line);border-radius:4px;font:inherit;background:var(--inset);color:var(--ink)}
+.qty-ctl select{padding:2px 4px;font-size:12px;font-weight:800}
 label.wide{grid-column:1/-1}
 input[type=checkbox].inline{accent-color:var(--ok)}
 .actions{grid-column:1/-1;display:flex;gap:8px;flex-wrap:wrap}
@@ -175,6 +182,14 @@ td.wrap{white-space:normal}
       <label class="badge qty-ctl" title="Order quantity (contracts)">QTY
         <input id="orderQtyTop" type="number" min="1" max="500" step="1" aria-label="Order quantity in contracts">
       </label>
+      <label class="badge qty-ctl" title="Max concurrent positions: 1 Global locks all symbols behind one trade; 1 Per Index (3 Max) allows one active trade on each of MES/MNQ/M2K">CONCURRENT
+        <select id="concurrentTop" aria-label="Max concurrent positions">
+          <option value="0">0 — Block all</option>
+          <option value="1">1 Global</option>
+          <option value="2">2 Max</option>
+          <option value="3">1 Per Index (3 Max)</option>
+        </select>
+      </label>
       <label class="switch" title="Toggle auto-trade">
         <input id="autoTop" type="checkbox">
         <span class="track"></span>
@@ -206,7 +221,12 @@ td.wrap{white-space:normal}
         <label>Daily max loss $<input id="loss" type="number" min="1" step="1" required></label>
         <label>Stop %<input id="stop" type="number" min="0.01" max="20" step="0.01" required></label>
         <label>Target %<input id="take" type="number" min="0.01" max="20" step="0.01" required></label>
-        <label>Max concurrent positions<input id="concurrent" type="number" min="0" max="3" step="1" required></label>
+        <label>Max concurrent positions<select id="concurrent" required>
+          <option value="0">0 — Block all</option>
+          <option value="1">1 Global</option>
+          <option value="2">2 Max</option>
+          <option value="3">1 Per Index (3 Max)</option>
+        </select></label>
         <label>Cooldown after loss (min)<input id="cdLoss" type="number" min="0" max="240" step="1" required></label>
         <label>Cooldown after win (min)<input id="cdWin" type="number" min="0" max="240" step="1" required></label>
         <label>RTH entry start (CT)<input id="rthStart" type="time" step="60" required></label>
@@ -218,7 +238,7 @@ td.wrap{white-space:normal}
           <button class="btn" id="flat" type="button">Emergency Flatten</button>
         </div>
       </form>
-      <p class="hint">Each tile is a CME micro future shown under the equity name: SPY is MES, QQQ is MNQ, and IWM is M2K. The header shows the active front-month contract. Auto-trade, when enabled, orders the front-month of that same CME micro contract on paper port 4002. Stop and target are a percent of the futures price and drive the bracket strip above. Tile colors mark RSI at or beyond the saved thresholds. When several symbols qualify in one cycle only the strongest HA-RSI extreme is traded (up to Max concurrent positions). After an exit that symbol rests for the loss or win cooldown. Entries are accepted only inside the RTH window above (America/Chicago), which skips the noisy open. Leaving the Discord webhook blank keeps the .env value; a URL typed here is saved to settings.json and takes precedence.</p>
+      <p class="hint">Each tile is a CME micro future shown under the equity name: SPY is MES, QQQ is MNQ, and IWM is M2K. The header shows the active front-month contract. Auto-trade, when enabled, orders the front-month of that same CME micro contract on paper port 4002. Stop and target are a percent of the futures price and drive the bracket strip above. Tile colors mark RSI at or beyond the saved thresholds. When several symbols qualify in one cycle only the strongest HA-RSI extreme is traded that cycle (single best per cycle). With Max concurrent set to 1 Per Index (3 Max), MES, MNQ, and M2K can then each hold one active trade at a time; 1 Global instead locks every symbol behind a single open trade. After an exit that symbol rests for the loss or win cooldown. Entries are accepted only inside the RTH window above (America/Chicago), which skips the noisy open. Leaving the Discord webhook blank keeps the .env value; a URL typed here is saved to settings.json and takes precedence.</p>
       <p id="formMsg" class="msg"></p>
     </section>
     <section class="card">
@@ -279,6 +299,53 @@ function contractLabel(row, symbol) {
 function positionFor(state, symbol) {
   const positions = (state.paper && state.paper.positions) || [];
   return positions.find((row) => row.symbol === symbol && Number(row.qty) !== 0) || null;
+}
+const MULTIPLIERS = { MES: 5, MNQ: 2, M2K: 5 };
+function moneyText(value) {
+  if (value == null || Number.isNaN(Number(value))) return "—";
+  const n = Number(value);
+  return (n > 0 ? "+$" : n < 0 ? "-$" : "$") + Math.abs(n).toFixed(2);
+}
+function activeFor(state, symbol) {
+  const map = (state && state.active_positions) || {};
+  const direct = map[symbol];
+  if (direct && Number(direct.qty_open) > 0) return direct;
+  const pos = positionFor(state, symbol);
+  if (!pos) return null;
+  const settings = state.settings || {};
+  const side = Number(pos.qty) > 0 ? "LONG" : "SHORT";
+  const entry = Number(pos.avg_cost) > 0 ? Number(pos.avg_cost) : null;
+  const tick = TICKS[ROOTS[symbol]] || 0.25;
+  const stopPct = Number(settings.STOP_LOSS_PCT != null ? settings.STOP_LOSS_PCT : settings.stop_pct);
+  const targetPct = Number(settings.TAKE_PROFIT_PCT != null ? settings.TAKE_PROFIT_PCT : settings.target_pct);
+  const trailPct = Number(settings.TRAIL_PCT != null ? settings.TRAIL_PCT : settings.trail_pct);
+  const b = entry ? bracketFor(side, entry, stopPct, targetPct, tick, trailPct) : null;
+  const live = (((state.symbols || {})[symbol] || {}).price || {})["1"];
+  let upl = null;
+  if (entry && live != null && !Number.isNaN(Number(live))) {
+    const dir = side === "LONG" ? 1 : -1;
+    upl = dir * (Number(live) - entry) * Math.abs(Number(pos.qty)) * (MULTIPLIERS[ROOTS[symbol]] || 1);
+  }
+  return {
+    side: side,
+    qty_open: Math.abs(Number(pos.qty)),
+    entry_price: entry,
+    unrealized_pnl: upl,
+    stage: "INITIAL",
+    tp1: b ? b.tp1 : null,
+    tp2: b ? b.tp2 : null,
+    stop_price: b ? b.stop : null
+  };
+}
+function positionBanner(state, symbol) {
+  const a = activeFor(state, symbol);
+  if (!a) return "<span class='pos-banner flat'>FLAT · SCANNING</span>";
+  const cls = a.side === "SHORT" ? "short" : "long";
+  const stage = a.stage ? "<span class='stage'>" + esc(a.stage) + "</span>" : "";
+  const head = esc(a.side) + " ×" + esc(a.qty_open) + " · ENTRY " + num(a.entry_price)
+    + " · " + moneyText(a.unrealized_pnl) + stage;
+  const levels = "TP1 " + num(a.tp1) + " · TP2 " + num(a.tp2) + " · STOP " + num(a.stop_price);
+  return "<span class='pos-banner " + cls + "'>" + head + "<span class='lvl'>" + levels + "</span></span>";
 }
 function statusFor(row, entry, pos, th) {
   if (pos) return { text: "IN POSITION · " + (Number(pos.qty) > 0 ? "LONG" : "SHORT") + " ×" + Math.abs(Number(pos.qty)), cls: "pos" };
@@ -425,7 +492,11 @@ function bracketSection(state, symbol, row, pos) {
   if (pos) {
     const side = Number(pos.qty) > 0 ? "LONG" : "SHORT";
     const anchor = Number(pos.avg_cost) > 0 ? Number(pos.avg_cost) : Number(live);
-    const b = bracketFor(side, anchor, stopPct, targetPct, tick, trailPct);
+    const act = activeFor(state, symbol);
+    const synth = bracketFor(side, anchor, stopPct, targetPct, tick, trailPct);
+    const b = act && act.tp1 != null && act.tp2 != null && act.stop_price != null
+      ? { side: side, entry: Number(act.entry_price) || anchor, tp1: Number(act.tp1), tp2: Number(act.tp2), stop: Number(act.stop_price), trail: synth ? synth.trail : tick, tick: tick }
+      : synth;
     return "<div class='bracket'><div class='bracket-head'><span class='bracket-title'>ACTIVE FUTURES BRACKET</span>"
       + "<span class='bracket-meta'>" + side + " · ENTRY " + num(anchor) + " · " + meta + "</span></div>"
       + "<div class='bracket-cols single'><div><div class='side-label " + side.toLowerCase() + "'>" + side + " · IN POSITION</div>" + bracketCells(b, orderQty) + "</div></div>"
@@ -459,6 +530,7 @@ function renderDetail(state, th) {
     + "<span class='muted' style='font-weight:700'>CME " + esc(contractLabel(row, symbol)) + "</span>"
     + "<span class='detail-price'>" + num(last) + "</span>" + when
     + "<span class='pill " + st.cls + "'>" + esc(st.text) + "</span></div>"
+    + positionBanner(state, symbol)
     + "<div class='detail-grid'><div><h3 class='sec-title'>HA RSI TELEMETRY</h3><div class='rsi-strip'>" + cells + "</div>"
     + trendChart(row.trendline) + signal + "</div>"
     + checklistCard(rsi, row.entry, th) + "</div>"
@@ -481,6 +553,7 @@ function renderSelector(state, th) {
       + "<span class='sel-top'><span class='sel-sym'>" + symbol + "</span><span class='sel-contract'>" + esc(contractLabel(row, symbol)) + "</span>"
       + "<span class='pill " + st.cls + "'>" + esc(st.text) + "</span></span>"
       + "<span class='sel-price'>" + num(last) + when + "</span>"
+      + positionBanner(state, symbol)
       + "<span class='mini-rsi'>" + minis + "</span></button>";
   }).join("");
 }
@@ -512,6 +585,9 @@ function renderHeader(state) {
   const qtyEl = $("orderQtyTop");
   const qtyVal = state.settings && (state.settings.MAX_SHARES_PER_TRADE != null ? state.settings.MAX_SHARES_PER_TRADE : state.settings.order_qty);
   if (qtyEl && qtyVal != null && document.activeElement !== qtyEl) qtyEl.value = qtyVal;
+  const concVal = state.settings && (state.settings.MAX_CONCURRENT_POSITIONS != null ? state.settings.MAX_CONCURRENT_POSITIONS : state.settings.max_concurrent_positions);
+  const concTop = $("concurrentTop");
+  if (concTop && concVal != null && document.activeElement !== concTop) concTop.value = String(concVal);
   const on = !!state.auto_trade;
   $("autoTop").checked = on;
   $("auto").checked = on;
@@ -628,6 +704,28 @@ $("orderQtyTop").addEventListener("change", async (event) => {
     if (response.ok) { $("shares").value = qty; formSet = true; }
   } catch (err) {
     $("formMsg").textContent = "Order quantity save failed";
+  }
+  tick();
+});
+$("concurrentTop").addEventListener("change", async (event) => {
+  const cap = Number(event.target.value);
+  if (!Number.isInteger(cap) || cap < 0 || cap > 3) { tick(); return; }
+  try {
+    const response = await fetch("/api/settings", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ MAX_CONCURRENT_POSITIONS: cap, max_concurrent_positions: cap })
+    });
+    const payload = await response.json().catch(() => ({}));
+    $("formMsg").textContent = response.ok
+      ? "Max concurrent saved: " + (cap === 1 ? "1 Global" : cap === 3 ? "1 Per Index (3 Max)" : cap + " Max") + ". The scanner reloads this on the next cycle."
+      : (payload.detail || "Max concurrent save failed");
+    if (response.ok) {
+      const formSel = $("concurrent");
+      if (formSel) formSel.value = String(cap);
+    }
+  } catch (err) {
+    $("formMsg").textContent = "Max concurrent save failed";
   }
   tick();
 });

@@ -627,6 +627,116 @@ class ScaledExitTests(unittest.TestCase):
             )
         self.assertTrue(line.startswith("submitted SELL QQQ"), line)
 
+    def test_per_symbol_lock_at_default_three_allows_other_index(self):
+        # Default is 1-per-index (3 max): a SPY runner blocks only SPY
+        # re-entry; QQQ may take its own independent setup. (Global lock
+        # behaviour at max_concurrent == 1 is covered above.)
+        from datetime import timedelta
+
+        trader, fake, contract, patch = self._fake_trader()
+        self.assertEqual(PaperTrader()._max_concurrent, 3)
+        trader._max_concurrent = 3
+        base = datetime(2026, 12, 10, 10, 0, tzinfo=ET)
+        with patch("trader.front_contract", return_value=contract):
+            trader._submit_bracket("SPY", "BUY", (6000.50, 6006.00, 6012.00, 5994.00), base)
+        fake.qty = 2.0  # TP1 filled on SPY, 2 contracts remain
+        state = trader._scaled_positions["SPY"]
+        state["parent_trade"].orderStatus.status = "Filled"
+        state["parent_trade"].orderStatus.filled = 3.0
+        state["tp1_trade"].orderStatus.status = "Filled"
+        state["tp1_trade"].orderStatus.filled = 1.0
+        trader._manage_scaled_exits(base + timedelta(minutes=2))
+        self.assertTrue(state["tp1_done"])
+        # Same symbol: still blocked by the flat-before-reentry lock.
+        line = trader._consider("SPY", "BUY", self._fresh_alert(base + timedelta(minutes=2)), base + timedelta(minutes=2), 0.0)
+        self.assertIn("flat-before-entry", line)
+        # Other symbol: allowed independent entry.
+        with patch("trader.front_contract", return_value=contract):
+            line = trader._consider(
+                "QQQ", "SELL",
+                self._fresh_alert(base + timedelta(minutes=2), symbol="QQQ", direction="SHORT", reference=20000.0),
+                base + timedelta(minutes=2), 0.0,
+            )
+        self.assertTrue(line.startswith("submitted SELL QQQ"), line)
+
+    def test_process_single_best_per_cycle_then_other_symbol_next_cycle(self):
+        # Same-cycle arbitrator: 3 qualifying alerts -> only the strongest
+        # submits. Next cycle, with SPY still open (max 3 / per-index),
+        # the next-strongest qualifying symbol may enter.
+        from trader import select_best_signals  # noqa: F401  (import sanity)
+        from settings_store import coerce_settings
+
+        trader, fake, contract, patch = self._fake_trader()
+        trader.connected = True
+        base = datetime(2026, 12, 10, 10, 0, tzinfo=ET)  # 09:00 CT, in RTH window
+        settings = coerce_settings({"ENABLE_AUTO_TRADE": True, "MAX_CONCURRENT_POSITIONS": 3})
+
+        def _alert(symbol, direction, reference, score):
+            return {
+                "symbol": symbol, "direction": direction, "score": score,
+                "reference_price": reference,
+                "bar_time": pd.Timestamp(base - pd.Timedelta(seconds=20)),
+            }
+
+        cycle1 = [
+            _alert("QQQ", "SHORT", 20000.0, 3),
+            _alert("SPY", "LONG", 6000.0, 4),
+            _alert("IWM", "LONG", 2400.0, 2),
+        ]
+        with patch("trader.front_contract", return_value=contract):
+            actions = trader.process(cycle1, now=base, settings=settings)
+        submitted = [a for a in actions if a.startswith("submitted")]
+        self.assertEqual(len(submitted), 1, actions)
+        self.assertIn("SPY", submitted[0])
+        self.assertIn("SPY", trader._scaled_positions)
+        self.assertNotIn("QQQ", trader._scaled_positions)
+        fake.qty = 3.0  # SPY entry filled and still open
+
+        later = base + pd.Timedelta(minutes=1)
+        later = later.to_pydatetime() if hasattr(later, "to_pydatetime") else later
+        cycle2 = [
+            _alert("QQQ", "SHORT", 20000.0, 3),
+            _alert("IWM", "LONG", 2400.0, 2),
+        ]
+        for item in cycle2:
+            item["bar_time"] = pd.Timestamp(later - pd.Timedelta(seconds=20))
+        with patch("trader.front_contract", return_value=contract):
+            actions = trader.process(cycle2, now=later, settings=settings)
+        submitted = [a for a in actions if a.startswith("submitted")]
+        self.assertEqual(len(submitted), 1, actions)
+        self.assertIn("QQQ", submitted[0])
+        self.assertIn("QQQ", trader._scaled_positions)
+        self.assertIn("SPY", trader._scaled_positions)
+
+    def test_snapshot_active_positions_after_tp1(self):
+        from datetime import timedelta
+
+        trader, fake, contract, patch = self._fake_trader()
+        trader.connected = True
+        base = datetime(2026, 12, 10, 10, 0, tzinfo=ET)
+        with patch("trader.front_contract", return_value=contract):
+            trader._submit_bracket("SPY", "BUY", (6000.50, 6006.00, 6012.00, 5994.00), base)
+        fake.qty = 3.0
+        state = trader._scaled_positions["SPY"]
+        state["parent_trade"].orderStatus.status = "Filled"
+        state["parent_trade"].orderStatus.filled = 3.0
+        snap = trader.snapshot()
+        row = snap["active_positions"]["SPY"]
+        self.assertEqual(row["side"], "LONG")
+        self.assertEqual(row["qty_open"], 3)
+        self.assertEqual(row["entry_price"], 6000.50)
+        self.assertEqual(row["stage"], "INITIAL")
+        self.assertEqual(row["tp1"], 6006.00)
+        self.assertEqual(row["tp2"], 6012.00)
+        self.assertEqual(row["stop_price"], 5994.00)
+        state["tp1_trade"].orderStatus.status = "Filled"
+        state["tp1_trade"].orderStatus.filled = 1.0
+        fake.qty = 2.0
+        trader._manage_scaled_exits(base + timedelta(minutes=2))
+        row = trader.snapshot()["active_positions"]["SPY"]
+        self.assertEqual(row["qty_open"], 2)
+        self.assertEqual(row["stage"], "TP1 HIT")
+
     def test_cooldown_deferred_until_live_position_zero(self):
         # Journal says the trade closed, but IBKR still shows the runner:
         # the cooldown must not start until the live position reaches 0.

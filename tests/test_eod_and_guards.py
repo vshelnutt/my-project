@@ -97,8 +97,26 @@ class ArbitratorTests(unittest.TestCase):
         rows = [_row("SPY", 12.0), _row("QQQ", 21.0), _row("IWM", 18.0)]
         ranked = rank_signals(alerts, rows, coerce_settings({}))
         self.assertEqual([a["symbol"] for a in ranked], ["SPY", "IWM", "QQQ"])
-        self.assertEqual([a["symbol"] for a in select_best_signals(alerts, rows, coerce_settings({}))], ["SPY"])
+        # Default cap is now 3 (1 per index): the utility returns the top 3
+        # ranked, while the per-cycle arbitrator still keeps only the single
+        # best signal for that exact scan cycle.
+        self.assertEqual(
+            [a["symbol"] for a in select_best_signals(alerts, rows, coerce_settings({}))],
+            ["SPY", "IWM", "QQQ"],
+        )
         self.assertEqual([a["symbol"] for a in _arbitrate(alerts, rows, coerce_settings({}))], ["SPY"])
+
+    def test_arbitrate_keeps_single_best_per_cycle_at_max_three(self):
+        # Even with 1-per-index (3 max) allowed across cycles, one scan
+        # cycle that fires on every index submits only the strongest.
+        alerts = [_alert("QQQ", "LONG"), _alert("SPY", "LONG"), _alert("IWM", "LONG")]
+        rows = [_row("SPY", 12.0), _row("QQQ", 21.0), _row("IWM", 18.0)]
+        settings = coerce_settings({"MAX_CONCURRENT_POSITIONS": 3})
+        self.assertEqual([a["symbol"] for a in _arbitrate(alerts, rows, settings)], ["SPY"])
+        self.assertEqual(
+            [a["symbol"] for a in select_best_signals(alerts, rows, settings)],
+            ["SPY", "IWM", "QQQ"],
+        )
 
     def test_short_highest_rsi_wins(self):
         alerts = [_alert("IWM", "SHORT"), _alert("QQQ", "SHORT")]

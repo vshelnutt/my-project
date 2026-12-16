@@ -77,8 +77,8 @@ class SettingsTests(unittest.TestCase):
         self.assertEqual(loaded["TRAIL_PCT"], 0.12)
         self.assertEqual(loaded["trail_pct"], 0.12)
         self.assertEqual(loaded["MAX_DAILY_LOSS"], 500)
-        self.assertEqual(loaded["MAX_CONCURRENT_POSITIONS"], 1)
-        self.assertEqual(loaded["max_concurrent_positions"], 1)
+        self.assertEqual(loaded["MAX_CONCURRENT_POSITIONS"], 3)
+        self.assertEqual(loaded["max_concurrent_positions"], 3)
         self.assertEqual(loaded["COOLDOWN_LOSS_MINUTES"], 20)
         self.assertEqual(loaded["COOLDOWN_WIN_MINUTES"], 5)
         self.assertEqual(loaded["RTH_START_CT"], "08:45")
@@ -166,6 +166,56 @@ class SettingsTests(unittest.TestCase):
         self.assertEqual(display_name("M2K"), "IWM")
         self.assertEqual(display_name("SPY"), "SPY")
         self.assertIsNone(display_name("XYZ"))
+
+    def test_active_positions_from_live_position_and_price(self):
+        from web_dashboard import build_active_positions
+
+        state = {
+            "symbols": {"SPY": {"price": {"1": 6010.0}}},
+            "paper": {"positions": [{"symbol": "SPY", "qty": 2.0, "avg_cost": 6000.0}]},
+            "settings": {"STOP_LOSS_PCT": 0.12, "TAKE_PROFIT_PCT": 0.24},
+        }
+        active = build_active_positions(state)
+        self.assertEqual(set(active), {"SPY"})
+        row = active["SPY"]
+        self.assertEqual(row["side"], "LONG")
+        self.assertEqual(row["qty_open"], 2)
+        self.assertEqual(row["entry_price"], 6000.0)
+        self.assertEqual(row["stage"], "INITIAL")
+        # (6010-6000) * 2 contracts * $5/pt (MES) = $100
+        self.assertEqual(row["unrealized_pnl"], 100.0)
+        self.assertEqual(row["tp1"], 6007.25)
+        self.assertEqual(row["tp2"], 6014.5)
+        self.assertEqual(row["stop_price"], 5992.75)
+
+    def test_active_positions_prefers_scanner_stage_and_levels(self):
+        from web_dashboard import build_active_positions
+
+        state = {
+            "symbols": {"QQQ": {"price": {"1": 19990.0}}},
+            "paper": {
+                "positions": [{"symbol": "QQQ", "qty": -1.0, "avg_cost": 20000.0}],
+                "active_positions": {
+                    "QQQ": {
+                        "side": "SHORT", "qty_open": 1, "entry_price": 20000.0,
+                        "unrealized_pnl": None, "stage": "RUNNER TRAIL",
+                        "tp1": 19952.0, "tp2": 19904.0, "stop_price": 20000.0,
+                    }
+                },
+            },
+            "settings": {"STOP_LOSS_PCT": 0.12, "TAKE_PROFIT_PCT": 0.24},
+        }
+        row = build_active_positions(state)["QQQ"]
+        self.assertEqual(row["stage"], "RUNNER TRAIL")
+        self.assertEqual(row["qty_open"], 1)
+        self.assertEqual(row["stop_price"], 20000.0)
+        # SHORT: (20000-19990) * 1 * $2/pt (MNQ) = $20
+        self.assertEqual(row["unrealized_pnl"], 20.0)
+
+    def test_active_positions_empty_when_flat(self):
+        from web_dashboard import build_active_positions
+
+        self.assertEqual(build_active_positions({"paper": {"positions": []}}), {})
 
     def test_snapshot_keeps_the_three_labels(self):
         rows = [

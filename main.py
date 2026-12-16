@@ -27,7 +27,7 @@ from macd_curl import scan_macd_curl
 from master_entry import MasterBook, advance_book, entry_views
 from settings_store import assemble_state, consume_flatten, load_settings, read_state, write_state
 from signals import format_bar_time, format_status_table, scan
-from trader import PaperTrader, rank_signals, select_best_signals
+from trader import PaperTrader, rank_signals, select_best_signals, select_single_best
 from trendline_bounce import scan_trendline
 
 
@@ -151,13 +151,15 @@ def _trade_alerts(alerts: list[dict], entries: dict | None) -> list[dict]:
 
 
 def _arbitrate(alerts: list[dict], rows: list[dict], settings: dict) -> list[dict]:
-    """Single best-signal selection: keep only the strongest HA-RSI extreme(s).
+    """Single best-signal arbitrator for ONE scan cycle.
 
-    With the default ``MAX_CONCURRENT_POSITIONS=1`` at most one correlated
-    index signal reaches the trader per cycle. The trader re-checks the
-    same cap against positions that are already open.
+    Only the strongest HA-RSI extreme reaches the trader from a cycle in
+    which several symbols fire at once. Other symbols may still enter on
+    later cycles (up to MAX_CONCURRENT_POSITIONS, default 3 = 1 per
+    index) while an earlier trade is open; the trader's per-symbol
+    flat-before-reentry lock blocks duplicates on the same symbol.
     """
-    return select_best_signals(alerts, rows, settings)
+    return select_single_best(alerts, rows, settings)
 
 
 arbitrate_signals = _arbitrate
@@ -236,6 +238,22 @@ def _publish(rows, alerts, fresh, paper, settings, stamp, flatten_lines, trendli
 
 def _write_error(name: str) -> None:
     previous = read_state() or {}
+    # Never persist yesterday's daily_pnl through an overnight error:
+    # the badge/kill switch must reset on the Chicago trading day.
+    paper = previous.get("paper") if isinstance(previous.get("paper"), dict) else None
+    if paper is not None and paper.get("daily_pnl") is not None:
+        from zoneinfo import ZoneInfo
+
+        ct = ZoneInfo("America/Chicago")
+        ref = paper.get("daily_pnl_date") or str(previous.get("timestamp") or "")[:10]
+        try:
+            stale = str(ref)[:10] != datetime.now(ct).date().isoformat()
+        except Exception:
+            stale = False
+        if stale:
+            paper = dict(paper)
+            paper["daily_pnl"] = 0.0
+            previous["paper"] = paper
     settings = load_settings()
     previous["timestamp"] = datetime.now(ET).strftime("%Y-%m-%d %H:%M:%S ET")
     previous["scan_error"] = name
@@ -284,7 +302,7 @@ def _cycle(book: MasterBook, trader: PaperTrader) -> int:
         ) or "none"
         print(
             f"Best-signal arbitrator: {len(qualifying)} qualifying -> {len(ranked)} "
-            f"(max concurrent {settings.get('MAX_CONCURRENT_POSITIONS', 1)}): {kept}",
+            f"(single best this cycle; max concurrent {settings.get('MAX_CONCURRENT_POSITIONS', 3)}): {kept}",
             flush=True,
         )
     actions = trader.process(ranked, settings=settings)

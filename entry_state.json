@@ -1,11 +1,11 @@
 {
   "symbols": {
     "SPY": {
-      "state": "ARMED",
-      "direction": "SHORT",
-      "armed_at": "2026-12-15T21:45:16.393580-05:00",
+      "state": "IDLE",
+      "direction": null,
+      "armed_at": null,
       "divergence": false,
-      "macd": true,
+      "macd": false,
       "bounce": false,
       "rearm_block": false,
       "blocked_direction": null,
@@ -13,11 +13,11 @@
       "extension_reason": null
     },
     "QQQ": {
-      "state": "ARMED",
-      "direction": "SHORT",
-      "armed_at": "2026-12-15T21:45:16.393580-05:00",
+      "state": "IDLE",
+      "direction": null,
+      "armed_at": null,
       "divergence": false,
-      "macd": true,
+      "macd": false,
       "bounce": false,
       "rearm_block": false,
       "blocked_direction": null,

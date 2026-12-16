@@ -86,7 +86,8 @@ DISCORD_WEBHOOK = os.getenv("DISCORD_WEBHOOK_URL", "")
 DISCORD_WEBHOOK_URL = DISCORD_WEBHOOK
 
 # --- Smart anti-overtrading defaults (settings.json overrides these). ---
-MAX_CONCURRENT_POSITIONS = 1
+# 3 = 1 active trade per index (MES/MNQ/M2K independently); 1 = global lock.
+MAX_CONCURRENT_POSITIONS = 3
 COOLDOWN_LOSS_MINUTES = 20
 COOLDOWN_WIN_MINUTES = 5
 RTH_START_CT = "08:45"
@@ -107,6 +108,10 @@ TAKE_PROFIT_DOLLARS = 0.50
 STOP_LOSS_PCT = 0.12
 TAKE_PROFIT_PCT = 0.24
 TRAIL_PCT = 0.12
+# Runner step-down: once the runner's unrealized profit exceeds +0.40% from
+# entry, its trailing distance tightens from TRAIL_PCT (0.12%) to 0.06%.
+RUNNER_TRAIL_TIGHTEN_AT_PCT = 0.40
+RUNNER_TRAIL_TIGHTENED_PCT = 0.06
 # Entry limit offset is tick-based (2 ticks) so micro-futures orders are marketable.
 ENTRY_OFFSET_TICKS = 2
 ENTRY_OFFSET_DOLLARS = 0.10

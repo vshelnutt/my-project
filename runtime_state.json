@@ -1,5 +1,5 @@
 {
-  "timestamp": "2026-12-15 21:46:17 ET",
+  "timestamp": "2026-12-16 13:28:21 ET",
   "ibkr": {
     "connected": true,
     "host": "127.0.0.1",
@@ -10,58 +10,52 @@
   "symbols": {
     "SPY": {
       "rsi": {
-        "1": 84.87,
-        "3": 81.78,
-        "5": 72.22
+        "1": 41.75,
+        "3": 51.44,
+        "5": 53.91
       },
       "price": {
-        "1": 6971.25,
-        "3": 6969.5,
-        "5": 6969.5
+        "1": 6998.75,
+        "3": 6998.75,
+        "5": 7001.0
       },
       "bar": {
-        "1": "12-15 21:46 ET",
-        "3": "12-15 21:42 ET",
-        "5": "12-15 21:40 ET"
+        "1": "12-16 13:28 ET",
+        "3": "12-16 13:24 ET",
+        "5": "12-16 13:20 ET"
       },
-      "signal": "TTF OVERBOUGHT",
+      "signal": "",
       "local_symbol": "MESH7",
       "ema9": {
         "1": null,
-        "3": 6953.9,
-        "5": 6948.85
+        "3": 7001.79,
+        "5": 7001.91
       },
       "avg_range": {
-        "1": 4.0625,
-        "3": 6.0625,
-        "5": 8.175
+        "1": 3.375,
+        "3": 7.5375,
+        "5": 11.0875
       },
       "trigger_range": {
-        "1": 2.5,
-        "3": 9.75,
-        "5": 15.0
+        "1": 0.5,
+        "3": 5.5,
+        "5": 9.25
       },
       "trigger_move": {
-        "1": 1.25,
-        "3": 5.25,
-        "5": 11.0
-      },
-      "trendline": {
-        "active": true,
-        "status": "waiting",
-        "direction": "SHORT",
-        "state": "OVERBOUGHT"
+        "1": 0.0,
+        "3": -4.5,
+        "5": 4.25
       },
       "entry": {
-        "state": "ARMED",
-        "score": 1,
+        "state": "IDLE",
+        "score": 0,
         "threshold": 3,
         "trade_threshold": 2,
         "trade_ready": false,
-        "direction": "SHORT",
-        "label": "ARMED \u00b7 Score: 1/4 - Waiting for Bounce",
+        "direction": null,
+        "label": "IDLE",
         "divergence": false,
-        "macd": true,
+        "macd": false,
         "bounce": false,
         "extension_blocked": false,
         "extension_reason": null
@@ -69,58 +63,52 @@
     },
     "QQQ": {
       "rsi": {
-        "1": 80.28,
-        "3": 82.34,
-        "5": 73.61
+        "1": 44.46,
+        "3": 51.47,
+        "5": 51.45
       },
       "price": {
-        "1": 26096.5,
-        "3": 26090.75,
-        "5": 26090.75
+        "1": 26292.0,
+        "3": 26288.5,
+        "5": 26302.75
       },
       "bar": {
-        "1": "12-15 21:46 ET",
-        "3": "12-15 21:42 ET",
-        "5": "12-15 21:40 ET"
+        "1": "12-16 13:28 ET",
+        "3": "12-16 13:24 ET",
+        "5": "12-16 13:20 ET"
       },
-      "signal": "TTF OVERBOUGHT",
+      "signal": "",
       "local_symbol": "MNQH7",
       "ema9": {
         "1": null,
-        "3": 26017.93,
-        "5": 25988.3
+        "3": 26300.49,
+        "5": 26300.77
       },
       "avg_range": {
-        "1": 23.5625,
-        "3": 37.55,
-        "5": 50.6625
+        "1": 16.7375,
+        "3": 38.3625,
+        "5": 56.325
       },
       "trigger_range": {
-        "1": 10.5,
-        "3": 43.0,
-        "5": 64.25
+        "1": 6.25,
+        "3": 24.0,
+        "5": 47.0
       },
       "trigger_move": {
-        "1": 5.0,
-        "3": 11.0,
-        "5": 36.0
-      },
-      "trendline": {
-        "active": true,
-        "status": "waiting",
-        "direction": "SHORT",
-        "state": "OVERBOUGHT"
+        "1": 3.5,
+        "3": -21.75,
+        "5": 26.5
       },
       "entry": {
-        "state": "ARMED",
-        "score": 1,
+        "state": "IDLE",
+        "score": 0,
         "threshold": 3,
         "trade_threshold": 2,
         "trade_ready": false,
-        "direction": "SHORT",
-        "label": "ARMED \u00b7 Score: 1/4 - Waiting for Bounce",
+        "direction": null,
+        "label": "IDLE",
         "divergence": false,
-        "macd": true,
+        "macd": false,
         "bounce": false,
         "extension_blocked": false,
         "extension_reason": null
@@ -128,41 +116,41 @@
     },
     "IWM": {
       "rsi": {
-        "1": 78.68,
-        "3": 77.61,
-        "5": 69.16
+        "1": 46.75,
+        "3": 57.97,
+        "5": 60.24
       },
       "price": {
-        "1": 2608.8,
-        "3": 2608.4,
-        "5": 2608.4
+        "1": 2614.4,
+        "3": 2614.7,
+        "5": 2614.9
       },
       "bar": {
-        "1": "12-15 21:46 ET",
-        "3": "12-15 21:42 ET",
-        "5": "12-15 21:40 ET"
+        "1": "12-16 13:28 ET",
+        "3": "12-16 13:24 ET",
+        "5": "12-16 13:20 ET"
       },
       "signal": "",
       "local_symbol": "M2KH7",
       "ema9": {
         "1": null,
-        "3": 2603.64,
-        "5": 2602.0
+        "3": 2614.96,
+        "5": 2614.59
       },
       "avg_range": {
-        "1": 0.9850000000000592,
-        "3": 1.7049999999999954,
-        "5": 2.2100000000000137
+        "1": 1.0700000000000727,
+        "3": 2.590000000000009,
+        "5": 3.965000000000032
       },
       "trigger_range": {
-        "1": 0.3000000000001819,
-        "3": 2.699999999999818,
-        "5": 4.199999999999818
+        "1": 0.1999999999998181,
+        "3": 1.5,
+        "5": 2.799999999999727
       },
       "trigger_move": {
-        "1": 0.3000000000001819,
-        "3": 0.8000000000001819,
-        "5": 2.5
+        "1": -0.1999999999998181,
+        "3": -1.5,
+        "5": 0.40000000000009095
       },
       "entry": {
         "state": "IDLE",
@@ -181,150 +169,6 @@
     }
   },
   "recent_alerts": [
-    {
-      "time": "2026-12-15 09:48:09 ET",
-      "type": "SPY 0DTE ENTRY: STANDARD CONFLUENCE (2/4)",
-      "symbol": "SPY",
-      "direction": "LONG",
-      "timeframe": "1/3/5",
-      "price": 7004.5
-    },
-    {
-      "time": "2026-12-15 09:49:03 ET",
-      "type": "SPY 0DTE ENTRY: STANDARD CONFLUENCE (2/4)",
-      "symbol": "SPY",
-      "direction": "LONG",
-      "timeframe": "1/3/5",
-      "price": 6998.0
-    },
-    {
-      "time": "2026-12-15 10:05:32 ET",
-      "type": "SPY 0DTE ENTRY: STANDARD CONFLUENCE (2/4)",
-      "symbol": "SPY",
-      "direction": "LONG",
-      "timeframe": "1/3/5",
-      "price": 6983.75
-    },
-    {
-      "time": "2026-12-15 10:05:37 ET",
-      "type": "SPY 0DTE ENTRY: STANDARD CONFLUENCE (2/4)",
-      "symbol": "SPY",
-      "direction": "LONG",
-      "timeframe": "1/3/5",
-      "price": 6984.75
-    },
-    {
-      "time": "2026-12-15 10:18:39 ET",
-      "type": "IWM 0DTE ENTRY: STANDARD CONFLUENCE (2/4)",
-      "symbol": "IWM",
-      "direction": "LONG",
-      "timeframe": "1/3/5",
-      "price": 2614.8
-    },
-    {
-      "time": "2026-12-15 10:18:52 ET",
-      "type": "IWM 0DTE ENTRY: STANDARD CONFLUENCE (2/4)",
-      "symbol": "IWM",
-      "direction": "LONG",
-      "timeframe": "1/3/5",
-      "price": 2615.0
-    },
-    {
-      "time": "2026-12-15 10:33:10 ET",
-      "type": "IWM 0DTE ENTRY: STANDARD CONFLUENCE (2/4)",
-      "symbol": "IWM",
-      "direction": "LONG",
-      "timeframe": "1/3/5",
-      "price": 2611.0
-    },
-    {
-      "time": "2026-12-15 10:34:03 ET",
-      "type": "IWM 0DTE ENTRY: STANDARD CONFLUENCE (2/4)",
-      "symbol": "IWM",
-      "direction": "LONG",
-      "timeframe": "1/3/5",
-      "price": 2609.6
-    },
-    {
-      "time": "2026-12-15 10:58:43 ET",
-      "type": "SPY 0DTE ENTRY: STANDARD CONFLUENCE (2/4)",
-      "symbol": "SPY",
-      "direction": "LONG",
-      "timeframe": "1/3/5",
-      "price": 6951.5
-    },
-    {
-      "time": "2026-12-15 10:58:55 ET",
-      "type": "SPY 0DTE ENTRY: STANDARD CONFLUENCE (2/4)",
-      "symbol": "SPY",
-      "direction": "LONG",
-      "timeframe": "1/3/5",
-      "price": 6951.0
-    },
-    {
-      "time": "2026-12-15 12:24:08 ET",
-      "type": "SPY 0DTE ENTRY: STANDARD CONFLUENCE (2/4)",
-      "symbol": "SPY",
-      "direction": "LONG",
-      "timeframe": "1/3/5",
-      "price": 6942.75
-    },
-    {
-      "time": "2026-12-15 12:24:30 ET",
-      "type": "SPY 0DTE ENTRY: STANDARD CONFLUENCE (2/4)",
-      "symbol": "SPY",
-      "direction": "LONG",
-      "timeframe": "1/3/5",
-      "price": 6943.5
-    },
-    {
-      "time": "2026-12-15 12:41:53 ET",
-      "type": "SPY 0DTE ENTRY: STANDARD CONFLUENCE (2/4)",
-      "symbol": "SPY",
-      "direction": "LONG",
-      "timeframe": "1/3/5",
-      "price": 6935.5
-    },
-    {
-      "time": "2026-12-15 12:41:53 ET",
-      "type": "SPY 0DTE ENTRY: STANDARD CONFLUENCE (2/4)",
-      "symbol": "SPY",
-      "direction": "LONG",
-      "timeframe": "1/3/5",
-      "price": 6935.5
-    },
-    {
-      "time": "2026-12-15 15:26:24 ET",
-      "type": "IWM 0DTE ENTRY: STANDARD CONFLUENCE (2/4)",
-      "symbol": "IWM",
-      "direction": "LONG",
-      "timeframe": "1/3/5",
-      "price": 2598.3
-    },
-    {
-      "time": "2026-12-15 16:00:11 ET",
-      "type": "IWM 0DTE ENTRY: STANDARD CONFLUENCE (2/4)",
-      "symbol": "IWM",
-      "direction": "LONG",
-      "timeframe": "1/3/5",
-      "price": 2588.9
-    },
-    {
-      "time": "2026-12-15 16:01:13 ET",
-      "type": "SPY 0DTE ENTRY: STANDARD CONFLUENCE (2/4)",
-      "symbol": "SPY",
-      "direction": "LONG",
-      "timeframe": "1/3/5",
-      "price": 6904.25
-    },
-    {
-      "time": "2026-12-15 16:02:02 ET",
-      "type": "SPY 0DTE ENTRY: STANDARD CONFLUENCE (2/4)",
-      "symbol": "SPY",
-      "direction": "LONG",
-      "timeframe": "1/3/5",
-      "price": 6905.5
-    },
     {
       "time": "2026-12-15 16:02:16 ET",
       "type": "QQQ 0DTE ENTRY: STANDARD CONFLUENCE (2/4)",
@@ -420,112 +264,162 @@
       "direction": "LONG",
       "timeframe": "1/3/5",
       "price": 25613.5
+    },
+    {
+      "time": "2026-12-15 21:48:19 ET",
+      "type": "QQQ 0DTE READY: HIGH CONFLUENCE ENTRY (3+/4)",
+      "symbol": "QQQ",
+      "direction": "SHORT",
+      "timeframe": "1/3/5",
+      "price": 26093.5
+    },
+    {
+      "time": "2026-12-15 21:50:22 ET",
+      "type": "IWM 0DTE ENTRY: STANDARD CONFLUENCE (2/4)",
+      "symbol": "IWM",
+      "direction": "SHORT",
+      "timeframe": "1/3/5",
+      "price": 2609.2
+    },
+    {
+      "time": "2026-12-15 21:51:23 ET",
+      "type": "SPY 0DTE ENTRY: STANDARD CONFLUENCE (2/4)",
+      "symbol": "SPY",
+      "direction": "SHORT",
+      "timeframe": "1/3/5",
+      "price": 6971.0
+    },
+    {
+      "time": "2026-12-15 22:01:33 ET",
+      "type": "QQQ 0DTE ENTRY: STANDARD CONFLUENCE (2/4)",
+      "symbol": "QQQ",
+      "direction": "SHORT",
+      "timeframe": "1/3/5",
+      "price": 26147.25
+    },
+    {
+      "time": "2026-12-15 22:19:50 ET",
+      "type": "QQQ 0DTE ENTRY: STANDARD CONFLUENCE (2/4)",
+      "symbol": "QQQ",
+      "direction": "SHORT",
+      "timeframe": "1/3/5",
+      "price": 26211.75
+    },
+    {
+      "time": "2026-12-15 22:19:50 ET",
+      "type": "IWM 0DTE ENTRY: STANDARD CONFLUENCE (2/4)",
+      "symbol": "IWM",
+      "direction": "SHORT",
+      "timeframe": "1/3/5",
+      "price": 2615.7
+    },
+    {
+      "time": "2026-12-15 22:35:04 ET",
+      "type": "SPY 0DTE ENTRY: STANDARD CONFLUENCE (2/4)",
+      "symbol": "SPY",
+      "direction": "SHORT",
+      "timeframe": "1/3/5",
+      "price": 6994.0
+    },
+    {
+      "time": "2026-12-15 22:38:07 ET",
+      "type": "IWM 0DTE ENTRY: STANDARD CONFLUENCE (2/4)",
+      "symbol": "IWM",
+      "direction": "SHORT",
+      "timeframe": "1/3/5",
+      "price": 2617.2
+    },
+    {
+      "time": "2026-12-16 05:29:51 ET",
+      "type": "IWM 0DTE ENTRY: STANDARD CONFLUENCE (2/4)",
+      "symbol": "IWM",
+      "direction": "LONG",
+      "timeframe": "1/3/5",
+      "price": 2611.2
+    },
+    {
+      "time": "2026-12-16 05:31:54 ET",
+      "type": "SPY 0DTE ENTRY: STANDARD CONFLUENCE (2/4)",
+      "symbol": "SPY",
+      "direction": "LONG",
+      "timeframe": "1/3/5",
+      "price": 6993.25
+    },
+    {
+      "time": "2026-12-16 07:36:52 ET",
+      "type": "IWM 0DTE READY: HIGH CONFLUENCE ENTRY (3+/4)",
+      "symbol": "IWM",
+      "direction": "SHORT",
+      "timeframe": "1/3/5",
+      "price": 2619.7
+    },
+    {
+      "time": "2026-12-16 07:42:59 ET",
+      "type": "QQQ 0DTE ENTRY: STANDARD CONFLUENCE (2/4)",
+      "symbol": "QQQ",
+      "direction": "SHORT",
+      "timeframe": "1/3/5",
+      "price": 26386.25
+    },
+    {
+      "time": "2026-12-16 09:51:07 ET",
+      "type": "IWM 0DTE ENTRY: STANDARD CONFLUENCE (2/4)",
+      "symbol": "IWM",
+      "direction": "LONG",
+      "timeframe": "1/3/5",
+      "price": 2604.4
+    },
+    {
+      "time": "2026-12-16 09:54:12 ET",
+      "type": "SPY 0DTE ENTRY: STANDARD CONFLUENCE (2/4)",
+      "symbol": "SPY",
+      "direction": "LONG",
+      "timeframe": "1/3/5",
+      "price": 6964.25
+    },
+    {
+      "time": "2026-12-16 09:59:19 ET",
+      "type": "QQQ 0DTE ENTRY: STANDARD CONFLUENCE (2/4)",
+      "symbol": "QQQ",
+      "direction": "LONG",
+      "timeframe": "1/3/5",
+      "price": 26215.0
+    },
+    {
+      "time": "2026-12-16 10:42:24 ET",
+      "type": "IWM 0DTE ENTRY: STANDARD CONFLUENCE (2/4)",
+      "symbol": "IWM",
+      "direction": "LONG",
+      "timeframe": "1/3/5",
+      "price": 2597.5
+    },
+    {
+      "time": "2026-12-16 11:12:58 ET",
+      "type": "QQQ 0DTE ENTRY: STANDARD CONFLUENCE (2/4)",
+      "symbol": "QQQ",
+      "direction": "LONG",
+      "timeframe": "1/3/5",
+      "price": 26085.5
+    },
+    {
+      "time": "2026-12-16 12:05:54 ET",
+      "type": "IWM 0DTE ENTRY: STANDARD CONFLUENCE (2/4)",
+      "symbol": "IWM",
+      "direction": "SHORT",
+      "timeframe": "1/3/5",
+      "price": 2616.6
     }
   ],
   "active_alerts": [],
   "paper": {
     "connected": true,
     "account": "DUR431615",
-    "daily_pnl": 0.0,
+    "daily_pnl": 161.52,
+    "daily_pnl_date": "2026-12-16",
     "positions": [],
+    "active_positions": {},
     "halted": false,
     "fills": [
-      {
-        "time": "2026-12-15 00:46:01 ET",
-        "text": "paper gateway unavailable; entries skipped"
-      },
-      {
-        "time": "2026-12-15 02:26:28 ET",
-        "text": "skip SPY SELL: outside RTH entry window"
-      },
-      {
-        "time": "2026-12-15 01:31:02 ET",
-        "text": "paper gateway unavailable; entries skipped"
-      },
-      {
-        "time": "2026-12-15 02:32:35 ET",
-        "text": "skip IWM SELL: outside RTH entry window"
-      },
-      {
-        "time": "2026-12-15 07:38:44 ET",
-        "text": "skip QQQ SELL: outside RTH entry window"
-      },
-      {
-        "time": "2026-12-15 07:50:59 ET",
-        "text": "skip SPY SELL: outside RTH entry window"
-      },
-      {
-        "time": "2026-12-15 09:48:12 ET",
-        "text": "submitted BUY SPY 3@7005.0 tp1=7013.0 tp2=7021.25 stop=6996.0 via CME"
-      },
-      {
-        "time": "2026-12-15 09:49:13 ET",
-        "text": "skip SPY BUY: max concurrent positions reached"
-      },
-      {
-        "time": "2026-12-15 10:02:30 ET",
-        "text": "TP1 filled SPY"
-      },
-      {
-        "time": "2026-12-15 10:02:30 ET",
-        "text": "TP1 filled SPY: stop qty -> 2 (fixed stop held, no trail until TP2)"
-      },
-      {
-        "time": "2026-12-15 10:05:35 ET",
-        "text": "submitted BUY SPY 3@6984.25 tp1=6992.25 tp2=7000.5 stop=6975.25 via CME"
-      },
-      {
-        "time": "2026-12-15 10:06:36 ET",
-        "text": "skip SPY BUY: max concurrent positions reached"
-      },
-      {
-        "time": "2026-12-15 10:11:44 ET",
-        "text": "TP1 filled SPY"
-      },
-      {
-        "time": "2026-12-15 10:11:44 ET",
-        "text": "TP1 filled SPY: stop qty -> 2 (fixed stop held, no trail until TP2)"
-      },
-      {
-        "time": "2026-12-15 10:11:44 ET",
-        "text": "submitted BUY SPY 3@6976.5 tp1=6984.25 tp2=6992.75 stop=6967.75 via CME"
-      },
-      {
-        "time": "2026-12-15 10:12:45 ET",
-        "text": "skip SPY BUY: max concurrent positions reached"
-      },
-      {
-        "time": "2026-12-15 10:18:54 ET",
-        "text": "skip IWM BUY: max concurrent positions reached"
-      },
-      {
-        "time": "2026-12-15 10:33:13 ET",
-        "text": "submitted BUY IWM 3@2611.2 tp1=2614.1 tp2=2617.3 stop=2607.9 via CME"
-      },
-      {
-        "time": "2026-12-15 10:34:14 ET",
-        "text": "skip IWM BUY: max concurrent positions reached"
-      },
-      {
-        "time": "2026-12-15 10:55:41 ET",
-        "text": "TP1 filled IWM"
-      },
-      {
-        "time": "2026-12-15 10:55:41 ET",
-        "text": "TP1 filled IWM: stop qty -> 2 (fixed stop held, no trail until TP2)"
-      },
-      {
-        "time": "2026-12-15 10:58:46 ET",
-        "text": "submitted BUY SPY 3@6952.0 tp1=6959.75 tp2=6968.25 stop=6943.25 via CME"
-      },
-      {
-        "time": "2026-12-15 10:59:47 ET",
-        "text": "skip SPY BUY: max concurrent positions reached"
-      },
-      {
-        "time": "2026-12-15 11:17:09 ET",
-        "text": "TP1 filled SPY"
-      },
       {
         "time": "2026-12-15 11:17:09 ET",
         "text": "TP1 filled SPY: stop qty -> 2 (fixed stop held, no trail until TP2)"
@@ -589,11 +483,107 @@
       {
         "time": "2026-12-15 19:08:28 ET",
         "text": "skip QQQ BUY: outside RTH entry window"
+      },
+      {
+        "time": "2026-12-15 21:48:20 ET",
+        "text": "skip QQQ SELL: outside RTH entry window"
+      },
+      {
+        "time": "2026-12-15 21:54:27 ET",
+        "text": "skip SPY SELL: outside RTH entry window"
+      },
+      {
+        "time": "2026-12-15 22:01:34 ET",
+        "text": "skip QQQ SELL: outside RTH entry window"
+      },
+      {
+        "time": "2026-12-15 22:35:05 ET",
+        "text": "skip SPY SELL: outside RTH entry window"
+      },
+      {
+        "time": "2026-12-16 05:29:53 ET",
+        "text": "skip IWM BUY: outside RTH entry window"
+      },
+      {
+        "time": "2026-12-16 05:31:55 ET",
+        "text": "skip SPY BUY: outside RTH entry window"
+      },
+      {
+        "time": "2026-12-16 05:33:57 ET",
+        "text": "skip IWM BUY: outside RTH entry window"
+      },
+      {
+        "time": "2026-12-16 05:35:59 ET",
+        "text": "skip SPY BUY: outside RTH entry window"
+      },
+      {
+        "time": "2026-12-16 07:36:54 ET",
+        "text": "skip IWM SELL: outside RTH entry window"
+      },
+      {
+        "time": "2026-12-16 07:43:00 ET",
+        "text": "skip QQQ SELL: outside RTH entry window"
+      },
+      {
+        "time": "2026-12-16 09:51:10 ET",
+        "text": "submitted BUY IWM 3@2604.6 tp1=2607.5 tp2=2610.7 stop=2601.3 via CME"
+      },
+      {
+        "time": "2026-12-16 09:52:11 ET",
+        "text": "skip IWM BUY: flat-before-entry: IWM trade still active internally"
+      },
+      {
+        "time": "2026-12-16 09:54:15 ET",
+        "text": "skip SPY BUY: flat-before-entry: IWM internal trade, IWM 4 working order(s) still open (max concurrent 1)"
+      },
+      {
+        "time": "2026-12-16 09:57:18 ET",
+        "text": "skip IWM BUY: flat-before-entry: IWM trade still active internally"
+      },
+      {
+        "time": "2026-12-16 09:59:21 ET",
+        "text": "skip QQQ BUY: flat-before-entry: IWM position 3, IWM internal trade, IWM 3 working order(s) still open (max concurrent 1)"
+      },
+      {
+        "time": "2026-12-16 10:42:27 ET",
+        "text": "submitted BUY IWM 3@2597.7 tp1=2600.6 tp2=2603.7 stop=2594.4 via CME"
+      },
+      {
+        "time": "2026-12-16 10:55:40 ET",
+        "text": "TP1 filled IWM"
+      },
+      {
+        "time": "2026-12-16 10:55:40 ET",
+        "text": "TP1 filled IWM: stop qty -> 2 (fixed stop held, no trail until TP2)"
+      },
+      {
+        "time": "2026-12-16 11:13:00 ET",
+        "text": "submitted BUY QQQ 3@26086.0 tp1=26116.75 tp2=26148.0 stop=26054.25 via CME"
+      },
+      {
+        "time": "2026-12-16 11:14:01 ET",
+        "text": "skip QQQ BUY: flat-before-entry: QQQ trade still active internally"
+      },
+      {
+        "time": "2026-12-16 11:24:12 ET",
+        "text": "TP1 filled QQQ"
+      },
+      {
+        "time": "2026-12-16 11:24:12 ET",
+        "text": "TP1 filled QQQ: stop qty -> 2 (fixed stop held, no trail until TP2)"
+      },
+      {
+        "time": "2026-12-16 12:05:55 ET",
+        "text": "skip IWM SELL: flat-before-entry: IWM trade still active internally"
+      },
+      {
+        "time": "2026-12-16 13:09:05 ET",
+        "text": "flatten: no open paper positions"
       }
     ],
     "status": "connected",
     "cooldowns": {},
-    "max_concurrent_positions": 1
+    "max_concurrent_positions": 3
   },
   "settings": {
     "RSI_OVERSOLD": 30.0,
@@ -604,7 +594,7 @@
     "TAKE_PROFIT_PCT": 0.24,
     "TRAIL_PCT": 0.12,
     "MAX_DAILY_LOSS": 500.0,
-    "MAX_CONCURRENT_POSITIONS": 1,
+    "MAX_CONCURRENT_POSITIONS": 3,
     "COOLDOWN_LOSS_MINUTES": 20,
     "COOLDOWN_WIN_MINUTES": 5,
     "RTH_START_CT": "08:45",
@@ -615,7 +605,7 @@
     "target_pct": 0.24,
     "trail_pct": 0.12,
     "trailing_pct": 0.12,
-    "max_concurrent_positions": 1,
+    "max_concurrent_positions": 3,
     "cooldown_loss_minutes": 20,
     "cooldown_after_loss_minutes": 20,
     "cooldown_win_minutes": 5,
@@ -630,9 +620,9 @@
     "discord_webhook": ""
   },
   "flatten": {
-    "time": "2026-12-14 03:16:42 ET",
+    "time": "2026-12-16 13:09:04 ET",
     "lines": [
-      "flatten sent for IWM"
+      "flatten: no open paper positions"
     ]
   },
   "scan_error": null,
