@@ -75,9 +75,14 @@ def build_active_positions(state: dict) -> dict:
 
     Combines the scanner's ``paper.active_positions`` (stage and bracket
     levels from the scaled-bracket state) with live ``paper.positions``
-    and the scanner's live price per symbol. ``unrealized_pnl`` is filled
-    here from that live price when the scanner did not supply one. Symbols
-    with no open quantity are omitted (flat).
+    and the scanner's live price per symbol. ``qty_open`` and
+    ``unrealized_pnl`` ALWAYS mirror the live IBKR positions reading
+    (``paper.positions``, built from ``ib.positions()`` by the trader):
+    when that list is present a symbol absent from it is flat at IBKR
+    and is omitted outright -- the scanner's local ``qty_open`` is never
+    echoed as a phantom position. ``unrealized_pnl`` is recomputed
+    here from the live price, entry, and that live quantity whenever a
+    live price is available. Symbols with no open quantity are omitted.
     """
     if not isinstance(state, dict):
         return {}
@@ -102,6 +107,9 @@ def build_active_positions(state: dict) -> dict:
                     live_map[row["symbol"]] = row
             except (TypeError, ValueError):
                 continue
+    # A present paper.positions list IS the live IBKR reading: a symbol
+    # missing from it is flat, whatever local state claims.
+    positions_known = isinstance(paper.get("positions"), list)
     symbols_state = state.get("symbols") if isinstance(state.get("symbols"), dict) else {}
     active: dict[str, dict] = {}
     for symbol in TRADE_SYMBOLS:
@@ -109,7 +117,10 @@ def build_active_positions(state: dict) -> dict:
         live_row = live_map.get(symbol)
         if not scanned and live_row is None:
             continue
-        # Quantity: live IBKR qty wins; otherwise the scanner's open qty.
+        if live_row is None and positions_known:
+            continue  # flat at IBKR: never echo a phantom qty_open
+        # Quantity: live IBKR qty; local scanner qty only when there is
+        # no live positions reading at all.
         qty_open = None
         if live_row is not None:
             qty_open = abs(float(live_row.get("qty") or 0))
@@ -150,8 +161,11 @@ def build_active_positions(state: dict) -> dict:
             tp1 = synth_tp1 if tp1 is None else tp1
             tp2 = synth_tp2 if tp2 is None else tp2
             stop_price = synth_stop if stop_price is None else stop_price
-        unrealized = scanned.get("unrealized_pnl")
-        if unrealized is None and entry_price:
+        # UnrealizedPnL mirrors the LIVE quantity: recompute from the
+        # live price whenever one is available; the scanner's figure is
+        # only a fallback for when no live price exists.
+        unrealized = None
+        if entry_price:
             row_state = symbols_state.get(symbol) if isinstance(symbols_state.get(symbol), dict) else {}
             prices = row_state.get("price") if isinstance(row_state.get("price"), dict) else {}
             live_price = prices.get("1", prices.get(1))
@@ -164,6 +178,8 @@ def build_active_positions(state: dict) -> dict:
                     )
                 except (TypeError, ValueError):
                     unrealized = None
+        if unrealized is None:
+            unrealized = scanned.get("unrealized_pnl")
         active[symbol] = {
             "side": side,
             "qty_open": int(qty_open) if float(qty_open).is_integer() else qty_open,

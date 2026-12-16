@@ -86,6 +86,10 @@ class _FakeIB:
         # When set, reqPositions() clears positions_map (fills "clear"
         # only on the forced re-request, like a slow flatten fill).
         self.clear_positions_on_req_positions = False
+        # Simulate the marketable entry limit filling at once so
+        # _submit_bracket's fill poll succeeds and exits arm.
+        self.auto_fill_parent = True
+        self._parent_filled_done = False
 
     def isConnected(self):
         return True
@@ -105,6 +109,10 @@ class _FakeIB:
                 return trade
         trade = _Trade(contract, order)
         self.trades.append(trade)
+        if self.auto_fill_parent and not self._parent_filled_done:
+            self._parent_filled_done = True
+            trade.orderStatus.status = "Filled"
+            trade.orderStatus.filled = float(order.totalQuantity or 0)
         return trade
 
     def cancelOrder(self, order):

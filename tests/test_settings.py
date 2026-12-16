@@ -217,6 +217,52 @@ class SettingsTests(unittest.TestCase):
 
         self.assertEqual(build_active_positions({"paper": {"positions": []}}), {})
 
+    def test_active_positions_never_phantom_when_ibkr_flat(self):
+        # Scanner state claims qty_open=2 (stale local remaining after a
+        # TP1), but live IBKR paper.positions is flat: the card must
+        # disappear entirely rather than echo the phantom quantity/PnL.
+        from web_dashboard import build_active_positions
+
+        state = {
+            "symbols": {"QQQ": {"price": {"1": 26116.75}}},
+            "paper": {
+                "positions": [],
+                "active_positions": {
+                    "QQQ": {
+                        "side": "LONG", "qty_open": 2, "entry_price": 26086.0,
+                        "unrealized_pnl": 123.0, "stage": "TP1 HIT",
+                        "tp1": 26116.75, "tp2": 26148.0, "stop_price": 26054.25,
+                    }
+                },
+            },
+            "settings": {"STOP_LOSS_PCT": 0.12, "TAKE_PROFIT_PCT": 0.24},
+        }
+        self.assertEqual(build_active_positions(state), {})
+
+    def test_active_positions_qty_and_pnl_mirror_live_qty(self):
+        # Stale scanner qty_open=3 vs live IBKR qty=2 (post-TP1): the
+        # card shows the LIVE 2 and UnrealizedPnL computed on 2.
+        from web_dashboard import build_active_positions
+
+        state = {
+            "symbols": {"SPY": {"price": {"1": 6010.0}}},
+            "paper": {
+                "positions": [{"symbol": "SPY", "qty": 2.0, "avg_cost": 6000.0}],
+                "active_positions": {
+                    "SPY": {
+                        "side": "LONG", "qty_open": 3, "entry_price": 6000.0,
+                        "unrealized_pnl": None, "stage": "INITIAL",
+                        "tp1": 6007.25, "tp2": 6014.5, "stop_price": 5992.75,
+                    }
+                },
+            },
+            "settings": {"STOP_LOSS_PCT": 0.12, "TAKE_PROFIT_PCT": 0.24},
+        }
+        row = build_active_positions(state)["SPY"]
+        self.assertEqual(row["qty_open"], 2)
+        # (6010-6000) * 2 * $5 (MES) = $100 on the live qty, not $150.
+        self.assertEqual(row["unrealized_pnl"], 100.0)
+
     def test_snapshot_keeps_the_three_labels(self):
         rows = [
             {

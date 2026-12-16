@@ -8,7 +8,9 @@ from zoneinfo import ZoneInfo
 
 import pandas as pd
 
-from config import ENABLE_AUTO_TRADE, FUTURE_TICK, MAX_DAILY_LOSS, MAX_SHARES_PER_TRADE, SYMBOLS
+from ib_insync import LimitOrder
+
+from config import ENABLE_AUTO_TRADE, FUTURE_TICK, MAX_DAILY_LOSS, MAX_SHARES_PER_TRADE, ORDER_REF, SYMBOLS
 from trader import (
     PaperTrader,
     bracket_prices,
@@ -259,6 +261,7 @@ class ScaledExitTests(unittest.TestCase):
             def __init__(self):
                 self.status = "Submitted"
                 self.filled = 0.0
+                self.avgFillPrice = 0.0
 
         class _Trade:
             def __init__(self, contract, order):
@@ -289,6 +292,13 @@ class ScaledExitTests(unittest.TestCase):
                 self._next = 1
                 # Flat before the entry fills; tests raise this to simulate fills.
                 self.qty = 0.0
+                # Simulate the market entry filling at once so
+                # _submit_bracket's fill poll succeeds and exits arm.
+                # parent_avg_fill_price, when set, is reported as the
+                # entry's avgFillPrice for fill-anchored exit tests.
+                self.auto_fill_parent = True
+                self.parent_avg_fill_price = None
+                self._parent_filled_done = False
 
             def isConnected(self):
                 return True
@@ -308,6 +318,12 @@ class ScaledExitTests(unittest.TestCase):
                         return trade
                 trade = _Trade(contract, order)
                 self.trades.append(trade)
+                if self.auto_fill_parent and not self._parent_filled_done:
+                    self._parent_filled_done = True
+                    trade.orderStatus.status = "Filled"
+                    trade.orderStatus.filled = float(order.totalQuantity or 0)
+                    if self.parent_avg_fill_price is not None:
+                        trade.orderStatus.avgFillPrice = float(self.parent_avg_fill_price)
                 return trade
 
             def cancelOrder(self, order):
@@ -395,6 +411,15 @@ class ScaledExitTests(unittest.TestCase):
         self.assertEqual(orders[1].lmtPrice, 6006.00)
         self.assertEqual(orders[2].lmtPrice, 6012.00)
         self.assertEqual(orders[3].orderType, "STP")
+        # Regression (2026-12-16 x3 TP1 sale): exits must be STANDALONE.
+        # IBKR rewrites bracket children (parentId set) to the parent
+        # quantity, so TP1 must not be attached to the entry parent, and
+        # no OCA group may link the exits (a TP1 fill must never cancel
+        # TP2 or the stop).
+        for child in orders[1:]:
+            self.assertIn(getattr(child, "parentId", 0), (0, None))
+            self.assertEqual(getattr(child, "ocaGroup", ""), "")
+            self.assertEqual(getattr(child, "ocaType", 0), 0)
         state = trader._scaled_positions["SPY"]
         self.assertEqual(state["runner_qty"], 1)
 
@@ -448,6 +473,185 @@ class ScaledExitTests(unittest.TestCase):
         trader._cancel_our_orders()
         self.assertEqual(trader._scaled_positions, {})
         self.assertIn(trail, fake.cancelled)
+
+    def test_market_entry_anchors_exits_off_avg_fill_price(self):
+        # Entries are MARKET orders (no resting limit, no tick offset);
+        # TP1/TP2/STOP anchor off the actual avgFillPrice, shifted by
+        # (fill - prospective entry level) with distances preserved.
+        trader, fake, contract, patch = self._fake_trader()
+        fake.parent_avg_fill_price = 6002.00  # BUY filled 1.50 above 6000.50
+        now = datetime(2026, 12, 10, 10, 0, tzinfo=ET)
+        with patch("trader.front_contract", return_value=contract):
+            line = trader._submit_bracket("SPY", "BUY", (6000.50, 6006.00, 6012.00, 5994.00), now)
+        orders = [t.order for t in fake.trades]
+        self.assertEqual([o.totalQuantity for o in orders], [3, 1, 1, 3])
+        entry = orders[0]
+        self.assertEqual(entry.orderType, "MKT")
+        self.assertEqual(entry.action, "BUY")
+        self.assertEqual(entry.totalQuantity, 3)
+        # ib_insync stamps MarketOrder.lmtPrice with the DBL_MAX sentinel.
+        self.assertGreater(abs(float(getattr(entry, "lmtPrice", 0) or 0)), 1e100)
+        # Exits shifted +1.50 off the fill, quantities unchanged.
+        self.assertEqual(orders[1].lmtPrice, 6007.50)
+        self.assertEqual(orders[2].lmtPrice, 6013.50)
+        self.assertEqual(orders[3].orderType, "STP")
+        self.assertEqual(orders[3].auxPrice, 5995.50)
+        for child in orders[1:]:
+            self.assertIn(getattr(child, "parentId", 0), (0, None))
+            self.assertEqual(getattr(child, "ocaGroup", ""), "")
+        state = trader._scaled_positions["SPY"]
+        self.assertEqual(state["entry_price"], 6002.00)
+        self.assertEqual(state["reference_price"], 6002.00)
+        self.assertEqual(state["tp1_price"], 6007.50)
+        self.assertEqual(state["tp2_price"], 6013.50)
+        self.assertEqual(state["stop_price"], 5995.50)
+        self.assertEqual(state["stop_price_initial"], 5995.50)
+        journal = trader._trades[-1]
+        self.assertEqual(journal["entry_price"], 6002.00)
+        self.assertEqual(journal["tp1"], 6007.50)
+        self.assertEqual(journal["tp2"], 6013.50)
+        self.assertEqual(journal["stop"], 5995.50)
+        self.assertIn("@6002.0 MKT", line)
+        self.assertIn("tp1=6007.5", line)
+        self.assertIn("tp2=6013.5", line)
+        self.assertIn("stop=5995.5", line)
+
+        # SELL mirror: fill below the prospective level shifts exits down.
+        trader, fake, contract, patch = self._fake_trader()
+        fake.parent_avg_fill_price = 5999.00  # SELL filled 0.50 below 5999.50
+        with patch("trader.front_contract", return_value=contract):
+            line = trader._submit_bracket("SPY", "SELL", (5999.50, 5994.00, 5988.00, 6006.00), now)
+        orders = [t.order for t in fake.trades]
+        self.assertEqual(orders[0].orderType, "MKT")
+        self.assertEqual(orders[0].action, "SELL")
+        self.assertEqual([o.totalQuantity for o in orders], [3, 1, 1, 3])
+        self.assertEqual(orders[1].lmtPrice, 5993.50)
+        self.assertEqual(orders[2].lmtPrice, 5987.50)
+        self.assertEqual(orders[3].auxPrice, 6005.50)
+        state = trader._scaled_positions["SPY"]
+        self.assertEqual(state["entry_price"], 5999.00)
+        self.assertEqual(trader._trades[-1]["entry_price"], 5999.00)
+        self.assertIn("@5999.0 MKT", line)
+
+    def test_stale_entry_limit_cancelled_when_flat_via_reconcile(self):
+        # A working entry LIMIT left by the old code (flat book, e.g.
+        # after restart) must be cancelled by startup/per-cycle
+        # reconciliation so it cannot fill later at a stale price.
+        trader, fake, contract, patch = self._fake_trader()
+        fake.auto_fill_parent = False
+        now = datetime(2026, 12, 10, 10, 0, tzinfo=ET)
+        stale = LimitOrder("SELL", 3, 5999.50)
+        stale.orderRef = ORDER_REF
+        stale_trade = fake.placeOrder(contract, stale)
+        self.assertTrue(trader._trade_working(stale_trade))
+        fake.qty = 0.0  # flat: no position behind the resting limit
+        actions = trader._manage_scaled_exits(now)
+        self.assertIn(stale, fake.cancelled)
+        self.assertFalse(trader._trade_working(stale_trade))
+        self.assertTrue(any("cancelled stale entry limit SPY SELL x3" in a for a in actions), actions)
+
+    def test_stale_entry_limit_kept_when_position_open_or_not_ours(self):
+        # While a position is open, working LMTs are TP exits: never
+        # cancelled. While flat, orders without our ORDER_REF (manual/
+        # TWS) are never cancelled blindly either.
+        trader, fake, contract, patch = self._fake_trader()
+        fake.auto_fill_parent = False
+        stale = LimitOrder("SELL", 3, 5999.50)
+        stale.orderRef = ORDER_REF
+        fake.placeOrder(contract, stale)
+        manual = LimitOrder("SELL", 1, 5990.00)
+        manual.orderRef = ""
+        fake.placeOrder(contract, manual)
+        open_detail = {"SPY": (3.0, 6000.50, contract)}
+        actions = trader._cancel_stale_entry_limits(open_detail, trader._working_trades_by_symbol())
+        self.assertEqual(actions, [])
+        self.assertEqual(fake.cancelled, [])
+        # Flat: only the ORDER_REF entry limit is cancelled.
+        actions = trader._cancel_stale_entry_limits({}, trader._working_trades_by_symbol())
+        self.assertEqual(fake.cancelled, [stale])
+        self.assertTrue(any("cancelled stale entry limit SPY" in a for a in actions), actions)
+
+    def test_tp1_fill_leaves_two_contracts_and_tp2_working(self):
+        # Regression for 2026-12-16: TP1 sold x3 @ TP1 price because IBKR
+        # resized the bracket-attached TP1 child to the parent qty (3).
+        # With standalone exits, a TP1 fill closes exactly 1 contract,
+        # IBKR still shows qty 2, TP2 stays working, and the fixed stop
+        # is resized 3 -> 2 (never cancelled, never trailed yet).
+        trader, fake, contract, patch = self._fake_trader()
+        now = datetime(2026, 12, 10, 10, 0, tzinfo=ET)
+        with patch("trader.front_contract", return_value=contract):
+            trader._submit_bracket("SPY", "BUY", (6000.50, 6006.00, 6012.00, 5994.00), now)
+        fake.qty = 3.0
+        state = trader._scaled_positions["SPY"]
+        self.assertEqual(state["tp1_trade"].order.totalQuantity, 1)
+        self.assertEqual(state["tp2_trade"].order.totalQuantity, 1)
+        self.assertEqual(state["stop_order"].totalQuantity, 3)
+
+        state["tp1_trade"].orderStatus.status = "Filled"
+        state["tp1_trade"].orderStatus.filled = 1.0
+        fake.qty = 2.0  # IBKR position after selling exactly 1 at TP1
+        trader._manage_scaled_exits(now)
+        self.assertEqual(trader._positions().get("SPY"), 2.0)
+        # TP2 was NOT cancelled by the TP1 fill and is still working.
+        self.assertNotIn(state["tp2_trade"].order, fake.cancelled)
+        self.assertTrue(trader._trade_working(state["tp2_trade"]))
+        self.assertEqual(state["tp2_trade"].order.totalQuantity, 1)
+        # Stop resized to the 2 remaining contracts at the same price.
+        self.assertEqual(state["stop_order"].totalQuantity, 2)
+        self.assertEqual(state["stop_order"].auxPrice, 5994.00)
+        self.assertFalse(state["trailing_active"])
+
+    def test_unfilled_entry_defers_exits_until_fill_then_reconcile_arms(self):
+        # A resting (unfilled) entry must not leave standalone exits
+        # working against a flat book. Exits arm via reconciliation once
+        # IBKR shows the position, sized TP1=1 / TP2=1 / STOP=held.
+        trader, fake, contract, patch = self._fake_trader()
+        fake.auto_fill_parent = False
+        now = datetime(2026, 12, 10, 10, 0, tzinfo=ET)
+        with patch("trader.front_contract", return_value=contract):
+            trader._submit_bracket("SPY", "BUY", (6000.50, 6006.00, 6012.00, 5994.00), now)
+        self.assertEqual(len(fake.trades), 1)  # entry only
+        state = trader._scaled_positions["SPY"]
+        self.assertIsNone(state["tp1_trade"])
+        self.assertIsNone(state["tp2_trade"])
+        self.assertIsNone(state["stop_trade"])
+
+        # Partial fill (1 lot): reconcile arms TP1/TP2 x1 and STOP x1.
+        fake.qty = 1.0
+        trader._manage_scaled_exits(now)
+        self.assertEqual(state["tp1_trade"].order.totalQuantity, 1)
+        self.assertEqual(state["tp2_trade"].order.totalQuantity, 1)
+        self.assertEqual(state["stop_order"].totalQuantity, 1)
+        for key in ("tp1_trade", "tp2_trade", "stop_trade"):
+            self.assertIn(getattr(state[key].order, "parentId", 0), (0, None))
+
+        # Entry completes (3 lots at IBKR): the working stop grows to 3.
+        fake.qty = 3.0
+        trader._manage_scaled_exits(now)
+        self.assertEqual(state["stop_order"].totalQuantity, 3)
+        self.assertEqual(state["tp1_trade"].order.totalQuantity, 1)
+        self.assertEqual(state["tp2_trade"].order.totalQuantity, 1)
+
+    def test_no_phantom_active_position_when_ibkr_flat(self):
+        # Internal scaled state thinks 2 remain after TP1, but IBKR
+        # positions() is flat: the snapshot must show NO active position
+        # (qty_open mirrors ib.positions(), never local remaining).
+        trader, fake, contract, patch = self._fake_trader()
+        trader.connected = True
+        base = datetime(2026, 12, 10, 10, 0, tzinfo=ET)
+        with patch("trader.front_contract", return_value=contract):
+            trader._submit_bracket("SPY", "BUY", (6000.50, 6006.00, 6012.00, 5994.00), base)
+        fake.qty = 3.0
+        state = trader._scaled_positions["SPY"]
+        state["tp1_trade"].orderStatus.status = "Filled"
+        state["tp1_trade"].orderStatus.filled = 1.0
+        fake.qty = 2.0
+        trader._manage_scaled_exits(base)
+        self.assertEqual(trader.snapshot()["active_positions"]["SPY"]["qty_open"], 2)
+        # IBKR now flat (e.g. all 3 sold): no phantom card may remain.
+        fake.qty = 0.0
+        self.assertEqual(trader._position_rows(), [])
+        self.assertNotIn("SPY", trader.snapshot()["active_positions"])
 
     def test_two_contract_never_trails_no_runner_after_tp1_tp2(self):
         trader, fake, contract, patch = self._fake_trader()

@@ -10,7 +10,19 @@ BOTH TP1 and TP2 have filled; no trailing stop is attached on entry or
 after TP1 alone. Only once both TPs filled and a runner remains is the
 fixed stop cancelled and a TRAIL (TRAIL_PCT of entry) placed on the
 runner. With order_qty < 3 there is no runner, so no trail is ever
-placed. A daily loss breach cancels those orders, flattens the strategy
+placed. Exits are STANDALONE orders (no parentId, no OCA group), never
+bracket-attached children: live probing on 2026-12-16 proved IBKR
+rewrites bracket children to the parent quantity (a TP1 submitted x1
+sold x3 @ TP1), and bracket siblings cancel each other on fill. The
+code therefore places TP1 x1 / TP2 x1 / STOP x3 unattached once the
+entry fills (or via per-cycle reconciliation), resizes the stop by
+modify as legs fill. Entries are MARKET orders (no resting limit):
+valid RTH signals fill immediately, and the standalone exits anchor
+off the actual average fill price (avgFillPrice), never the signal
+reference. Any stale working entry LIMIT left over from before this
+switch is cancelled during startup/per-cycle reconciliation whenever
+the symbol shows no open position, so it cannot fill later.
+This code manages every sibling explicitly. A daily loss breach cancels those orders, flattens the strategy
 symbols, and stops new entries until the next ET date. Daily PnL is
 today-only on the America/Chicago trading day and is a SINGLE SOURCE
 OF TRUTH from IBKR: realized/unrealized/net-liquidation come from the
@@ -54,7 +66,7 @@ from pathlib import Path
 from zoneinfo import ZoneInfo
 
 import pandas as pd
-from ib_insync import IB, LimitOrder, Order, StopOrder
+from ib_insync import IB, LimitOrder, MarketOrder, Order, StopOrder
 
 from config import (
     ALLOW_LIVE_ORDERS,
@@ -956,10 +968,18 @@ class PaperTrader:
         Keyed by SPY/QQQ/IWM with side, qty_open, entry_price,
         unrealized_pnl (None here; the dashboard fills it from the live
         scanner price), stage (INITIAL / TP1 HIT / RUNNER TRAIL), and the
-        tp1/tp2/stop_price levels. Live IBKR quantity wins when present;
-        scaled-bracket state supplies the rest, with a bracket synthesized
-        from the live average cost after a restart loses local state.
+        tp1/tp2/stop_price levels. qty_open ALWAYS mirrors the live
+        IBKR positions() reading passed in: when a live reading was
+        taken (``live_positions`` is a list, as snapshot() passes) a
+        symbol absent from it is flat at IBKR and is omitted outright --
+        local bracket ``remaining`` is never echoed, so a stale internal
+        state can never show phantom contracts. Only when no live
+        reading was taken at all (None) does local remaining supply the
+        quantity. Scaled-bracket state supplies stage/levels, with a
+        bracket synthesized from the live average cost after a restart
+        loses local state.
         """
+        live_known = live_positions is not None
         live = {
             row["symbol"]: row
             for row in (live_positions or [])
@@ -972,6 +992,9 @@ class PaperTrader:
             if state is None and live_row is None:
                 continue
             if state is not None:
+                if live_row is None and live_known:
+                    # IBKR flat on this symbol: no phantom card.
+                    continue
                 total = int(state.get("quantity") or 0)
                 remaining = stop_quantity_after_fills(
                     total, bool(state.get("tp1_done")), bool(state.get("tp2_done"))
@@ -1886,11 +1909,16 @@ class PaperTrader:
         root = SYMBOLS.get(symbol, "")
         tick = FUTURE_TICK.get(root, 0.01)
         if reference:
+            # Entry is a MARKET order, so there is no limit offset to
+            # validate against: entry_offset=0 anchors the prospective
+            # exits at the signal reference here, and _submit_bracket
+            # re-anchors them off the actual avgFillPrice once filled.
             prices = scaled_bracket_prices(
                 side,
                 float(reference),
                 stop_dollars=dollars_from_percent(float(reference), self._stop_pct),
                 target_dollars=dollars_from_percent(float(reference), self._target_pct),
+                entry_offset=0,
                 tick=tick,
             )
         else:
@@ -1982,63 +2010,99 @@ class PaperTrader:
         tp1_qty, tp2_qty, runner_qty = split_take_profit_quantities(quantity)
         exit_side = "SELL" if side == "BUY" else "BUY"
 
-        parent = LimitOrder(side, quantity, limit)
-        parent.transmit = False
+        # MARKET entry: fills immediately in RTH instead of resting as
+        # a limit that can sit working (and fill late) after the signal
+        # has moved on. The prospective exit levels in ``prices`` are
+        # anchored at the signal reference; once filled they are
+        # re-anchored off the actual avgFillPrice below.
+        parent = MarketOrder(side, quantity)
+        parent.transmit = True
         parent_trade = self._place(contract, parent)
+
+        # Brief fill poll (market orders fill in well under a second).
+        # Exits are STANDALONE orders placed only against a filled
+        # entry: bracket-attached children are unsafe at IBKR --
+        # it rewrites them to the parent quantity
+        # (TP1 x1 submitted sold x3 on 2026-12-16) and cancels siblings
+        # on fill. If the entry has not filled after the poll, exits
+        # stay unplaced (never working against a flat book) and the
+        # per-cycle reconciliation arms them as soon as IBKR shows the
+        # position, sized to what is actually held.
+        for _ in range(20):
+            if self._trade_filled(parent_trade):
+                break
+            try:
+                self.ib.sleep(0.25)
+            except Exception:
+                break
+        entry_filled = self._trade_filled(parent_trade)
+
+        # Anchor the exits off the ACTUAL fill: TP1/TP2/STOP shift by
+        # (avgFillPrice - prospective entry level), preserving their
+        # distances while moving them onto the filled entry. Without a
+        # reported fill price the prospective level is the fallback
+        # (shift 0), which keeps direct-call legacy behaviour intact.
+        fill_price = self._fill_price(parent_trade, limit) if entry_filled else float(limit)
+        if entry_filled and fill_price > 0 and abs(fill_price - float(limit)) > 1e-9:
+            shift = float(fill_price) - float(limit)
+            tp1 = round_tick(float(tp1) + shift, tick)
+            tp2 = round_tick(float(tp2) + shift, tick)
+            stop = round_tick(float(stop) + shift, tick)
+        geometry_ok = (
+            stop > 0
+            and (stop < fill_price < tp1 <= tp2 if side == "BUY" else tp2 <= tp1 < fill_price < stop)
+        ) if entry_filled else True
+        if entry_filled and not geometry_ok:
+            log.error(
+                "Fill-anchored bracket invalid for %s %s fill=%s tp1=%s tp2=%s stop=%s; flattening",
+                symbol, side, fill_price, tp1, tp2, stop,
+            )
+            self._flatten_symbol(symbol, now)
+            return f"flattened {symbol}: fill-anchored bracket invalid"
 
         children: list = []
         tp1_trade = tp2_trade = None
-        if tp1_qty:
-            tp1_order = LimitOrder(exit_side, tp1_qty, tp1)
-            tp1_order.parentId = parent.orderId
-            tp1_order.transmit = False
-            tp1_trade = self._place(contract, tp1_order)
-            children.append(tp1_trade)
-        if tp2_qty and runner_qty >= 0 and len(prices) == 4:
-            tp2_order = LimitOrder(exit_side, tp2_qty, tp2)
-            tp2_order.parentId = parent.orderId
-            tp2_order.transmit = False
-            tp2_trade = self._place(contract, tp2_order)
-            children.append(tp2_trade)
-        stop_order = StopOrder(exit_side, quantity, stop)
-        stop_order.parentId = parent.orderId
-        stop_order.transmit = True
-        stop_trade = self._place(contract, stop_order)
-        children.append(stop_trade)
+        stop_order = None
+        stop_trade = None
+        if entry_filled:
+            if tp1_qty:
+                tp1_order = self._standalone_exit(LimitOrder(exit_side, tp1_qty, tp1))
+                tp1_trade = self._place(contract, tp1_order)
+                children.append(tp1_trade)
+            if tp2_qty and runner_qty >= 0 and len(prices) == 4:
+                tp2_order = self._standalone_exit(LimitOrder(exit_side, tp2_qty, tp2))
+                tp2_trade = self._place(contract, tp2_order)
+                children.append(tp2_trade)
+            stop_order = self._standalone_exit(StopOrder(exit_side, quantity, stop))
+            stop_trade = self._place(contract, stop_order)
+            children.append(stop_trade)
+            self.ib.sleep(0.5)
 
-        self.ib.sleep(1.0)
         log.info(
-            "Scaled bracket %s %s %s localSymbol=%s qty=%s limit=%s tp1=%s tp2=%s stop=%s status=%s",
-            exchange, side, symbol, contract_label(contract), quantity, limit, tp1, tp2, stop,
-            parent_trade.orderStatus.status,
+            "Scaled bracket %s %s %s localSymbol=%s qty=%s type=MKT fill=%s limit=%s tp1=%s tp2=%s stop=%s status=%s "
+            "tp1_qty=%s tp2_qty=%s runner_qty=%s exits=%s",
+            exchange, side, symbol, contract_label(contract), quantity, fill_price, limit, tp1, tp2, stop,
+            parent_trade.orderStatus.status, tp1_qty, tp2_qty, runner_qty,
+            "armed" if entry_filled else "deferred-until-fill",
         )
-        # Any dead protective child after a fill flattens the symbol.
-        child_statuses = [t.orderStatus.status for t in children]
-        if parent_trade.orderStatus.filled > 0 or parent_trade.orderStatus.status == "Filled":
+        # Any dead protective exit right after a fill flattens the symbol.
+        if entry_filled and children:
+            child_statuses = [t.orderStatus.status for t in children]
             if any(status in _DEAD_ORDER for status in child_statuses):
                 log.error("Protective orders rejected for %s; flattening", symbol)
                 self._flatten_symbol(symbol, now)
                 return f"flattened {symbol}: protective orders rejected"
-        elif protective_orders_failed(
-            parent_trade.orderStatus.status,
-            parent_trade.orderStatus.filled,
-            child_statuses[0] if child_statuses else "Submitted",
-            child_statuses[-1] if child_statuses else "Submitted",
-        ):
-            log.error("Protective orders rejected for %s; flattening", symbol)
-            self._flatten_symbol(symbol, now)
-            return f"flattened {symbol}: protective orders rejected"
 
         self._scaled_positions[symbol] = {
             "symbol": symbol,
             "side": side,
             "exit_side": exit_side,
-            "entry_price": float(limit),
+            "entry_price": float(fill_price),
             "entry_time": self._as_wall(now).isoformat(),
             "tp1_price": float(tp1),
             "tp2_price": float(tp2),
             "stop_price_initial": float(stop),
-            "reference_price": float(limit),
+            "reference_price": float(fill_price),
             "tick": tick,
             "quantity": quantity,
             "tp1_qty": tp1_qty,
@@ -2063,11 +2127,16 @@ class PaperTrader:
             "tp2_done": False,
             "trailing_active": False,
             "stop_price": float(stop),
-            "best_price": float(limit),
+            "best_price": float(fill_price),
         }
-        self._record_open_trade(symbol, side, prices, contract, now)
+        anchored_prices = (
+            (float(fill_price), float(tp1), float(tp2), float(stop))
+            if len(prices) == 4
+            else (float(fill_price), float(tp2), float(stop))
+        )
+        self._record_open_trade(symbol, side, anchored_prices, contract, now)
         return (
-            f"submitted {side} {symbol} {quantity}@{limit} "
+            f"submitted {side} {symbol} {quantity}@{fill_price} MKT "
             f"tp1={tp1} tp2={tp2} stop={stop} via {exchange}"
         )
 
@@ -2079,7 +2148,29 @@ class PaperTrader:
         order.tif = "GTC"
         order.orderRef = ORDER_REF
         order.account = self.account or ""
+        # Every order this trader sends is standalone: never a bracket
+        # child (IBKR resizes those to the parent qty) and never in an
+        # OCA group (siblings would cancel/reduce each other on fill).
+        order.parentId = 0
+        order.ocaGroup = ""
+        order.ocaType = 0
         return self.ib.placeOrder(contract, order)
+
+    @staticmethod
+    def _standalone_exit(order):
+        """Make an exit order independent: no parent, no OCA linkage.
+
+        IBKR rewrites bracket-attached children (parentId set) to the
+        parent quantity and cancels OCA siblings when one fills, either
+        of which breaks the 1/1/1 scaled split. Standalone exits keep
+        their submitted totalQuantity (verified live 2026-12-16), and
+        this code resizes/cancels them explicitly as legs fill.
+        """
+        order.parentId = 0
+        order.ocaGroup = ""
+        order.ocaType = 0
+        order.transmit = True
+        return order
 
     def _is_connected(self) -> bool:
         if self.ib is None:
@@ -2472,6 +2563,14 @@ class PaperTrader:
                 state["stop_trade"] = self._place(state["contract"], stop_order)
                 state["stop_order"] = stop_order
                 actions.append(f"restored STOP order {symbol} x{held} @ {stop_price:g}")
+        elif not state.get("trailing_active") and self._trade_working(state.get("stop_trade")):
+            # Working stop sized for a stale held quantity (entry still
+            # filling 1 -> 3, or a TP just filled): resize it to what
+            # IBKR actually holds right now.
+            current = int(getattr(state.get("stop_order"), "totalQuantity", 0) or 0)
+            if current != held:
+                self._resize_fixed_stop(symbol, state, held)
+                actions.append(f"stop qty -> {held} {symbol} (matched to live IBKR position)")
         elif state.get("trailing_active") and not self._trade_working(state.get("trailing_trade")):
             if tp1_done and tp2_done:
                 state["tp1_done"] = True
@@ -2492,11 +2591,74 @@ class PaperTrader:
             actions.append(f"recovered open position {symbol} x{qty:g}; protective orders intact")
         return actions
 
+    def _cancel_stale_entry_limits(self, detail=None, working=None) -> list[str]:
+        """Cancel leftover working entry LIMITs on flat symbols.
+
+        Entries have been MARKET orders since this switch, but limits
+        placed by the previous code (e.g. resting SELLs on MESH7/MNQH7)
+        can still be working at IBKR after a restart, with no position
+        behind them. Left alone they fill later at stale prices and
+        (via the flat-before-entry lock) block every fresh entry.
+        Runs during startup/per-cycle reconciliation (via
+        _reconcile_open_positions, every process cycle): for each
+        tradable symbol with NO live position, cancel working LMT
+        orders carrying our ORDER_REF that are not legs of an active
+        in-memory bracket. TP/stop exits on an OPEN position are never
+        touched, and neither are orders without our ref (manual/TWS).
+        Best-effort per order: one failed cancel never blocks the rest.
+        """
+        if not self._is_connected():
+            return []
+        assert self.ib is not None
+        if detail is None:
+            try:
+                detail = self._live_position_detail()
+            except Exception:
+                log.warning("Stale entry-limit cleanup: positions unreadable", exc_info=True)
+                return []
+        if working is None:
+            working = self._working_trades_by_symbol()
+        actions: list[str] = []
+        for symbol in TRADE_SYMBOLS:
+            if symbol in detail:
+                continue  # position open: working LMTs are TP exits, keep them
+            state = self._scaled_positions.get(symbol) or {}
+            protected: set = set()
+            for key in ("parent_trade", "tp1_trade", "tp2_trade", "stop_trade", "trailing_trade"):
+                leg = state.get(key)
+                if leg is not None:
+                    protected.add(id(getattr(leg, "order", None)))
+                    order_id = getattr(getattr(leg, "order", None), "orderId", None)
+                    if order_id:
+                        protected.add(order_id)
+            for trade in working.get(symbol) or []:
+                order = getattr(trade, "order", None)
+                if order is None:
+                    continue
+                if str(getattr(order, "orderType", "") or "").upper() != "LMT":
+                    continue  # entries are MARKET now; STP/TRAIL are exits
+                if getattr(order, "orderRef", None) != ORDER_REF:
+                    continue  # not ours (manual/TWS): never cancel blindly
+                if id(order) in protected or getattr(order, "orderId", None) in protected:
+                    continue  # leg of an active in-memory bracket
+                try:
+                    self.ib.cancelOrder(order)
+                except Exception:
+                    log.warning("Cancel stale entry limit failed for %s", symbol, exc_info=True)
+                    continue
+                actions.append(
+                    f"cancelled stale entry limit {symbol} {getattr(order, 'action', '')} "
+                    f"x{getattr(order, 'totalQuantity', '')} @ {getattr(order, 'lmtPrice', '')} "
+                    "(no open position)"
+                )
+        return actions
+
     def _reconcile_open_positions(self, now=None, price_hints=None) -> list[str]:
         """Reconcile live IBKR positions against openTrades() every cycle.
 
         Runs on startup/reconnect (first cycle after connect) and on
-        every scan cycle via _manage_scaled_exits: rebuilds lost bracket
+        every scan cycle via _manage_scaled_exits: cancels stale working
+        entry LIMITs on flat symbols, rebuilds lost bracket
         state, restores missing TP1/TP2/STOP children, market-closes a
         TP2 leg price has already crossed, and steps the runner trail
         down past +0.40%. Best-effort per symbol: one bad symbol never
@@ -2512,6 +2674,13 @@ class PaperTrader:
             return []
         working = self._working_trades_by_symbol()
         actions: list[str] = []
+        # Startup/leftover cleanup first: stale working entry LIMITs on
+        # flat symbols (pre-market-entry code) must not fill later or
+        # block fresh entries via the flat-before-entry lock.
+        try:
+            actions.extend(self._cancel_stale_entry_limits(detail, working))
+        except Exception:
+            log.warning("Stale entry-limit cleanup failed", exc_info=True)
         for symbol, (qty, entry_quote, contract) in detail.items():
             try:
                 actions.extend(
