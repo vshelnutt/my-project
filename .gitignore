@@ -2,3 +2,8 @@
 venv/
 .venv/
 __pycache__/
+reports/
+trade_journal.json
+cooldown_state.json
+eod_state.json
+intraday_bars.json

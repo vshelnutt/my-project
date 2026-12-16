@@ -1,6 +1,6 @@
 """MACD curl alerts for SPY, QQQ, and IWM.
 
-The bars are CME ES, NQ, and M2K. The alert text uses SPY, QQQ, and IWM.
+The bars are CME MES, MNQ, and M2K. The alert text uses SPY, QQQ, and IWM.
 The alert runs only while the existing triple-timeframe RSI gate is active
 on that ticker. It has its own episode tracker and its own Discord message,
 so an RSI divergence alert in the same window does not suppress it and it

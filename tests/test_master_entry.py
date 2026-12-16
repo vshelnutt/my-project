@@ -10,8 +10,18 @@ from zoneinfo import ZoneInfo
 import pandas as pd
 
 from alerts import format_master_alert
-from main import _cycle, _ttf_alerts
-from master_entry import MasterBook, all_neutral, flags_for, ttf_direction
+from main import _cycle, _trade_alerts, _ttf_alerts
+from master_entry import (
+    MasterBook,
+    all_neutral,
+    ema9,
+    extension_blocked,
+    extension_reason,
+    flags_for,
+    guard_inputs_from_bars,
+    trade_ready,
+    ttf_direction,
+)
 from settings_store import assemble_state, coerce_settings
 
 
@@ -297,7 +307,7 @@ class ScoreTests(_BookCase):
         self.assertIn("**SPY 0DTE READY: HIGH CONFLUENCE ENTRY (3+/4)**", text)
         self.assertIn("TTF OVERSOLD", text)
         self.assertIn("Score 3/4 · Divergence · Trendline bounce", text)
-        self.assertIn("Ref 6012.5 CME ES", text)
+        self.assertIn("Ref 6012.5 CME MES", text)
 
     def test_dashboard_state_keeps_the_entry_label(self):
         state = assemble_state(
@@ -334,6 +344,96 @@ class ScoreTests(_BookCase):
             ]
         )
         self.assertEqual([alert["type"] for alert in kept], ["SPY TTF OVERSOLD"])
+
+    def test_trade_alerts_block_score_zero_and_one(self):
+        alerts = [{"type": "SPY TTF OVERSOLD", "symbol": "SPY", "direction": "LONG"}]
+        for score in (0, 1):
+            entries = {"SPY": {"direction": "LONG", "score": score}}
+            self.assertEqual(_trade_alerts(alerts, entries), [])
+        for score in (2, 3, 4):
+            entries = {"SPY": {"direction": "LONG", "score": score}}
+            kept = _trade_alerts(alerts, entries)
+            self.assertEqual(len(kept), 1)
+            self.assertEqual(kept[0]["score"], score)
+        # Direction mismatch or missing entry also blocks.
+        self.assertEqual(_trade_alerts(alerts, {"SPY": {"direction": "SHORT", "score": 4}}), [])
+        self.assertEqual(_trade_alerts(alerts, {}), [])
+
+
+class ExtensionGuardTests(_BookCase):
+    def test_ema9_and_extension_thresholds(self):
+        closes = [100.0] * 9
+        self.assertAlmostEqual(ema9(closes), 100.0)
+        self.assertIsNone(ema9([100.0] * 8))
+        # Exactly 0.15% above is allowed; more than that blocks. Mirror for SHORT.
+        self.assertIsNone(extension_reason("LONG", 100.15, 100.0))
+        self.assertIsNotNone(extension_reason("LONG", 100.16, 100.0))
+        self.assertIsNone(extension_reason("SHORT", 99.85, 100.0))
+        self.assertIsNotNone(extension_reason("SHORT", 99.84, 100.0))
+        self.assertTrue(extension_blocked("LONG", 101.0, 100.0))
+        self.assertFalse(extension_blocked("LONG", 100.10, 100.0))
+        self.assertIsNone(extension_reason("LONG", 101.0, None))
+
+    def test_exhausted_candle_range_in_entry_direction_only(self):
+        self.assertIsNotNone(extension_reason("LONG", 100.0, None, 10.0, 4.0, 5.0))
+        self.assertIsNone(extension_reason("LONG", 100.0, None, 10.0, 4.0, -5.0))
+        self.assertIsNotNone(extension_reason("SHORT", 100.0, None, 10.0, 4.0, -5.0))
+        self.assertIsNone(extension_reason("SHORT", 100.0, None, 10.0, 4.0, 5.0))
+        # Exactly 2x average does not exceed it.
+        self.assertIsNone(extension_reason("LONG", 100.0, None, 8.0, 4.0, 5.0))
+
+    def test_guard_inputs_from_bars(self):
+        bars = [{"open": 100.0, "high": 101.0, "low": 99.0, "close": 100.5}] * 9
+        bars.append({"open": 100.5, "high": 110.0, "low": 100.0, "close": 109.0})
+        inputs = guard_inputs_from_bars(bars)
+        self.assertEqual(inputs["trigger_range"], 10.0)
+        self.assertEqual(inputs["average_range"], 2.0)
+        self.assertEqual(inputs["trigger_move"], 8.5)
+        self.assertIsNotNone(inputs["ema9"])
+        self.assertTrue(
+            extension_blocked("LONG", 109.0, inputs["ema9"], inputs["trigger_range"], inputs["average_range"], inputs["trigger_move"])
+        )
+
+    def test_extended_long_blocks_alert_and_trade_ready_until_pullback(self):
+        book = self.book()
+        # Price 6012.5 vs EMA9 6000 is +0.21% extended: bounce flags latch (score 2)
+        # but no alert fires and the trade gate stays closed.
+        blocked = _step(book, bounce=True, ema9_value=6000.0)
+        self.assertIsNone(blocked)
+        view = book.view("SPY")
+        self.assertEqual(view["score"], 2)
+        self.assertTrue(view["extension_blocked"])
+        self.assertIn("EMA9", view["extension_reason"])
+        self.assertFalse(view["trade_ready"])
+        self.assertFalse(trade_ready(book._symbols["SPY"]))
+        # A later non-extended step fires the latched standard alert.
+        alert = _step(book, now=T0 + timedelta(minutes=1), reference_price=6005.0, ema9_value=6000.0)
+        self.assertIsNotNone(alert)
+        self.assertEqual(alert["tier"], "standard")
+        self.assertFalse(book.view("SPY")["extension_blocked"])
+
+    def test_exhausted_candle_blocks_short_mirror(self):
+        book = self.book()
+        alert = _step(
+            book,
+            direction="SHORT",
+            rsi=OVERBOUGHT,
+            bounce=True,
+            reference_price=6000.0,
+            trigger_range=12.0,
+            average_range=5.0,
+            trigger_move=-10.0,
+        )
+        self.assertIsNone(alert)
+        view = book.view("SPY")
+        self.assertTrue(view["extension_blocked"])
+        self.assertIn("exhausted candle", view["extension_reason"])
+        self.assertFalse(view["trade_ready"])
+
+    def test_trade_alerts_skip_extension_blocked_view(self):
+        alerts = [{"type": "SPY TTF OVERSOLD", "symbol": "SPY", "direction": "LONG"}]
+        entries = {"SPY": {"direction": "LONG", "score": 3, "trade_ready": False, "extension_blocked": True}}
+        self.assertEqual(_trade_alerts(alerts, entries), [])
 
 
 class CycleTests(_BookCase):
@@ -375,6 +475,8 @@ class CycleTests(_BookCase):
              patch("main.scan_trendline", return_value=(trend_alerts, {"SPY": {"status": "line"}})), \
              patch("main.load_settings", return_value=coerce_settings({})), \
              patch("main.consume_flatten", return_value=False), \
+             patch("main._maybe_eod", return_value=None), \
+             patch("main._write_bars_cache", return_value=None), \
              patch("main.read_state", side_effect=lambda: captured.get("state") or {}), \
              patch("main.write_state", side_effect=capture), \
              patch("alerts.send_alert", side_effect=sent.append), \

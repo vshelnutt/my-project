@@ -2,17 +2,23 @@
 
 import unittest
 from datetime import datetime
+from unittest.mock import patch as _patch
 from zoneinfo import ZoneInfo
 
 import pandas as pd
 
 from data_fetcher import (
     ET,
+    contract_for_local_symbol,
+    contract_label,
     drop_placeholder_bars,
     exchange_session_open,
+    front_contract_labels,
     in_hmds_reset_window,
     market_is_open,
+    pick_front_contract_from_details,
     resample_ohlc,
+    resolve_front_contract,
     subscription_frozen_seconds,
 )
 from signals import bar_is_forming, evaluate_frame, format_status_table, select_bar_index
@@ -218,6 +224,130 @@ class BarIndexTests(unittest.TestCase):
         self.assertIn("31.20", text)
         self.assertIn("20:21 ET", text)
         self.assertIn("1m = live bar", text)
+
+
+class _FakeContract:
+    def __init__(self, symbol, localSymbol, expiry, exchange="CME"):
+        self.symbol = symbol
+        self.localSymbol = localSymbol
+        self.lastTradeDateOrContractMonth = expiry
+        self.exchange = exchange
+
+
+class _Detail:
+    def __init__(self, contract):
+        self.contract = contract
+
+
+class FrontContractTests(unittest.TestCase):
+    def _details(self):
+        dec = _FakeContract("MNQ", "MNQZ6", "20261218")
+        mar = _FakeContract("MNQ", "MNQH7", "20270319")
+        sep = _FakeContract("MNQ", "MNQU6", "20260918")
+        return [_Detail(mar), _Detail(sep), _Detail(dec)], dec, mar
+
+    def test_pick_picks_december_over_march_in_december(self):
+        # Dec 13 is 5 days before the Dec 18 expiry: outside the 4-day
+        # rollover buffer, so December is still the front month.
+        details, dec, _mar = self._details()
+        picked = pick_front_contract_from_details(details, today="20261213")
+        self.assertIs(picked, dec)
+        self.assertEqual(contract_label(picked), "MNQZ6")
+
+    def test_pick_rolls_to_march_inside_rollover_buffer(self):
+        # Dec 14 is 4 days before expiry: inside ROLLOVER_DAYS_BEFORE_EXPIRY,
+        # so both data and orders roll cleanly to March H7.
+        details, _dec, mar = self._details()
+        picked = pick_front_contract_from_details(details, today="20261214")
+        self.assertIs(picked, mar)
+        self.assertEqual(contract_label(picked), "MNQH7")
+
+    def test_pick_picks_march_after_december_expires(self):
+        details, _dec, mar = self._details()
+        picked = pick_front_contract_from_details(details, today="20261219")
+        self.assertIs(picked, mar)
+
+    def test_pick_handles_year_month_expiry_and_bare_contracts(self):
+        dec = _FakeContract("MES", "MESZ6", "202612")
+        mar = _FakeContract("MES", "MESH7", "202703")
+        picked = pick_front_contract_from_details([mar, dec], today="20261213")
+        self.assertIs(picked, dec)
+        # YYYYMM expiry resolves to the third Friday (Dec 18), so the
+        # buffer rolls it to March on Dec 14 as well.
+        picked = pick_front_contract_from_details([mar, dec], today="20261214")
+        self.assertIs(picked, mar)
+        self.assertIsNone(pick_front_contract_from_details([], today="20261214"))
+        self.assertEqual(contract_label(_FakeContract("MNQ", "", "20261218")), "MNQ(20261218)")
+
+    def test_pick_with_zero_buffer_keeps_legacy_expiry_day_rule(self):
+        details, dec, _mar = self._details()
+        picked = pick_front_contract_from_details(details, today="20261218", rollover_days=0)
+        self.assertIs(picked, dec)
+
+    def test_resolve_pins_same_contract_and_logs_local_symbol(self):
+        details, dec, _mar = self._details()
+
+        class _IB:
+            def reqContractDetails(self, contract):
+                self.requested = contract
+                return details
+
+            def qualifyContracts(self, contract):
+                return [contract]
+
+        ib = _IB()
+        with _patch("data_fetcher._today_key", return_value="20261213"), \
+                self.assertLogs("scanner.data", level="INFO") as logs:
+            resolved = resolve_front_contract(ib, "MNQ")
+        self.assertIs(resolved, dec)
+        self.assertEqual(ib.requested.symbol, "MNQ")
+        self.assertTrue(any("localSymbol=MNQZ6" in line for line in logs.output))
+
+    def test_resolve_rolls_to_march_on_rollover_day(self):
+        details, _dec, mar = self._details()
+
+        class _IB:
+            def reqContractDetails(self, contract):
+                return details
+
+            def qualifyContracts(self, contract):
+                return [contract]
+
+        with _patch("data_fetcher._today_key", return_value="20261214"), \
+                self.assertLogs("scanner.data", level="INFO") as logs:
+            resolved = resolve_front_contract(_IB(), "MNQ")
+        self.assertIs(resolved, mar)
+        self.assertTrue(any("localSymbol=MNQH7" in line for line in logs.output))
+        self.assertTrue(any("rollover_days=4" in line for line in logs.output))
+
+    def test_contract_for_local_symbol_pins_exact_fill_contract(self):
+        details, dec, mar = self._details()
+
+        class _IB:
+            def reqContractDetails(self, contract):
+                return details
+
+            def qualifyContracts(self, contract):
+                return [contract]
+
+        # Even on the Dec 14 rollover day the fill contract wins.
+        self.assertIs(contract_for_local_symbol(_IB(), "MNQ", "MNQZ6"), dec)
+        self.assertIs(contract_for_local_symbol(_IB(), "MNQ", "MNQH7"), mar)
+        self.assertIsNone(contract_for_local_symbol(_IB(), "MNQ", "MNQZ7"))
+
+    def test_front_contract_labels_maps_equity_to_local_symbol(self):
+        import data_fetcher
+
+        saved = dict(data_fetcher._contracts)
+        try:
+            data_fetcher._contracts.clear()
+            data_fetcher._contracts[("MES", "CME")] = _FakeContract("MES", "MESZ6", "20261218")
+            data_fetcher._contracts[("MNQ", "CME")] = _FakeContract("MNQ", "MNQZ6", "20261218")
+            labels = front_contract_labels()
+            self.assertEqual(labels, {"SPY": "MESZ6", "QQQ": "MNQZ6"})
+        finally:
+            data_fetcher._contracts.clear()
+            data_fetcher._contracts.update(saved)
 
 
 class TimezoneSanity(unittest.TestCase):

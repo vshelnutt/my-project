@@ -6,6 +6,62 @@ import pandas as pd
 from config import DIVERGENCE_LOOKBACK, RSI_PERIOD
 
 
+def ema_series(values, period: int = 9) -> list[float]:
+    """EMA aligned with ``values``; NaN until the SMA seed at ``period - 1``."""
+    cleaned = []
+    for value in values:
+        try:
+            number = float(value)
+        except (TypeError, ValueError):
+            number = float("nan")
+        cleaned.append(number)
+    out = [float("nan")] * len(cleaned)
+    if period < 1 or len(cleaned) < period:
+        return out
+    seed_values = cleaned[:period]
+    if any(np.isnan(v) for v in seed_values):
+        return out
+    ema = sum(seed_values) / period
+    out[period - 1] = ema
+    alpha = 2.0 / (period + 1)
+    for i in range(period, len(cleaned)):
+        if np.isnan(cleaned[i]):
+            out[i] = float("nan")
+            continue
+        ema = alpha * cleaned[i] + (1.0 - alpha) * ema
+        out[i] = ema
+    return out
+
+
+def ema_last(values, period: int = 9) -> float | None:
+    """Last seeded EMA value, or None when there is not enough finite data."""
+    series = ema_series([v for v in values if v is not None], period)
+    for value in reversed(series):
+        if isinstance(value, float) and np.isfinite(value):
+            return float(value)
+    return None
+
+
+def range_values(highs, lows) -> list[float]:
+    """Per-bar high-low ranges for finite paired values."""
+    ranges = []
+    for high, low in zip(highs, lows):
+        try:
+            ranges.append(float(high) - float(low))
+        except (TypeError, ValueError):
+            continue
+    return ranges
+
+
+def average_range(highs, lows, lookback: int = 20) -> float | None:
+    """Mean of the last ``lookback`` bar ranges, or None when no bar qualifies."""
+    ranges = [value for value in range_values(highs, lows) if np.isfinite(value)]
+    if not ranges or lookback < 1:
+        return None
+    tail = ranges[-lookback:]
+    return sum(tail) / len(tail)
+
+
 def calculate_heikin_ashi(df: pd.DataFrame) -> pd.DataFrame | None:
     """Heikin Ashi on the native bars.
 

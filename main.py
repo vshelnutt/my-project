@@ -21,13 +21,13 @@ from datetime import datetime
 
 from alerts import send_alert
 from config import IB_DATA_PORT, IB_HOST, IB_PAPER_PORT, SCAN_INTERVAL_SECONDS, SYMBOLS
-from data_fetcher import ET, connection_status, shutdown, wait
+from data_fetcher import ET, connection_status, fetch_bars, front_contract_labels, shutdown, wait
 from ib_loop import ensure_event_loop
 from macd_curl import scan_macd_curl
 from master_entry import MasterBook, advance_book, entry_views
 from settings_store import assemble_state, consume_flatten, load_settings, read_state, write_state
 from signals import format_bar_time, format_status_table, scan
-from trader import PaperTrader
+from trader import PaperTrader, rank_signals, select_best_signals
 from trendline_bounce import scan_trendline
 
 
@@ -44,7 +44,7 @@ def configure_logging():
 def banner(settings: dict):
     mode = "ON" if settings.get("ENABLE_AUTO_TRADE") else "OFF"
     print(
-        f"HA-RSI scanner | SPY QQQ IWM on CME ES NQ M2K | one master entry on TTF confluence | "
+        f"HA-RSI scanner | SPY QQQ IWM on CME MES MNQ M2K | one master entry on TTF confluence | "
         f"data {IB_HOST}:{IB_DATA_PORT} | paper {IB_HOST}:{IB_PAPER_PORT} | "
         f"auto-trade {mode} | settings reload each cycle",
         flush=True,
@@ -67,6 +67,11 @@ def _plain_rows(rows: list[dict]) -> list[dict]:
                 },
                 "bar": {str(minutes): format_bar_time(row["bar"].get(minutes)) for minutes in (1, 3, 5)},
                 "signal": row.get("signal") or "",
+                "local_symbol": row.get("local_symbol"),
+                "ema9": {str(k): (None if (row.get("ema9") or {}).get(k) is None else round(float(row["ema9"][k]), 2)) for k in (1, 3, 5)} if isinstance(row.get("ema9"), dict) else row.get("ema9"),
+                "avg_range": row.get("avg_range"),
+                "trigger_range": row.get("trigger_range"),
+                "trigger_move": row.get("trigger_move"),
             }
         )
     return plain
@@ -93,8 +98,15 @@ def _merge_fills(paper: dict, previous: dict) -> dict:
         if key not in seen:
             merged.append(item)
             seen.add(key)
+    # Collapse runs of the same text (the per-cycle "trading halted"
+    # notice) so repeated lines cannot evict real fills from the log.
+    collapsed: list[dict] = []
+    for item in merged:
+        if collapsed and collapsed[-1].get("text") == item.get("text"):
+            continue
+        collapsed.append(item)
     updated = dict(paper)
-    updated["fills"] = merged[-40:]
+    updated["fills"] = collapsed[-40:]
     return updated
 
 
@@ -109,6 +121,87 @@ def _listed(alert: dict) -> bool:
 def _ttf_alerts(alerts: list[dict]) -> list[dict]:
     """TTF rows for the order path. Divergence stays a scoring flag."""
     return [alert for alert in alerts if "DIVERGENCE" not in str(alert.get("type") or "")]
+
+
+def _trade_alerts(alerts: list[dict], entries: dict | None) -> list[dict]:
+    """Enrich TTF alerts with the confluence score and keep only score >= 2.
+
+    An order may fire only while the triple-timeframe RSI direction is
+    active (the TTF alert itself) and the master-entry score is at least 2.
+    Raw score 0 or 1 TTF signals are blocked here and again in the trader.
+    """
+    ready: list[dict] = []
+    for alert in _ttf_alerts(alerts):
+        view = (entries or {}).get(alert.get("symbol") or "")
+        if not view:
+            continue
+        if view.get("direction") != alert.get("direction"):
+            continue
+        if view.get("extension_blocked"):
+            continue
+        if "trade_ready" in view and not view.get("trade_ready"):
+            continue
+        score = view.get("score")
+        if score is None or int(score) < 2:
+            continue
+        enriched = dict(alert)
+        enriched["score"] = int(score)
+        ready.append(enriched)
+    return ready
+
+
+def _arbitrate(alerts: list[dict], rows: list[dict], settings: dict) -> list[dict]:
+    """Single best-signal selection: keep only the strongest HA-RSI extreme(s).
+
+    With the default ``MAX_CONCURRENT_POSITIONS=1`` at most one correlated
+    index signal reaches the trader per cycle. The trader re-checks the
+    same cap against positions that are already open.
+    """
+    return select_best_signals(alerts, rows, settings)
+
+
+arbitrate_signals = _arbitrate
+
+
+def _write_bars_cache(now: datetime) -> None:
+    """Cache today's 1m bars so the dashboard can chart without opening IBKR."""
+    try:
+        if not connection_status().get("connected"):
+            return
+        from eod_chart import write_bars_cache
+
+        bars = {symbol: fetch_bars(symbol, 1) for symbol in SYMBOLS}
+        write_bars_cache(bars, now.date())
+    except Exception:
+        logging.getLogger("scanner").debug("Intraday bars cache failed", exc_info=True)
+
+
+def _maybe_eod(settings: dict, now: datetime) -> None:
+    """Post the EOD chart once at the NY close (16:05 ET); never twice a day."""
+    try:
+        from eod_chart import maybe_post_eod
+
+        def bars_provider(for_date, trades=None):
+            # Pin bars to the contract the fills executed on when the
+            # scanner feed has already rolled past it (rollover buffer):
+            # next-quarter bars would float the markers by the calendar
+            # spread. Same-contract days keep the live feed bars.
+            from eod_chart import bars_from_ibkr_historical, local_symbols_by_root
+
+            hints = local_symbols_by_root(trades or [])
+            labels = front_contract_labels()
+            label_by_root = {root: label for label, root in SYMBOLS.items()}
+            for root, hint in hints.items():
+                current = labels.get(label_by_root.get(root, ""))
+                if current and current.upper() != str(hint).upper():
+                    return bars_from_ibkr_historical(for_date, local_symbols=hints)
+            return {symbol: fetch_bars(symbol, 1) for symbol in SYMBOLS}
+
+        result = maybe_post_eod(now=now, settings=settings, bars_provider=bars_provider)
+        if result.get("posted"):
+            print(f"EOD posted to Discord: {result.get('path')}", flush=True)
+    except Exception:
+        logging.getLogger("scanner").exception("EOD post failed")
 
 
 def _publish(rows, alerts, fresh, paper, settings, stamp, flatten_lines, trendlines=None, entries=None) -> None:
@@ -178,11 +271,23 @@ def _cycle(book: MasterBook, trader: PaperTrader) -> int:
     master_alerts = advance_book(book, rows, alerts, macd_alerts, trend_alerts, settings, now)
     for alert in master_alerts:
         send_alert(alert)
-    for symbol, view in entry_views(book).items():
+    entries = entry_views(book)
+    for symbol, view in entries.items():
         if view["state"] != "IDLE":
             print(f"{symbol} {view['label']}", flush=True)
 
-    actions = trader.process(_ttf_alerts(alerts), settings=settings)
+    qualifying = _trade_alerts(alerts, entries)
+    ranked = _arbitrate(qualifying, rows, settings)
+    if len(qualifying) > len(ranked):
+        kept = ", ".join(
+            f"{alert.get('symbol')} ({alert.get('direction')})" for alert in ranked
+        ) or "none"
+        print(
+            f"Best-signal arbitrator: {len(qualifying)} qualifying -> {len(ranked)} "
+            f"(max concurrent {settings.get('MAX_CONCURRENT_POSITIONS', 1)}): {kept}",
+            flush=True,
+        )
+    actions = trader.process(ranked, settings=settings)
     for line in actions:
         print(line, flush=True)
     if settings.get("ENABLE_AUTO_TRADE"):
@@ -204,8 +309,10 @@ def _cycle(book: MasterBook, trader: PaperTrader) -> int:
         stamp,
         flatten_lines,
         trendlines,
-        entry_views(book),
+        entries,
     )
+    _write_bars_cache(now)
+    _maybe_eod(settings, now)
     has_rsi = any(value is not None for row in rows for value in row["rsi"].values())
     return 0 if has_rsi else 1
 

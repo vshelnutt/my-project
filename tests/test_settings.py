@@ -36,15 +36,54 @@ class SettingsTests(unittest.TestCase):
                 "RSI_OVERBOUGHT",
                 "ENABLE_AUTO_TRADE",
                 "MAX_SHARES_PER_TRADE",
+                "order_qty",
                 "STOP_LOSS_PCT",
+                "stop_pct",
                 "TAKE_PROFIT_PCT",
+                "target_pct",
+                "TRAIL_PCT",
+                "trail_pct",
+                "trailing_pct",
                 "MAX_DAILY_LOSS",
+                "MAX_CONCURRENT_POSITIONS",
+                "max_concurrent_positions",
+                "COOLDOWN_LOSS_MINUTES",
+                "cooldown_loss_minutes",
+                "cooldown_after_loss_minutes",
+                "COOLDOWN_WIN_MINUTES",
+                "cooldown_win_minutes",
+                "cooldown_after_win_minutes",
+                "RTH_START_CT",
+                "rth_start_ct",
+                "entry_window_start",
+                "rth_entry_start",
+                "RTH_END_CT",
+                "rth_end_ct",
+                "entry_window_end",
+                "rth_entry_end",
+                "DISCORD_WEBHOOK_URL",
+                "discord_webhook_url",
+                "discord_webhook",
             },
         )
         self.assertEqual(loaded["RSI_OVERSOLD"], 30)
         self.assertEqual(loaded["RSI_OVERBOUGHT"], 70)
-        self.assertEqual(loaded["MAX_SHARES_PER_TRADE"], 10)
+        self.assertEqual(loaded["MAX_SHARES_PER_TRADE"], 3)
+        self.assertEqual(loaded["order_qty"], 3)
+        self.assertEqual(loaded["STOP_LOSS_PCT"], 0.12)
+        self.assertEqual(loaded["stop_pct"], 0.12)
+        self.assertEqual(loaded["TAKE_PROFIT_PCT"], 0.24)
+        self.assertEqual(loaded["target_pct"], 0.24)
+        self.assertEqual(loaded["TRAIL_PCT"], 0.12)
+        self.assertEqual(loaded["trail_pct"], 0.12)
         self.assertEqual(loaded["MAX_DAILY_LOSS"], 500)
+        self.assertEqual(loaded["MAX_CONCURRENT_POSITIONS"], 1)
+        self.assertEqual(loaded["max_concurrent_positions"], 1)
+        self.assertEqual(loaded["COOLDOWN_LOSS_MINUTES"], 20)
+        self.assertEqual(loaded["COOLDOWN_WIN_MINUTES"], 5)
+        self.assertEqual(loaded["RTH_START_CT"], "08:45")
+        self.assertEqual(loaded["RTH_END_CT"], "14:55")
+        self.assertEqual(loaded["discord_webhook_url"], "")
         self.assertTrue(self.path.is_file())
 
     def test_bad_auto_trade_flag_stays_off(self):
@@ -72,6 +111,17 @@ class SettingsTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             validate_settings({**saved, "RSI_OVERSOLD": 80, "RSI_OVERBOUGHT": 70})
 
+    def test_lowercase_aliases_drive_canonical_values(self):
+        loaded = coerce_settings({"order_qty": 2, "stop_pct": 0.12, "target_pct": 0.24, "trail_pct": 0.10})
+        self.assertEqual(loaded["MAX_SHARES_PER_TRADE"], 2)
+        self.assertEqual(loaded["STOP_LOSS_PCT"], 0.12)
+        self.assertEqual(loaded["TAKE_PROFIT_PCT"], 0.24)
+        self.assertEqual(loaded["TRAIL_PCT"], 0.10)
+        saved = save_settings({"order_qty": 4, "trail_pct": 0.15}, self.path)
+        self.assertEqual(saved["MAX_SHARES_PER_TRADE"], 4)
+        self.assertEqual(saved["TRAIL_PCT"], 0.15)
+        self.assertEqual(load_settings(self.path)["order_qty"], 4)
+
     def test_flatten_request_is_one_shot(self):
         request_flatten(self.flatten)
         self.assertTrue(self.flatten.is_file())
@@ -80,31 +130,53 @@ class SettingsTests(unittest.TestCase):
         self.assertFalse(consume_flatten(self.flatten))
 
     def test_percent_distance_preserves_dollar_brackets_at_500(self):
-        stop = dollars_from_percent(500, 0.10)
-        target = dollars_from_percent(500, 0.20)
-        self.assertAlmostEqual(stop, 0.50)
-        self.assertAlmostEqual(target, 1.00)
+        stop = dollars_from_percent(500, 0.05)
+        target = dollars_from_percent(500, 0.10)
+        self.assertAlmostEqual(stop, 0.25)
+        self.assertAlmostEqual(target, 0.50)
         self.assertEqual(
             bracket_prices("BUY", 500, stop_dollars=stop, target_dollars=target),
-            (500.10, 501.00, 499.50),
+            (500.02, 500.50, 499.75),
         )
-        self.assertEqual(bracket_prices("BUY", 100), (100.10, 101.00, 99.50))
+        self.assertEqual(bracket_prices("BUY", 100), (100.02, 100.50, 99.75))
+        # Tick 0.25 needs an explicit larger target: the halved $0.50 default
+        # TP collides with the 2-tick ($0.50) entry offset, so geometry fails.
+        self.assertIsNone(bracket_prices("BUY", 100, tick=0.25))
+        self.assertEqual(
+            bracket_prices("BUY", 100, tick=0.25, stop_dollars=0.50, target_dollars=1.00),
+            (100.50, 101.00, 99.50),
+        )
+
+    def test_tiered_bracket_description_mirrors_three_leg_split(self):
+        from web_dashboard import tiered_bracket_description
+
+        self.assertEqual(tiered_bracket_description(3), "TP1 (1) -> TP2 (1) -> Runner Trail (1)")
+        self.assertEqual(tiered_bracket_description(4), "TP1 (1) -> TP2 (1) -> Runner Trail (2)")
+        self.assertEqual(tiered_bracket_description(2), "TP1 (1) -> TP2 (1) -> Runner Trail (0)")
+        self.assertEqual(tiered_bracket_description(None), "TP1 (1) -> TP2 (1) -> Runner Trail (1)")
 
     def test_labels_map_to_cme_roots(self):
         self.assertEqual(set(SYMBOLS), {"SPY", "QQQ", "IWM"})
-        self.assertEqual(SYMBOLS["SPY"], "ES")
-        self.assertEqual(SYMBOLS["QQQ"], "NQ")
+        self.assertEqual(SYMBOLS["SPY"], "MES")
+        self.assertEqual(SYMBOLS["QQQ"], "MNQ")
         self.assertEqual(SYMBOLS["IWM"], "M2K")
         self.assertEqual(TRADE_SYMBOLS, ["SPY", "QQQ", "IWM"])
-        self.assertEqual(display_name("ES"), "SPY")
-        self.assertEqual(display_name("NQ"), "QQQ")
+        self.assertEqual(display_name("MES"), "SPY")
+        self.assertEqual(display_name("MNQ"), "QQQ")
         self.assertEqual(display_name("M2K"), "IWM")
         self.assertEqual(display_name("SPY"), "SPY")
         self.assertIsNone(display_name("XYZ"))
 
     def test_snapshot_keeps_the_three_labels(self):
         rows = [
-            {"symbol": symbol, "rsi": {"1": 31.2, "3": None, "5": 80}, "price": {"1": 100.5}, "bar": {}, "signal": ""}
+            {
+                "symbol": symbol,
+                "rsi": {"1": 31.2, "3": None, "5": 80},
+                "price": {"1": 100.5},
+                "bar": {},
+                "signal": "",
+                "local_symbol": {"SPY": "MESZ6", "QQQ": "MNQZ6", "IWM": "M2KZ6"}[symbol],
+            }
             for symbol in ("SPY", "QQQ", "IWM")
         ]
         state = assemble_state(
@@ -116,6 +188,9 @@ class SettingsTests(unittest.TestCase):
             generated_at="2026-12-04 00:02:00 ET",
         )
         self.assertEqual(list(state["symbols"]), ["SPY", "QQQ", "IWM"])
+        self.assertEqual(state["symbols"]["SPY"]["local_symbol"], "MESZ6")
+        self.assertEqual(state["symbols"]["QQQ"]["local_symbol"], "MNQZ6")
+        self.assertEqual(state["symbols"]["IWM"]["local_symbol"], "M2KZ6")
         self.assertEqual(state["symbols"]["IWM"]["rsi"]["5"], 80)
         self.assertFalse(state["auto_trade"])
         self.assertEqual(state["paper_port"], 4002)

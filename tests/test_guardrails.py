@@ -1,24 +1,37 @@
 """Deterministic risk checks. These do not open a broker connection."""
 
+import tempfile
 import unittest
 from datetime import datetime
+from pathlib import Path
 from zoneinfo import ZoneInfo
 
 import pandas as pd
 
-from config import ENABLE_AUTO_TRADE, MAX_DAILY_LOSS, MAX_SHARES_PER_TRADE
+from config import ENABLE_AUTO_TRADE, FUTURE_TICK, MAX_DAILY_LOSS, MAX_SHARES_PER_TRADE, SYMBOLS
 from trader import (
     PaperTrader,
     bracket_prices,
+    front_contract,
+    breakeven_price,
+    confluence_ok,
+    entry_offset_dollars,
     guardrail_decision,
     intent_from_alert,
     loss_limit_breached,
     marketable_limit,
+    next_trailing_stop,
     paper_account,
     protective_orders_failed,
     quote_from_cost,
     route_exchange,
+    scaled_bracket_prices,
     signal_is_fresh,
+    split_take_profit_quantities,
+    stop_quantity_after_fills,
+    trailing_amount,
+    runner_remaining,
+    trailing_allowed,
 )
 
 ET = ZoneInfo("America/New_York")
@@ -40,6 +53,7 @@ def _decision(**overrides):
         max_daily_loss=MAX_DAILY_LOSS,
         halted=False,
         fresh=True,
+        score=4,
     )
     params.update(overrides)
     return guardrail_decision(**params)
@@ -89,13 +103,78 @@ class GuardrailTests(unittest.TestCase):
         self.assertTrue(loss_limit_breached(-500, 500))
 
     def test_bracket_geometry(self):
+        # Default tick 0.01: 2-tick offset is $0.02, not the old flat $0.10.
+        # Halved dollar defaults: TP $0.50, stop $0.25.
         buy = bracket_prices("BUY", 100)
-        self.assertEqual(buy, (100.10, 101.00, 99.50))
+        self.assertEqual(buy, (100.02, 100.50, 99.75))
         sell = bracket_prices("SELL", 100)
-        self.assertEqual(sell, (99.90, 99.00, 100.50))
+        self.assertEqual(sell, (99.98, 99.50, 100.25))
+        # MES/MNQ tick 0.25: 2-tick offset is $0.50, which collides with the
+        # halved $0.50 default TP, so default geometry is invalid there.
+        # Explicit larger brackets keep verifying the tick offset itself.
+        self.assertIsNone(bracket_prices("BUY", 100, tick=0.25))
+        self.assertEqual(
+            bracket_prices("BUY", 100, tick=0.25, stop_dollars=0.50, target_dollars=1.00),
+            (100.50, 101.00, 99.50),
+        )
+        self.assertEqual(
+            bracket_prices("SELL", 100, tick=0.25, stop_dollars=0.50, target_dollars=1.00),
+            (99.50, 99.00, 100.50),
+        )
+        self.assertEqual(bracket_prices("BUY", 100, entry_offset=0.10), (100.10, 100.50, 99.75))
         self.assertIsNone(bracket_prices("BUY", 0))
         self.assertIsNone(bracket_prices("BUY", 100, entry_offset=2, target_dollars=1))
         self.assertEqual(marketable_limit("SELL", 100, 1), 99.0)
+
+    def test_micro_contracts_and_tick_offset(self):
+        self.assertEqual(SYMBOLS, {"SPY": "MES", "QQQ": "MNQ", "IWM": "M2K"})
+        self.assertEqual(FUTURE_TICK, {"MES": 0.25, "MNQ": 0.25, "M2K": 0.10})
+        self.assertEqual(MAX_SHARES_PER_TRADE, 3)
+        self.assertEqual(entry_offset_dollars(0.25), 0.50)
+        self.assertEqual(entry_offset_dollars(0.10), 0.20)
+        self.assertEqual(entry_offset_dollars(0.25, ticks=2), 0.50)
+
+    def test_confluence_gate_blocks_score_below_two(self):
+        self.assertFalse(_decision(score=0)[0])
+        self.assertFalse(_decision(score=1)[0])
+        self.assertEqual(_decision(score=1)[1], "confluence score below 2")
+        self.assertFalse(_decision(score=None)[0])
+        self.assertTrue(_decision(score=2)[0])
+        self.assertTrue(_decision(score=3)[0])
+        self.assertTrue(_decision(score=4)[0])
+        self.assertFalse(confluence_ok({"score": 1}))
+        self.assertTrue(confluence_ok({"score": 2}))
+        self.assertFalse(confluence_ok({}))
+        self.assertFalse(confluence_ok({"score": None}))
+
+    def test_scaled_bracket_and_trailing_helpers(self):
+        # tp1 must be strictly above limit; use a larger target so geometry is valid.
+        prices = scaled_bracket_prices("BUY", 6000, stop_dollars=6.0, target_dollars=12.0, tick=0.25)
+        self.assertEqual(prices, (6000.50, 6006.00, 6012.00, 5994.00))
+        sell = scaled_bracket_prices("SELL", 6000, stop_dollars=6.0, target_dollars=12.0, tick=0.25)
+        self.assertEqual(sell, (5999.50, 5994.00, 5988.00, 6006.00))
+        self.assertEqual(split_take_profit_quantities(3), (1, 1, 1))
+        self.assertEqual(stop_quantity_after_fills(3, False, False), 3)
+        self.assertEqual(stop_quantity_after_fills(3, True, False), 2)
+        self.assertEqual(stop_quantity_after_fills(3, True, True), 1)
+        self.assertEqual(breakeven_price(6000.50, 0.25), 6000.50)
+        # Strict gate: trail only after BOTH TPs fill with a runner left.
+        self.assertFalse(trailing_allowed(3, False, False))
+        self.assertFalse(trailing_allowed(3, True, False))
+        self.assertFalse(trailing_allowed(3, False, True))
+        self.assertTrue(trailing_allowed(3, True, True))
+        self.assertFalse(trailing_allowed(2, True, True))
+        self.assertFalse(trailing_allowed(1, True, True))
+        self.assertEqual(runner_remaining(3, True, True), 1)
+        self.assertEqual(runner_remaining(3, True, False), 0)
+        self.assertEqual(runner_remaining(4, True, True), 2)
+        self.assertEqual(trailing_amount(6000, 0.10, 0.25), 6.00)
+        self.assertEqual(trailing_amount(6000, 0.20, 0.25), 12.00)
+        # Long trailing stop only ratchets up; short only down.
+        self.assertEqual(next_trailing_stop("BUY", 6000.50, 6012.0, 6.0, 0.25), 6006.00)
+        self.assertEqual(next_trailing_stop("BUY", 6006.00, 6006.0, 6.0, 0.25), 6006.00)
+        self.assertEqual(next_trailing_stop("SELL", 6000.50, 5988.0, 6.0, 0.25), 5994.00)
+        self.assertEqual(next_trailing_stop("SELL", 5994.00, 5994.0, 6.0, 0.25), 5994.00)
 
     def test_protective_child_rejection_flattens_only_after_a_fill(self):
         self.assertTrue(protective_orders_failed("Filled", 10, "Cancelled", "Submitted"))
@@ -143,8 +222,8 @@ class GuardrailTests(unittest.TestCase):
         class _IB:
             def positions(self):
                 return [
-                    _Position("ES", 2, "50", 300000),
-                    _Position("NQ", -1, "20", 400000),
+                    _Position("MES", 2, "5", 30000),
+                    _Position("MNQ", -1, "2", 40000),
                     _Position("M2K", 0, "5", 1400),
                 ]
 
@@ -159,6 +238,232 @@ class GuardrailTests(unittest.TestCase):
             ],
         )
         self.assertEqual(trader._positions(), {"SPY": 2.0, "QQQ": -1.0})
+
+
+class ScaledExitTests(unittest.TestCase):
+    def _fake_trader(self):
+        from unittest.mock import patch
+
+        class _Status:
+            def __init__(self):
+                self.status = "Submitted"
+                self.filled = 0.0
+
+        class _Trade:
+            def __init__(self, contract, order):
+                self.contract = contract
+                self.order = order
+                self.orderStatus = _Status()
+
+            def isDone(self):
+                return self.orderStatus.status in {"Filled", "Cancelled", "ApiCancelled", "Inactive"}
+
+        class _ContractObj:
+            symbol = "MES"
+            localSymbol = "MESZ6"
+            lastTradeDateOrContractMonth = "20261218"
+            multiplier = "5"
+
+        class _Pos:
+            def __init__(self, qty):
+                self.contract = _ContractObj()
+                self.position = qty
+                self.account = "DU1"
+                self.avgCost = 30002.5
+
+        class _FakeIB:
+            def __init__(self):
+                self.trades = []
+                self.cancelled = []
+                self._next = 1
+                self.qty = 3.0
+
+            def isConnected(self):
+                return True
+
+            def sleep(self, _s):
+                return None
+
+            def placeOrder(self, contract, order):
+                if not getattr(order, "orderId", 0):
+                    order.orderId = self._next
+                    self._next += 1
+                else:
+                    self._next = max(self._next, int(order.orderId) + 1)
+                # Re-placing the same order (stop resize) reuses its trade.
+                for trade in self.trades:
+                    if trade.order is order:
+                        return trade
+                trade = _Trade(contract, order)
+                self.trades.append(trade)
+                return trade
+
+            def cancelOrder(self, order):
+                self.cancelled.append(order)
+                for trade in self.trades:
+                    if trade.order is order:
+                        trade.orderStatus.status = "Cancelled"
+
+            def openTrades(self):
+                return [t for t in self.trades if not t.isDone()]
+
+            def positions(self):
+                return [_Pos(self.qty)] if self.qty else []
+
+        trader = PaperTrader()
+        # Isolate the trade journal/cooldown files from the live session.
+        trader._test_tmp = tempfile.TemporaryDirectory()
+        trader._journal_path = Path(trader._test_tmp.name) / "trade_journal.json"
+        trader._cooldown_path = Path(trader._test_tmp.name) / "cooldown_state.json"
+        trader._trades = []
+        trader._exit_cooldowns = {}
+        fake = _FakeIB()
+        trader.ib = fake
+        trader.account = "DU1"
+        trader._max_shares = 3
+        trader._stop_pct = 0.12
+        trader._target_pct = 0.24
+        trader._trail_pct = 0.12
+        contract = _ContractObj()
+        return trader, fake, contract, patch
+
+    def test_front_contract_pins_same_december_contract_as_data(self):
+        class _C:
+            def __init__(self, localSymbol, expiry):
+                self.symbol = "MNQ"
+                self.localSymbol = localSymbol
+                self.lastTradeDateOrContractMonth = expiry
+
+        class _Detail:
+            def __init__(self, contract):
+                self.contract = contract
+
+        dec = _C("MNQZ6", "20261218")
+        mar = _C("MNQH7", "20270319")
+
+        class _IB:
+            def reqContractDetails(self, contract):
+                return [_Detail(mar), _Detail(dec)]
+
+            def qualifyContracts(self, contract):
+                return [contract]
+
+        from unittest.mock import patch as _patch
+
+        with _patch("data_fetcher._today_key", return_value="20261213"), \
+                self.assertLogs("scanner.data", level="INFO") as logs:
+            picked = front_contract(_IB(), "QQQ")
+        self.assertIs(picked, dec)
+        self.assertTrue(any("localSymbol=MNQZ6" in line for line in logs.output))
+        self.assertIsNone(front_contract(_IB(), "XYZ"))
+        # Inside the 4-day rollover buffer (Dec 14, expiry Dec 18) order
+        # routing rolls to March exactly like the data feed does.
+        with _patch("data_fetcher._today_key", return_value="20261214"), \
+                self.assertLogs("scanner.data", level="INFO") as logs:
+            picked = front_contract(_IB(), "QQQ")
+        self.assertIs(picked, mar)
+        self.assertTrue(any("localSymbol=MNQH7" in line for line in logs.output))
+
+    def test_scaled_submit_tp1_tp2_then_runner_trail_and_flatten_cancels(self):
+        trader, fake, contract, patch = self._fake_trader()
+        now = datetime(2026, 12, 10, 10, 0, tzinfo=ET)
+        with patch("trader.front_contract", return_value=contract), \
+                self.assertLogs("scanner.trader", level="INFO") as logs:
+            line = trader._submit_bracket("SPY", "BUY", (6000.50, 6006.00, 6012.00, 5994.00), now)
+        self.assertTrue(any("localSymbol=MESZ6" in entry for entry in logs.output))
+        self.assertEqual(trader._scaled_positions["SPY"]["local_symbol"], "MESZ6")
+        self.assertIn("tp1=6006.0", line)
+        self.assertIn("tp2=6012.0", line)
+        orders = [t.order for t in fake.trades]
+        self.assertEqual([o.totalQuantity for o in orders], [3, 1, 1, 3])
+        self.assertEqual(orders[1].lmtPrice, 6006.00)
+        self.assertEqual(orders[2].lmtPrice, 6012.00)
+        self.assertEqual(orders[3].orderType, "STP")
+        state = trader._scaled_positions["SPY"]
+        self.assertEqual(state["runner_qty"], 1)
+
+        # Before TP1 fills nothing tightens: no trailing order, fixed stop intact.
+        actions = trader._manage_scaled_exits()
+        self.assertEqual(actions, [])
+        self.assertFalse(state["trailing_active"])
+        self.assertIsNone(state["trailing_order"])
+        self.assertNotIn(state["stop_order"], fake.cancelled)
+
+        # TP1 fills alone: NO trail and no breakeven move. The initial fixed
+        # stop stays (same price), only resized 3 -> 2 contracts.
+        state["tp1_trade"].orderStatus.status = "Filled"
+        state["tp1_trade"].orderStatus.filled = 1.0
+        fake.qty = 2.0
+        actions = trader._manage_scaled_exits()
+        self.assertTrue(any("TP1 filled" in a and "no trail until TP2" in a for a in actions))
+        self.assertNotIn(state["stop_order"], fake.cancelled)
+        self.assertEqual(state["stop_order"].totalQuantity, 2)
+        self.assertEqual(state["stop_order"].auxPrice, 5994.00)
+        self.assertFalse(state["trailing_active"])
+        self.assertIsNone(state["trailing_order"])
+        self.assertEqual(state["stop_price"], 5994.00)
+
+        # Direct activation after TP1 alone must also refuse (strict gate).
+        refused = trader._activate_trailing("SPY", state, 2)
+        self.assertTrue(any("trailing refused" in a for a in refused))
+        self.assertIsNone(state["trailing_order"])
+
+        # TP2 fills: BOTH TPs done with 1 runner left -> fixed stop cancelled,
+        # TRAIL armed on the runner only (trailStopPrice = entry).
+        state["tp2_trade"].orderStatus.status = "Filled"
+        state["tp2_trade"].orderStatus.filled = 1.0
+        fake.qty = 1.0
+        actions = trader._manage_scaled_exits()
+        self.assertTrue(any("TP2 filled" in a for a in actions))
+        self.assertTrue(any("TP1+TP2 filled" in a and "runner trail" in a for a in actions))
+        self.assertIn(state["stop_order"], fake.cancelled)
+        trail = state["trailing_order"]
+        self.assertIsNotNone(trail)
+        self.assertEqual(trail.orderType, "TRAIL")
+        self.assertEqual(trail.totalQuantity, 1)
+        self.assertEqual(trail.trailStopPrice, 6000.50)
+        # Trailing distance is TRAIL_PCT (0.12%) of entry, tick-rounded:
+        # 6000.50 * 0.12% = 7.2006 -> $7.25 on a 0.25 tick.
+        self.assertEqual(trail.auxPrice, 7.25)
+        self.assertTrue(state["trailing_active"])
+        self.assertEqual(state["trailing_qty"], 1)
+
+        # Emergency flatten / kill-switch path cancels every remaining child.
+        trader._cancel_our_orders()
+        self.assertEqual(trader._scaled_positions, {})
+        self.assertIn(trail, fake.cancelled)
+
+    def test_two_contract_never_trails_no_runner_after_tp1_tp2(self):
+        trader, fake, contract, patch = self._fake_trader()
+        trader._max_shares = 2
+        now = datetime(2026, 12, 10, 10, 0, tzinfo=ET)
+        with patch("trader.front_contract", return_value=contract):
+            trader._submit_bracket("SPY", "BUY", (6000.50, 6006.00, 6012.00, 5994.00), now)
+        state = trader._scaled_positions["SPY"]
+        self.assertEqual(state["quantity"], 2)
+        self.assertEqual((state["tp1_qty"], state["tp2_qty"], state["runner_qty"]), (1, 1, 0))
+
+        # TP1 alone on qty 2: fixed stop held (resized to 1), still no trail.
+        state["tp1_trade"].orderStatus.status = "Filled"
+        state["tp1_trade"].orderStatus.filled = 1.0
+        fake.qty = 1.0
+        actions = trader._manage_scaled_exits()
+        self.assertTrue(any("TP1 filled" in a and "no trail until TP2" in a for a in actions))
+        self.assertFalse(state["trailing_active"])
+        self.assertIsNone(state["trailing_order"])
+        self.assertEqual(state["stop_order"].totalQuantity, 1)
+        self.assertNotIn(state["stop_order"], fake.cancelled)
+
+        # TP2 closes the last contract (no runner): fixed stop cancelled,
+        # and no trailing order is ever placed.
+        state["tp2_trade"].orderStatus.status = "Filled"
+        state["tp2_trade"].orderStatus.filled = 1.0
+        fake.qty = 0.0
+        actions = trader._manage_scaled_exits()
+        self.assertTrue(any("no runner trail" in a for a in actions))
+        self.assertFalse(state["trailing_active"])
+        self.assertIsNone(state["trailing_order"])
+        self.assertIn(state["stop_order"], fake.cancelled)
 
 
 if __name__ == "__main__":

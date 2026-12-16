@@ -19,8 +19,8 @@ from config import (
     TIMEFRAMES,
     TRADE_SYMBOLS,
 )
-from data_fetcher import ET, fetch_bars, fetch_summary
-from indicators import calculate_rsi_on_ha, detect_rsi_divergence
+from data_fetcher import ET, fetch_bars, fetch_summary, front_contract_labels
+from indicators import average_range, calculate_rsi_on_ha, detect_rsi_divergence, ema_last
 from settings_store import coerce_settings, load_settings
 
 log = logging.getLogger("scanner.signals")
@@ -90,6 +90,21 @@ def evaluate_frame(df: pd.DataFrame | None, minutes: int, now=None) -> dict | No
     if pd.isna(close):
         return None
 
+    # Extension-guard inputs for the chosen bar: EMA9 of closes up to this
+    # bar, this bar's range/directional move, and the average range of the
+    # prior 20 bars (the trigger bar itself is excluded from the average).
+    prefix = df.iloc[: index + 1]
+    open_price = float(df["open"].iloc[index]) if "open" in df.columns else float(close)
+    high_price = float(df["high"].iloc[index]) if "high" in df.columns else float(close)
+    low_price = float(df["low"].iloc[index]) if "low" in df.columns else float(close)
+    position = index if index >= 0 else len(df) + index
+    if "high" in df.columns and "low" in df.columns and position > 0:
+        avg_range = average_range(df["high"].iloc[:position], df["low"].iloc[:position])
+    elif "high" in df.columns and "low" in df.columns:
+        avg_range = average_range(prefix["high"], prefix["low"])
+    else:
+        avg_range = None
+
     return {
         "rsi": float(value),
         "bar": df["date"].iloc[index],
@@ -97,6 +112,13 @@ def evaluate_frame(df: pd.DataFrame | None, minutes: int, now=None) -> dict | No
         "forming": forming,
         "divergence": detect_rsi_divergence(view_df, view_rsi, DIVERGENCE_LOOKBACK),
         "bars": len(df),
+        "ema9": ema_last(prefix["close"].tolist()),
+        "open": open_price,
+        "high": high_price,
+        "low": low_price,
+        "trigger_range": high_price - low_price,
+        "trigger_move": float(close) - open_price,
+        "avg_range": avg_range,
     }
 
 
@@ -173,6 +195,7 @@ def scan(now=None, settings: dict | None = None) -> tuple[list[dict], list[dict]
 
     alerts: list[dict] = []
     rows: list[dict] = []
+    contract_labels = front_contract_labels()
     for symbol in SYMBOLS:
         readings = data[symbol]
         directions = ttf_directions(readings, oversold_level, overbought_level)
@@ -242,8 +265,13 @@ def scan(now=None, settings: dict | None = None) -> tuple[list[dict], list[dict]
                 "rsi": {minutes: None if readings[minutes] is None else readings[minutes]["rsi"] for minutes in TIMEFRAMES},
                 "bar": {minutes: None if readings[minutes] is None else readings[minutes]["bar"] for minutes in TIMEFRAMES},
                 "close": {minutes: None if readings[minutes] is None else readings[minutes]["close"] for minutes in TIMEFRAMES},
+                "ema9": {minutes: None if readings[minutes] is None else readings[minutes].get("ema9") for minutes in TIMEFRAMES},
+                "avg_range": {minutes: None if readings[minutes] is None else readings[minutes].get("avg_range") for minutes in TIMEFRAMES},
+                "trigger_range": {minutes: None if readings[minutes] is None else readings[minutes].get("trigger_range") for minutes in TIMEFRAMES},
+                "trigger_move": {minutes: None if readings[minutes] is None else readings[minutes].get("trigger_move") for minutes in TIMEFRAMES},
                 "bars": {minutes: 0 if readings[minutes] is None else readings[minutes]["bars"] for minutes in TIMEFRAMES},
                 "signal": ", ".join(labels),
+                "local_symbol": contract_labels.get(symbol),
             }
         )
     return rows, alerts

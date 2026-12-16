@@ -1,20 +1,25 @@
 """CME index-futures bars for the equity names shown in the scanner.
 
-SPY, QQQ, and IWM are labels. The requests are continuous ES, NQ, and M2K
-on CME, which is the non-professional level-1 futures feed. Subscriptions
-use keepUpToDate so the scan loop does not re-request history on every tick.
-The historical farm reset around 8:30–9:30 PM ET is a pause, not a crash loop.
+SPY, QQQ, and IWM are labels. Data and paper orders both pin the same
+explicit front-month MES, MNQ, and M2K contract resolved by
+``resolve_front_contract`` on CME, so bars and orders cannot drift onto
+different expiries (for example Dec Z6 for data and Mar H7 for orders).
+Subscriptions use keepUpToDate so the scan loop does not re-request
+history on every tick. The historical farm reset around
+8:30–9:30 PM ET is a pause, not a crash loop.
 """
 
 from __future__ import annotations
 
 import logging
+import re
 import time
+from datetime import date as date_cls
 from datetime import datetime, time as dt_time
 from zoneinfo import ZoneInfo
 
 import pandas as pd
-from ib_insync import ContFuture, IB, util
+from ib_insync import ContFuture, Future, IB, util
 
 from config import (
     BAR_DURATION_CANDIDATES,
@@ -28,6 +33,7 @@ from config import (
     IB_HOST,
     PACING_BACKOFF_SECONDS,
     REQUEST_GAP_SECONDS,
+    ROLLOVER_DAYS_BEFORE_EXPIRY,
     SYMBOLS,
     UNSUBSCRIBED_RETRY_SECONDS,
 )
@@ -49,7 +55,7 @@ _subscriptions: dict[tuple[str, int, str], object] = {}
 _sub_progress: dict[tuple[str, int, str], tuple[int, float]] = {}
 # reqIds this process cancelled. The matching 162 is IBKR's confirmation.
 _self_cancelled: dict[int, float] = {}
-_contracts: dict[tuple[str, str], ContFuture] = {}
+_contracts: dict[tuple[str, str], object] = {}
 _block_until: dict[tuple[str, int, str], float] = {}
 _merged_cache: dict[tuple[str, int], pd.DataFrame] = {}
 _fetch_meta: dict[tuple[str, int], dict] = {}
@@ -139,6 +145,287 @@ def resample_ohlc(df: pd.DataFrame, minutes: int) -> pd.DataFrame | None:
 
 def fetch_summary() -> dict[tuple[str, int], dict]:
     return dict(_fetch_meta)
+
+
+def _today_key(today=None) -> str:
+    if today is None:
+        return datetime.now(ET).strftime("%Y%m%d")
+    if isinstance(today, datetime):
+        return today.strftime("%Y%m%d")
+    text = str(today).replace("-", "")
+    return text[:8]
+
+
+def _expiry_key(value) -> str:
+    """Sortable YYYYMMDD key for a YYYYMMDD, YYYYMM, or YYYY expiry."""
+    text = "".join(ch for ch in str(value or "") if ch.isdigit())
+    if len(text) >= 8:
+        return text[:8]
+    if len(text) == 6:
+        return text + "01"
+    if len(text) == 4:
+        return text + "0101"
+    return text
+
+
+def _today_date(today=None) -> date_cls:
+    key = _today_key(today)
+    return date_cls(int(key[:4]), int(key[4:6]), int(key[6:8]))
+
+
+def _third_friday(year: int, month: int) -> date_cls:
+    """Third Friday of the month: CME quarterly equity-index expiry day."""
+    first = date_cls(year, month, 1)
+    offset = (4 - first.weekday()) % 7  # days until the first Friday
+    return date_cls(year, month, 1 + offset + 14)
+
+
+def _expiry_date(value) -> date_cls | None:
+    """Last-trade date for a YYYYMMDD / YYYYMM / YYYY expiry, or None.
+
+    Month-only expiries (``202612``) resolve to that month's third Friday,
+    the CME quarterly expiry convention (Dec 2026 -> Fri 2026-12-18).
+    """
+    text = "".join(ch for ch in str(value or "") if ch.isdigit())
+    try:
+        if len(text) >= 8:
+            return date_cls(int(text[:4]), int(text[4:6]), int(text[6:8]))
+        if len(text) == 6:
+            return _third_friday(int(text[:4]), int(text[4:6]))
+        if len(text) == 4:
+            return _third_friday(int(text[:4]), 1)
+    except ValueError:
+        return None
+    return None
+
+
+def _expiry_is_eligible(value, today=None, rollover_days: int | None = None) -> bool:
+    """True when a contract may still be traded under the rollover buffer.
+
+    With the default buffer (``ROLLOVER_DAYS_BEFORE_EXPIRY`` = 4) a contract
+    is skipped once its expiry is 4 or fewer days away, so data and orders
+    roll to the next quarter at least 4 days before expiration. A buffer of
+    0 keeps the legacy rule (any expiry today or later is tradable).
+    """
+    expiry = _expiry_date(value)
+    if expiry is None:
+        return False
+    buffer = ROLLOVER_DAYS_BEFORE_EXPIRY if rollover_days is None else int(rollover_days)
+    days_left = (expiry - _today_date(today)).days
+    return days_left > buffer if buffer > 0 else days_left >= 0
+
+
+def _expiry_is_live(value, today=None, rollover_days: int | None = None) -> bool:
+    return _expiry_is_eligible(value, today, rollover_days)
+
+
+def contract_expiry(contract) -> str:
+    if contract is None:
+        return ""
+    return str(getattr(contract, "lastTradeDateOrContractMonth", "") or "")
+
+
+def contract_label(contract) -> str:
+    """Exact tradable label, preferring ``localSymbol`` (e.g. MNQZ6)."""
+    if contract is None:
+        return "?"
+    local = str(getattr(contract, "localSymbol", "") or "").strip()
+    if local:
+        return local
+    symbol = str(getattr(contract, "symbol", "") or "").strip()
+    expiry = contract_expiry(contract)
+    if symbol and expiry:
+        return f"{symbol}({expiry})"
+    return symbol or "?"
+
+
+local_symbol_label = contract_label
+
+
+def _detail_contract(item):
+    return getattr(item, "contract", item)
+
+
+def pick_front_contract_from_details(details, today=None, rollover_days: int | None = None):
+    """Nearest eligible expiry from contract details, or None.
+
+    ``details`` items may be ContractDetails or bare contracts. Expiry may
+    be YYYYMMDD or YYYYMM. Contracts inside the rollover buffer
+    (``ROLLOVER_DAYS_BEFORE_EXPIRY`` days before expiry by default) are
+    skipped, so Dec (Z6, expiring Fri 2026-12-18) yields to Mar (H7) from
+    Dec 14 onward. Ties keep the earliest expiry, then label order.
+    """
+    live = []
+    for item in details or []:
+        contract = _detail_contract(item)
+        if contract is None:
+            continue
+        expiry = contract_expiry(contract)
+        if expiry and _expiry_is_eligible(expiry, today, rollover_days):
+            live.append(contract)
+    if not live:
+        return None
+    live.sort(
+        key=lambda contract: (
+            _expiry_date(contract_expiry(contract)) or date_cls.max,
+            contract_label(contract),
+        )
+    )
+    return live[0]
+
+
+pick_front_contract = pick_front_contract_from_details
+
+
+def _contract_is_expired(contract, today=None, rollover_days: int | None = None) -> bool:
+    """True when a cached contract must be re-resolved: expired, or inside
+    the rollover buffer (front month expiring within the buffer window)."""
+    expiry = contract_expiry(contract)
+    return bool(expiry) and not _expiry_is_eligible(expiry, today, rollover_days)
+
+
+_contract_needs_rollover = _contract_is_expired
+
+
+def resolve_front_contract(
+    ib, root: str, exchange: str = CME_EXCHANGE, rollover_days: int | None = None
+):
+    """Pin the active liquid front month for ``root`` on ``exchange``.
+
+    This is the single resolver used for both market data and order
+    routing. It picks the nearest expiry outside the rollover buffer
+    (``ROLLOVER_DAYS_BEFORE_EXPIRY`` days by default) from contract
+    details, qualifies it (filling ``localSymbol`` such as MNQZ6), and
+    logs the exact contract. A continuous future is only a fallback when
+    details come back empty, so a failure stays visible instead of silent.
+    """
+    details = None
+    try:
+        details = ib.reqContractDetails(Future(root, exchange=exchange, currency="USD"))
+    except Exception:
+        log.warning("Contract details failed for %s on %s", root, exchange, exc_info=True)
+    candidate = pick_front_contract_from_details(details, rollover_days=rollover_days)
+    if candidate is not None:
+        try:
+            qualified = ib.qualifyContracts(candidate)
+            if qualified:
+                candidate = qualified[0]
+        except Exception:
+            log.warning(
+                "Qualify failed for front contract %s; using unqualified %s",
+                root,
+                contract_label(candidate),
+                exc_info=True,
+            )
+        buffer = ROLLOVER_DAYS_BEFORE_EXPIRY if rollover_days is None else int(rollover_days)
+        log.info(
+            "Resolved front contract %s %s localSymbol=%s expiry=%s rollover_days=%s",
+            root,
+            exchange,
+            contract_label(candidate),
+            contract_expiry(candidate),
+            buffer,
+        )
+        return candidate
+    try:
+        contract = ContFuture(root, exchange, "USD")
+        qualified = ib.qualifyContracts(contract)
+        if qualified:
+            log.warning(
+                "Front contract details empty for %s; ContFuture fallback localSymbol=%s expiry=%s",
+                root,
+                contract_label(contract),
+                contract_expiry(contract),
+            )
+            return contract
+    except Exception:
+        log.warning("ContFuture fallback failed for %s on %s", root, exchange, exc_info=True)
+    log.warning("No front contract resolved for %s on %s", root, exchange)
+    return None
+
+
+front_contract_for_root = resolve_front_contract
+
+# CME futures month codes: F Jan, G Feb, H Mar, J Apr, K May, M Jun,
+# N Jul, Q Aug, U Sep, V Oct, X Nov, Z Dec.
+_MONTH_CODES = {
+    "F": 1, "G": 2, "H": 3, "J": 4, "K": 5, "M": 6,
+    "N": 7, "Q": 8, "U": 9, "V": 10, "X": 11, "Z": 12,
+}
+
+
+def contract_for_local_symbol(ib, root: str, local_symbol: str, exchange: str = CME_EXCHANGE):
+    """Resolve one exact contract (e.g. ``MESZ6``) for ``root``, or None.
+
+    Used by the EOD report so historical bars are fetched for the exact
+    contract the fills executed on (journal/``reqExecutions``
+    ``localSymbol``), never for whatever the front-month resolver picks
+    today (after a rollover that would be the next quarter, e.g. MESH7
+    bars under MESZ6 markers). Matches contract details by
+    ``localSymbol`` first, then falls back to building the future from
+    the month code/year digit in the symbol (``Z6`` -> Dec 2026).
+    """
+    wanted = str(local_symbol or "").strip().upper()
+    if not wanted or not root:
+        return None
+    try:
+        details = ib.reqContractDetails(Future(root, exchange=exchange, currency="USD"))
+    except Exception:
+        log.warning("Contract details failed for %s (%s)", root, wanted, exc_info=True)
+        details = None
+    for item in details or []:
+        contract = _detail_contract(item)
+        if contract is not None and contract_label(contract).upper() == wanted:
+            try:
+                qualified = ib.qualifyContracts(contract)
+                if qualified:
+                    contract = qualified[0]
+            except Exception:
+                log.warning(
+                    "Qualify failed for pinned contract %s; using unqualified %s",
+                    wanted,
+                    contract_label(contract),
+                    exc_info=True,
+                )
+            log.info(
+                "Pinned exact contract %s %s localSymbol=%s expiry=%s",
+                root,
+                exchange,
+                contract_label(contract),
+                contract_expiry(contract),
+            )
+            return contract
+    suffix = wanted[len(root):] if wanted.startswith(root.upper()) else wanted[-2:]
+    match = re.fullmatch(r"([FGHJKMNQUVXZ])(\d)", suffix)
+    if match:
+        month = _MONTH_CODES[match.group(1)]
+        digit = int(match.group(2))
+        today = _today_date()
+        for year in range(today.year - 1, today.year + 3):
+            if year % 10 != digit:
+                continue
+            candidate = Future(
+                root,
+                lastTradeDateOrContractMonth=f"{year}{month:02d}",
+                exchange=exchange,
+                currency="USD",
+            )
+            try:
+                qualified = ib.qualifyContracts(candidate)
+            except Exception:
+                log.warning("Qualify failed for pinned contract %s", wanted, exc_info=True)
+                continue
+            if qualified and contract_label(candidate).upper() == wanted:
+                log.info(
+                    "Pinned exact contract %s %s localSymbol=%s expiry=%s",
+                    root,
+                    exchange,
+                    contract_label(candidate),
+                    contract_expiry(candidate),
+                )
+                return candidate
+    log.warning("No exact contract %s resolved for %s on %s", wanted, root, exchange)
+    return None
 
 
 def get_ib() -> IB:
@@ -409,7 +696,7 @@ def _classify_162(messages: list[str]) -> str | None:
     return "other"
 
 
-def _request_once(contract: ContFuture, minutes: int, duration: str):
+def _request_once(contract, minutes: int, duration: str):
     ib = get_ib()
     try:
         return ib.reqHistoricalData(
@@ -425,16 +712,17 @@ def _request_once(contract: ContFuture, minutes: int, duration: str):
         )
     except Exception as exc:
         log.warning(
-            "Historical request failed %s %s %s: %s",
+            "Historical request failed %s %s localSymbol=%s %s: %s",
             contract.symbol,
             contract.exchange,
+            contract_label(contract),
             duration,
             exc,
         )
         return None
 
 
-def _request_history(contract: ContFuture, minutes: int):
+def _request_history(contract, minutes: int):
     """Subscribe once. Returns (bars, failure_class). failure_class is None on success."""
     ib = get_ib()
     seen: list[str] = []
@@ -460,11 +748,13 @@ def _request_history(contract: ContFuture, minutes: int):
                         log.debug("cancel of empty historical request failed", exc_info=True)
                 if frame is not None:
                     log.info(
-                        "Subscribed %s %s %sm %s (%s bars, keepUpToDate)",
+                        "Subscribed %s %s %sm %s localSymbol=%s expiry=%s (%s bars, keepUpToDate)",
                         contract.symbol,
                         contract.exchange,
                         minutes,
                         duration,
+                        contract_label(contract),
+                        contract_expiry(contract),
                         len(frame),
                     )
                     return bars, None
@@ -509,20 +799,33 @@ def _exchange_frame(ticker: str, minutes: int, exchange: str) -> pd.DataFrame | 
     ib = get_ib()
     contract_key = (ticker, exchange)
     contract = _contracts.get(contract_key)
+    if contract is not None and _contract_is_expired(contract):
+        log.info(
+            "Front contract %s localSymbol=%s expiry=%s expired; re-resolving",
+            ticker,
+            contract_label(contract),
+            contract_expiry(contract),
+        )
+        _contracts.pop(contract_key, None)
+        contract = None
+        for sub_key in list(_subscriptions):
+            if sub_key[0] == ticker and sub_key[2] == exchange:
+                _drop_subscription(sub_key)
     if contract is None:
-        contract = ContFuture(ticker, CME_EXCHANGE, "USD")
-        try:
-            qualified = ib.qualifyContracts(contract)
-        except Exception as exc:
-            log.info("%s %s qualify failed: %s", ticker, exchange, exc)
+        contract = resolve_front_contract(ib, ticker, exchange)
+        if contract is None:
             _block(key, 60, "qualify failed")
-            return None
-        if not qualified:
-            _block(key, 60, "qualify returned nothing")
             return None
         _contracts[contract_key] = contract
 
-    log.info("Requesting %s %sm %s", ticker, minutes, exchange)
+    log.info(
+        "Requesting %s %sm %s localSymbol=%s expiry=%s",
+        ticker,
+        minutes,
+        exchange,
+        contract_label(contract),
+        contract_expiry(contract),
+    )
     bars, failure = _request_history(contract, minutes)
     if bars is None:
         seconds = UNSUBSCRIBED_RETRY_SECONDS if failure == "unsubscribed" else 60
@@ -589,6 +892,20 @@ def fetch_bars(symbol_key: str, interval_minutes: int) -> pd.DataFrame | None:
     sources = list(_fetch_meta.get((ticker, 1), {}).get("sources", []))
     _record(ticker, interval_minutes, frame, sources)
     return frame.copy()
+
+
+def front_contract_labels() -> dict[str, str]:
+    """Equity label -> resolved front-month ``localSymbol`` (e.g. SPY -> MESZ6).
+
+    Reads the contract cache filled by ``_exchange_frame``; symbols whose
+    contract has not resolved yet are omitted.
+    """
+    labels: dict[str, str] = {}
+    for symbol, root in SYMBOLS.items():
+        contract = _contracts.get((root, CME_EXCHANGE))
+        if contract is not None:
+            labels[symbol] = contract_label(contract)
+    return labels
 
 
 def connection_status() -> dict:

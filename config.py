@@ -18,20 +18,32 @@ IB_DATA_CLIENT_ID = int(os.getenv("IB_DATA_CLIENT_ID", "1"))
 IB_PAPER_PORT = int(os.getenv("IB_PAPER_PORT", "4002"))
 IB_PAPER_CLIENT_ID = int(os.getenv("IB_PAPER_CLIENT_ID", "11"))
 
+# Dedicated read-only client for standalone EOD history/fill downloads.
+# It never collides with the scanner data client (1) or the paper trader (11).
+IB_EOD_CLIENT_ID = int(os.getenv("IB_EOD_CLIENT_ID", "99"))
+
 # Orders are refused on port 4001 and on any account that is not a paper DU* id.
 ALLOW_LIVE_ORDERS = False
 
-# Alerts and the dashboard show the equity name. The bars are the CME future.
+# Alerts and the dashboard show the equity name. The bars are the CME micro future.
 # CME non-professional level 1 (top of book) is the market-data subscription.
 SYMBOLS = {
-    "SPY": "ES",
-    "QQQ": "NQ",
+    "SPY": "MES",
+    "QQQ": "MNQ",
     "IWM": "M2K",
 }
 TRADE_SYMBOLS = ["SPY", "QQQ", "IWM"]
 TIMEFRAMES = [1, 3, 5]
 CME_EXCHANGE = "CME"
-FUTURE_TICK = {"ES": 0.25, "NQ": 0.25, "M2K": 0.10}
+# Roll data and orders to the next quarterly contract once the front month
+# is this many days from expiry (Dec Z6 expires Fri 2026-12-18, so the book
+# rolls to Mar H7 on Dec 14). One shared resolver keeps both pinned together.
+ROLLOVER_DAYS_BEFORE_EXPIRY = 4
+FUTURE_TICK = {"MES": 0.25, "MNQ": 0.25, "M2K": 0.10}
+# Dollars per point (tick value = multiplier * tick): MES $5/pt, MNQ $2/pt, M2K $5/pt.
+FUTURE_MULTIPLIER = {"MES": 5.0, "MNQ": 2.0, "M2K": 5.0}
+# Minimum confluence score (out of 4) required before an auto-trade may fire.
+CONFLUENCE_MIN_SCORE = 2
 
 
 def display_name(symbol: str) -> str | None:
@@ -71,16 +83,32 @@ SCAN_INTERVAL_SECONDS = 60
 MAX_SIGNAL_AGE_SECONDS = 180
 
 DISCORD_WEBHOOK = os.getenv("DISCORD_WEBHOOK_URL", "")
+DISCORD_WEBHOOK_URL = DISCORD_WEBHOOK
+
+# --- Smart anti-overtrading defaults (settings.json overrides these). ---
+MAX_CONCURRENT_POSITIONS = 1
+COOLDOWN_LOSS_MINUTES = 20
+COOLDOWN_WIN_MINUTES = 5
+RTH_START_CT = "08:45"
+RTH_END_CT = "14:55"
 
 # --- Paper trading. Disabled by default. ---
 # settings.json is the live switch. This constant is only the default.
 ENABLE_AUTO_TRADE = False
 
-MAX_SHARES_PER_TRADE = 10
+MAX_SHARES_PER_TRADE = 3
 MAX_OPEN_POSITIONS_PER_SYMBOL = 1
 ORDER_COOLDOWN_SECONDS = 300
-STOP_LOSS_DOLLARS = 0.50
-TAKE_PROFIT_DOLLARS = 1.00
+STOP_LOSS_DOLLARS = 0.25
+TAKE_PROFIT_DOLLARS = 0.50
+# Percent-of-price bracket defaults (settings.json overrides these): hard stop
+# 0.12%, target 0.24% (TP1 at half target, TP2 at full), runner trailing
+# distance 0.12% applied only after BOTH TP1 and TP2 have filled.
+STOP_LOSS_PCT = 0.12
+TAKE_PROFIT_PCT = 0.24
+TRAIL_PCT = 0.12
+# Entry limit offset is tick-based (2 ticks) so micro-futures orders are marketable.
+ENTRY_OFFSET_TICKS = 2
 ENTRY_OFFSET_DOLLARS = 0.10
 FLATTEN_OFFSET_DOLLARS = 1.00
 MAX_DAILY_LOSS = 500.00

@@ -263,7 +263,7 @@ class AlertTests(unittest.TestCase):
         self.assertIn("Trendline 6010.25", text)
         self.assertIn("Low 6011.00", text)
         self.assertIn("ATR 4.20", text)
-        self.assertIn("CME ES", text)
+        self.assertIn("CME MES", text)
 
     def test_dashboard_state_keeps_the_line(self):
         state = assemble_state(

@@ -10,19 +10,28 @@ from __future__ import annotations
 import json
 import math
 import os
+import re
 from datetime import datetime
 from pathlib import Path
 from zoneinfo import ZoneInfo
 
 from config import (
+    COOLDOWN_LOSS_MINUTES,
+    COOLDOWN_WIN_MINUTES,
     ENABLE_AUTO_TRADE,
     IB_DATA_PORT,
     IB_HOST,
     IB_PAPER_PORT,
+    MAX_CONCURRENT_POSITIONS,
     MAX_DAILY_LOSS,
     MAX_SHARES_PER_TRADE,
     RSI_OVERBOUGHT,
     RSI_OVERSOLD,
+    RTH_END_CT,
+    RTH_START_CT,
+    STOP_LOSS_PCT,
+    TAKE_PROFIT_PCT,
+    TRAIL_PCT,
 )
 
 ET = ZoneInfo("America/New_York")
@@ -31,17 +40,106 @@ SETTINGS_PATH = ROOT / "settings.json"
 STATE_PATH = ROOT / "runtime_state.json"
 FLATTEN_PATH = ROOT / "flatten_request.json"
 
-# Stop and target are percents of the reference price.
-# 0.10% / 0.20% is about $0.50 / $1.00 on a $500 ETF (the old dollar brackets).
+# Stop, target, and trailing distances are percents of the reference price.
+# Defaults: qty 3 (TP1 x1 -> TP2 x1 -> runner x1), stop 0.12%, target 0.24%
+# (TP1 at 0.12%, TP2 at 0.24%), runner trailing distance 0.12% armed only
+# after BOTH TP1 and TP2 have filled.
 DEFAULTS = {
     "RSI_OVERSOLD": float(RSI_OVERSOLD),
     "RSI_OVERBOUGHT": float(RSI_OVERBOUGHT),
     "ENABLE_AUTO_TRADE": bool(ENABLE_AUTO_TRADE),
     "MAX_SHARES_PER_TRADE": int(MAX_SHARES_PER_TRADE),
-    "STOP_LOSS_PCT": 0.10,
-    "TAKE_PROFIT_PCT": 0.20,
+    "STOP_LOSS_PCT": float(STOP_LOSS_PCT),
+    "TAKE_PROFIT_PCT": float(TAKE_PROFIT_PCT),
+    "TRAIL_PCT": float(TRAIL_PCT),
     "MAX_DAILY_LOSS": float(MAX_DAILY_LOSS),
+    "MAX_CONCURRENT_POSITIONS": int(MAX_CONCURRENT_POSITIONS),
+    "COOLDOWN_LOSS_MINUTES": float(COOLDOWN_LOSS_MINUTES),
+    "COOLDOWN_WIN_MINUTES": float(COOLDOWN_WIN_MINUTES),
+    "RTH_START_CT": RTH_START_CT,
+    "RTH_END_CT": RTH_END_CT,
+    "DISCORD_WEBHOOK_URL": "",
 }
+
+# Lowercase / alias spellings accepted on input and emitted alongside the
+# canonical uppercase keys so either spelling reads back the same value.
+_ALIASES = {
+    "MAX_SHARES_PER_TRADE": ("order_qty",),
+    "STOP_LOSS_PCT": ("stop_pct",),
+    "TAKE_PROFIT_PCT": ("target_pct",),
+    "TRAIL_PCT": ("trail_pct", "trailing_pct"),
+    "MAX_CONCURRENT_POSITIONS": ("max_concurrent_positions",),
+    "COOLDOWN_LOSS_MINUTES": ("cooldown_loss_minutes", "cooldown_after_loss_minutes"),
+    "COOLDOWN_WIN_MINUTES": ("cooldown_win_minutes", "cooldown_after_win_minutes"),
+    "RTH_START_CT": ("rth_start_ct", "entry_window_start", "rth_entry_start"),
+    "RTH_END_CT": ("rth_end_ct", "entry_window_end", "rth_entry_end"),
+    "DISCORD_WEBHOOK_URL": ("discord_webhook_url", "discord_webhook"),
+}
+_HHMM_RE = re.compile(r"^([01]\d|2[0-3]):[0-5]\d$")
+
+
+def _pick(source: dict, *keys: str):
+    """First present spelling, preferring a non-empty value.
+
+    Keys are listed canonical-first: a non-empty canonical value wins, but
+    an empty canonical twin never shadows a non-empty lowercase alias (and
+    vice versa the first non-empty alias wins when canonical is absent).
+    """
+    present = [(key, source[key]) for key in keys if key in source and source[key] is not None]
+    if not present:
+        return None, False
+    for _key, value in present:
+        if not (isinstance(value, str) and not value.strip()):
+            return value, True
+    return present[0][1], True
+
+
+def hhmm_minutes(value) -> int | None:
+    """Minutes after midnight for an ``HH:MM`` string, or None when invalid/empty."""
+    if value is None:
+        return None
+    text = str(value).strip()
+    if not text:
+        return None
+    if not _HHMM_RE.match(text):
+        return None
+    hours, minutes = text.split(":")
+    return int(hours) * 60 + int(minutes)
+
+
+def _minutes_value(raw_value, lo: float, hi: float, default: float, strict: bool, label: str):
+    if raw_value is None:
+        return int(default) if float(default).is_integer() else default
+    try:
+        value = float(raw_value)
+    except (TypeError, ValueError):
+        return _fail(strict, f"{label} must be a number", default)
+    if not math.isfinite(value) or value < lo or value > hi:
+        return _fail(strict, f"{label} must be between {lo} and {hi}", default)
+    return int(value) if float(value).is_integer() else round(value, 2)
+
+
+def _hhmm_value(raw_value, default: str, strict: bool, label: str) -> str:
+    if raw_value is None:
+        return default
+    text = str(raw_value).strip()
+    if not text:
+        # Empty disables the window filter.
+        return ""
+    if not _HHMM_RE.match(text):
+        return _fail(strict, f"{label} must be HH:MM (24h America/Chicago)", default)
+    return text
+
+
+def _webhook_value(raw_value, strict: bool) -> str:
+    if raw_value is None:
+        return ""
+    text = str(raw_value).strip()
+    if not text:
+        return ""
+    if not (text.startswith("https://") or text.startswith("http://")):
+        return _fail(strict, "DISCORD_WEBHOOK_URL must be an http(s) URL", "")
+    return text
 
 _TRUE = {"1", "true", "yes", "on"}
 _FALSE = {"0", "false", "no", "off"}
@@ -84,12 +182,16 @@ def _bool(raw: dict, key: str, default: bool, strict: bool) -> bool:
 def _number(raw: dict, key: str, lo: float, hi: float, default: float, strict: bool) -> float:
     if key not in raw or raw[key] is None:
         return _fail(strict, f"{key} is required", default)
+    return _validated_number(raw[key], lo, hi, default, strict, key)
+
+
+def _validated_number(raw_value, lo: float, hi: float, default: float, strict: bool, label: str) -> float:
     try:
-        value = float(raw[key])
+        value = float(raw_value)
     except (TypeError, ValueError):
-        return _fail(strict, f"{key} must be a number", default)
+        return _fail(strict, f"{label} must be a number", default)
     if not math.isfinite(value) or value < lo or value > hi:
-        return _fail(strict, f"{key} must be between {lo} and {hi}", default)
+        return _fail(strict, f"{label} must be between {lo} and {hi}", default)
     return value
 
 
@@ -103,26 +205,88 @@ def interpret_settings(raw: dict | None, *, strict: bool) -> dict:
             raise ValueError("RSI_OVERSOLD must be below RSI_OVERBOUGHT")
         oversold = DEFAULTS["RSI_OVERSOLD"]
         overbought = DEFAULTS["RSI_OVERBOUGHT"]
-    shares = _number(source, "MAX_SHARES_PER_TRADE", 1, 500, DEFAULTS["MAX_SHARES_PER_TRADE"], strict)
+    raw_shares, shares_present = _pick(
+        source, "MAX_SHARES_PER_TRADE", *_ALIASES["MAX_SHARES_PER_TRADE"]
+    )
+    shares = (
+        _validated_number(raw_shares, 1, 500, DEFAULTS["MAX_SHARES_PER_TRADE"], strict, "MAX_SHARES_PER_TRADE")
+        if shares_present
+        else _fail(strict, "MAX_SHARES_PER_TRADE is required", DEFAULTS["MAX_SHARES_PER_TRADE"])
+    )
     if not float(shares).is_integer():
         if strict:
             raise ValueError("MAX_SHARES_PER_TRADE must be a whole number")
         shares = DEFAULTS["MAX_SHARES_PER_TRADE"]
-    return {
+
+    raw_concurrent, _ = _pick(source, "MAX_CONCURRENT_POSITIONS", *_ALIASES["MAX_CONCURRENT_POSITIONS"])
+    concurrent = _minutes_value(
+        raw_concurrent, 0, 3, DEFAULTS["MAX_CONCURRENT_POSITIONS"], strict, "MAX_CONCURRENT_POSITIONS"
+    )
+    if isinstance(concurrent, float) and not float(concurrent).is_integer():
+        if strict:
+            raise ValueError("MAX_CONCURRENT_POSITIONS must be a whole number")
+        concurrent = DEFAULTS["MAX_CONCURRENT_POSITIONS"]
+    concurrent = int(concurrent)
+
+    raw_loss_cd, _ = _pick(
+        source, "COOLDOWN_LOSS_MINUTES", "STOP_LOSS_COOLDOWN_MINUTES", *_ALIASES["COOLDOWN_LOSS_MINUTES"]
+    )
+    raw_win_cd, _ = _pick(
+        source, "COOLDOWN_WIN_MINUTES", "WIN_COOLDOWN_MINUTES", *_ALIASES["COOLDOWN_WIN_MINUTES"]
+    )
+    cooldown_loss = _minutes_value(
+        raw_loss_cd, 0, 240, DEFAULTS["COOLDOWN_LOSS_MINUTES"], strict, "COOLDOWN_LOSS_MINUTES"
+    )
+    cooldown_win = _minutes_value(
+        raw_win_cd, 0, 240, DEFAULTS["COOLDOWN_WIN_MINUTES"], strict, "COOLDOWN_WIN_MINUTES"
+    )
+
+    raw_rth_start, _ = _pick(source, "RTH_START_CT", *_ALIASES["RTH_START_CT"])
+    raw_rth_end, _ = _pick(source, "RTH_END_CT", *_ALIASES["RTH_END_CT"])
+    rth_start = _hhmm_value(raw_rth_start, DEFAULTS["RTH_START_CT"], strict, "RTH_START_CT")
+    rth_end = _hhmm_value(raw_rth_end, DEFAULTS["RTH_END_CT"], strict, "RTH_END_CT")
+    start_min = hhmm_minutes(rth_start)
+    end_min = hhmm_minutes(rth_end)
+    if start_min is not None and end_min is not None and start_min >= end_min:
+        if strict:
+            raise ValueError("RTH_START_CT must be before RTH_END_CT")
+        rth_start, rth_end = DEFAULTS["RTH_START_CT"], DEFAULTS["RTH_END_CT"]
+
+    def _pct_setting(canonical: str) -> float:
+        raw_value, present = _pick(source, canonical, *_ALIASES[canonical])
+        if not present:
+            return _fail(strict, f"{canonical} is required", DEFAULTS[canonical])
+        return _validated_number(raw_value, 0.01, 20, DEFAULTS[canonical], strict, canonical)
+
+    stop_pct = _pct_setting("STOP_LOSS_PCT")
+    target_pct = _pct_setting("TAKE_PROFIT_PCT")
+    trail_pct = _pct_setting("TRAIL_PCT")
+
+    raw_webhook, _ = _pick(source, "DISCORD_WEBHOOK_URL", *_ALIASES["DISCORD_WEBHOOK_URL"])
+    webhook = _webhook_value(raw_webhook, strict)
+
+    cleaned = {
         "RSI_OVERSOLD": round(oversold, 2),
         "RSI_OVERBOUGHT": round(overbought, 2),
         "ENABLE_AUTO_TRADE": _bool(source, "ENABLE_AUTO_TRADE", DEFAULTS["ENABLE_AUTO_TRADE"], strict),
         "MAX_SHARES_PER_TRADE": int(shares),
-        "STOP_LOSS_PCT": round(
-            _number(source, "STOP_LOSS_PCT", 0.01, 20, DEFAULTS["STOP_LOSS_PCT"], strict), 4
-        ),
-        "TAKE_PROFIT_PCT": round(
-            _number(source, "TAKE_PROFIT_PCT", 0.01, 20, DEFAULTS["TAKE_PROFIT_PCT"], strict), 4
-        ),
+        "STOP_LOSS_PCT": round(stop_pct, 4),
+        "TAKE_PROFIT_PCT": round(target_pct, 4),
+        "TRAIL_PCT": round(trail_pct, 4),
         "MAX_DAILY_LOSS": round(
             _number(source, "MAX_DAILY_LOSS", 1, 1_000_000, DEFAULTS["MAX_DAILY_LOSS"], strict), 2
         ),
+        "MAX_CONCURRENT_POSITIONS": concurrent,
+        "COOLDOWN_LOSS_MINUTES": cooldown_loss,
+        "COOLDOWN_WIN_MINUTES": cooldown_win,
+        "RTH_START_CT": rth_start,
+        "RTH_END_CT": rth_end,
+        "DISCORD_WEBHOOK_URL": webhook,
     }
+    for canonical, aliases in _ALIASES.items():
+        for alias in aliases:
+            cleaned[alias] = cleaned[canonical]
+    return cleaned
 
 
 def coerce_settings(raw: dict | None) -> dict:
@@ -148,13 +312,40 @@ def load_settings(path: Path | None = None) -> dict:
     return coerce_settings(raw)
 
 
+_CANONICAL_KEYS = {
+    "RSI_OVERSOLD",
+    "RSI_OVERBOUGHT",
+    "ENABLE_AUTO_TRADE",
+    "MAX_SHARES_PER_TRADE",
+    "STOP_LOSS_PCT",
+    "TAKE_PROFIT_PCT",
+    "TRAIL_PCT",
+    "MAX_DAILY_LOSS",
+    "MAX_CONCURRENT_POSITIONS",
+    "COOLDOWN_LOSS_MINUTES",
+    "COOLDOWN_WIN_MINUTES",
+    "RTH_START_CT",
+    "RTH_END_CT",
+    "DISCORD_WEBHOOK_URL",
+}
+
+
 def save_settings(updates: dict, path: Path | None = None) -> dict:
     """Merge, validate, and atomically replace settings.json."""
     target = Path(path) if path is not None else SETTINGS_PATH
-    current = load_settings(target)
+    # Start from canonical keys only so a lowercase-only update cannot be
+    # shadowed by a stale uppercase twin kept in the loaded settings.
+    current = {key: value for key, value in load_settings(target).items() if key in _CANONICAL_KEYS}
     if not isinstance(updates, dict):
         raise ValueError("settings must be an object")
     merged = dict(current)
+    # When an update touches any spelling of a setting, drop the saved
+    # canonical twin first so the new spelling is the one that validates.
+    for canonical, aliases in _ALIASES.items():
+        group = (canonical, *aliases)
+        if any(key in updates for key in group):
+            for key in group:
+                merged.pop(key, None)
     merged.update(updates)
     cleaned = validate_settings(merged)
     write_json(target, cleaned)
@@ -208,6 +399,11 @@ def assemble_state(
             "price": row.get("price") or {},
             "bar": row.get("bar") or {},
             "signal": row.get("signal") or "",
+            "local_symbol": row.get("local_symbol"),
+            "ema9": row.get("ema9"),
+            "avg_range": row.get("avg_range"),
+            "trigger_range": row.get("trigger_range"),
+            "trigger_move": row.get("trigger_move"),
         }
         if row.get("trendline"):
             symbols[row["symbol"]]["trendline"] = row["trendline"]

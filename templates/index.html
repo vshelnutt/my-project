@@ -3,120 +3,248 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>HA-RSI</title>
+<meta name="description" content="HAL RSI-3000 — MULTI-TIMEFRAME HEIKIN ASHI RSI FUTURES SCANNER">
+<title>HAL RSI-3000</title>
 <style>
-:root{color-scheme:dark;--bg:#07090e;--card:#0f131c;--inset:#07090e;--ink:#f5f7fa;--muted:#8a97a8;--line:#1e2636;--ok:#2ee57a;--bad:#ff4d5e;--amber:#ffb020;--accent:#ffb020}
+:root{color-scheme:dark;--bg:#0b0e14;--card:#131722;--inset:#0b0e14;--line:#1e2536;--ink:#eef2f8;--muted:#8b96ab;--ok:#00e676;--bad:#ff3b5c;--amber:#ffb020}
 *{box-sizing:border-box}
 body{margin:0;font:14px/1.45 ui-monospace,"SF Mono",SFMono-Regular,Menlo,Consolas,"Liberation Mono",monospace;background:var(--bg);color:var(--ink)}
-main,header{max-width:1080px;margin:0 auto;padding:14px}
-.bar{display:flex;gap:8px;align-items:center;flex-wrap:wrap;background:var(--card);border:1px solid var(--line);border-radius:10px;padding:10px 12px}
-.badge,.pill{border-radius:999px;padding:3px 10px;font-size:12px;font-weight:700;border:1px solid transparent}
-.up{background:rgba(46,229,122,.12);color:var(--ok);border-color:rgba(46,229,122,.45);box-shadow:0 0 10px rgba(46,229,122,.45),inset 0 0 8px rgba(46,229,122,.18)}
-.down{background:rgba(255,77,94,.12);color:var(--bad);border-color:rgba(255,77,94,.45);box-shadow:0 0 10px rgba(255,77,94,.45),inset 0 0 8px rgba(255,77,94,.18)}
-.pill{margin-left:auto;background:rgba(138,151,168,.12);color:var(--muted);border-color:var(--line)}
-.pill.on{background:rgba(255,176,32,.14);color:var(--amber);border-color:rgba(255,176,32,.5);box-shadow:0 0 10px rgba(255,176,32,.45),inset 0 0 8px rgba(255,176,32,.18)}
-.muted{color:var(--muted);font-size:13px}
-.grid{display:grid;grid-template-columns:repeat(3,1fr);gap:12px;margin-top:12px}
-.card{background:var(--card);border:1px solid var(--line);border-radius:10px;padding:12px}
-.card.ob{border-color:rgba(255,77,94,.65);box-shadow:0 0 14px rgba(255,77,94,.28)}
-.card.os{border-color:rgba(46,229,122,.6);box-shadow:0 0 14px rgba(46,229,122,.25)}
-.sym{font-size:18px;font-weight:800;color:var(--ink);letter-spacing:.02em}
-.root{color:var(--muted);font-size:11px;font-weight:700;letter-spacing:.08em}
-.price-label{margin:10px 0 0;color:var(--muted);font-size:11px;font-weight:700;letter-spacing:.08em}
-.futures-price{margin:2px 0 0;font-size:24px;font-weight:800;line-height:1.15;color:var(--ink)}
-.price-bar{color:var(--muted);font-size:11px}
-.tfs{display:flex;gap:6px;margin-top:10px}
-.tf{flex:1;background:var(--inset);border:1px solid var(--line);border-radius:8px;padding:6px 2px;text-align:center}
-.tf b{display:block;font-size:17px;font-weight:800;color:var(--ink)}
-.tf span{color:var(--muted);font-size:11px;font-weight:700}
-.tf.ob{border-color:rgba(255,77,94,.65);background:rgba(255,77,94,.10);box-shadow:0 0 8px rgba(255,77,94,.35)}
-.tf.ob b,.tf.ob span{color:var(--bad)}
-.tf.os{border-color:rgba(46,229,122,.6);background:rgba(46,229,122,.10);box-shadow:0 0 8px rgba(46,229,122,.32)}
-.tf.os b,.tf.os span{color:var(--ok)}
-.matrix{margin-top:12px;border-top:1px solid var(--line);padding-top:10px}
-.matrix h3{margin:0 0 8px;font-size:12px;font-weight:800;color:var(--ink);letter-spacing:.08em}
-.matrix ul{list-style:none;margin:0;padding:0;display:grid;gap:5px}
-.conf-row{display:flex;gap:8px;align-items:center;font-size:12.5px;color:var(--muted)}
-.conf-row .mark{flex:0 0 auto;width:20px;height:20px;display:inline-flex;align-items:center;justify-content:center;border:1px solid var(--line);border-radius:6px;background:var(--inset);color:var(--muted);font-size:13px;font-weight:800;line-height:1}
-.conf-row.done{color:var(--ink);font-weight:700}
-.conf-row.done .mark{color:var(--ok);border-color:rgba(46,229,122,.55);box-shadow:0 0 8px rgba(46,229,122,.4)}
-.conf-score{margin-top:10px;display:flex;align-items:center;justify-content:space-between;gap:8px;border:1px solid var(--line);border-radius:8px;background:var(--inset);padding:6px 10px;font-size:12px;color:var(--muted)}
-.conf-score b{font-size:15px;font-weight:800;color:var(--ink)}
-.conf-score.ready{border-color:rgba(255,176,32,.55);box-shadow:0 0 10px rgba(255,176,32,.35)}
-.conf-score.ready b{color:var(--amber)}
-.px{margin:8px 0 0;color:var(--muted);font-size:12px}
-.sig{margin:4px 0 0;font-size:12px;font-weight:700;color:var(--amber)}
-.trend{width:100%;height:64px;margin-top:6px;display:block}
-.trend .pxline{fill:none;stroke:#7d8aa0;stroke-width:1}
+.wrap{max-width:1240px;margin:0 auto;padding:14px}
+.card{background:var(--card);border:1px solid var(--line);border-radius:6px;padding:12px}
+.muted{color:var(--muted)}
+/* 1. Top tactical header */
+.topbar{display:flex;gap:14px;align-items:center;flex-wrap:wrap}
+.brand{display:flex;gap:12px;align-items:center;min-width:280px}
+.sensor{flex:0 0 auto;filter:drop-shadow(0 0 5px rgba(255,176,32,.55)) drop-shadow(0 0 9px rgba(255,59,92,.35))}
+.brand-name{font-size:24px;font-weight:800;letter-spacing:.04em;line-height:1.1}
+.brand-name .thin{color:var(--muted);font-weight:700}
+.brand-sub{font-size:10.5px;font-weight:700;letter-spacing:.14em;color:var(--muted)}
+.controls{margin-left:auto;display:flex;gap:8px;align-items:center;flex-wrap:wrap}
+.badge{display:inline-flex;align-items:center;gap:7px;border:1px solid var(--line);border-radius:4px;padding:5px 10px;font-size:12px;font-weight:700;background:var(--inset);color:var(--muted);white-space:nowrap}
+.badge .dot{width:8px;height:8px;border-radius:50%;background:var(--muted);flex:0 0 auto}
+.badge.up{color:var(--ok);border-color:var(--ok)}
+.badge.up .dot{background:var(--ok)}
+.badge.down{color:var(--bad);border-color:var(--bad)}
+.badge.down .dot{background:var(--bad)}
+.badge.pnl-pos{color:var(--ok);border-color:var(--ok)}
+.badge.pnl-neg{color:var(--bad);border-color:var(--bad)}
+.badge.halted{color:#0b0e14;background:var(--bad);border-color:var(--bad)}
+.badge.contract{color:var(--ink)}
+.badge.contract b{color:var(--amber);font-weight:800}
+.stamp{font-size:12px;color:var(--muted)}
+.qty-ctl{display:inline-flex;align-items:center;gap:6px}
+.qty-ctl input{width:52px;padding:4px 6px;border:1px solid var(--line);border-radius:4px;font:inherit;font-size:12px;font-weight:800;background:var(--inset);color:var(--ink)}
+.switch{display:inline-flex;flex-direction:row;align-items:center;gap:8px;cursor:pointer;font-size:12px;font-weight:800;letter-spacing:.04em;border:1px solid var(--line);border-radius:4px;padding:5px 10px;background:var(--inset)}
+.switch input{position:absolute;opacity:0;width:0;height:0}
+.switch .track{width:32px;height:17px;border-radius:999px;border:1px solid var(--line);background:var(--inset);position:relative;flex:0 0 auto}
+.switch .track::after{content:"";position:absolute;top:2px;left:2px;width:11px;height:11px;border-radius:50%;background:var(--muted)}
+.switch input:checked + .track{background:rgba(0,230,118,.18);border-color:var(--ok)}
+.switch input:checked + .track::after{left:17px;background:var(--ok)}
+.switch input:focus-visible + .track{outline:2px solid var(--amber);outline-offset:2px}
+.btn{border:1px solid var(--bad);border-radius:4px;padding:7px 12px;font:inherit;font-size:12px;font-weight:800;letter-spacing:.04em;cursor:pointer;background:rgba(255,59,92,.12);color:var(--bad)}
+.btn:hover{background:rgba(255,59,92,.22)}
+.btn-save{border-color:var(--ok);background:rgba(0,230,118,.10);color:var(--ok)}
+.btn-save:hover{background:rgba(0,230,118,.20)}
+.btn-eod{border-color:var(--amber);background:rgba(255,176,32,.10);color:var(--amber)}
+.btn-eod:hover{background:rgba(255,176,32,.22)}
+.btn:disabled{opacity:.55;cursor:wait}
+.eod-img{width:100%;border:1px solid var(--line);border-radius:6px;margin-top:10px;display:block}
+.eod-actions{display:flex;gap:8px;align-items:center;flex-wrap:wrap}
+.eod-link{color:var(--amber);font-weight:700;font-size:12px}
+/* 2. Symbol selector and telemetry strip */
+.selector{display:grid;grid-template-columns:repeat(3,1fr);gap:12px;margin-top:12px}
+.sel-card{text-align:left;font:inherit;color:var(--ink);cursor:pointer;width:100%}
+.sel-card.selected{border-color:var(--amber)}
+.sel-top{display:flex;align-items:baseline;gap:8px;flex-wrap:wrap}
+.sel-sym{font-size:20px;font-weight:800}
+.sel-contract{color:var(--amber);font-size:12px;font-weight:800;letter-spacing:.06em}
+.sel-price{font-size:26px;font-weight:800;line-height:1.15;margin-top:6px}
+.sel-price .bar-t{font-size:11px;color:var(--muted);font-weight:400}
+.pill{display:inline-block;border-radius:999px;padding:2px 9px;font-size:10.5px;font-weight:800;letter-spacing:.05em;border:1px solid var(--line);color:var(--muted);background:var(--inset)}
+.pill.pos{color:#0b0e14;background:var(--ok);border-color:var(--ok)}
+.pill.fired{color:#0b0e14;background:var(--amber);border-color:var(--amber)}
+.pill.armed{color:var(--amber);border-color:var(--amber)}
+.pill.wait{color:var(--muted)}
+.mini-rsi{display:grid;grid-template-columns:repeat(3,1fr);gap:6px;margin-top:10px}
+.mini-rsi .cell{background:var(--inset);border:1px solid var(--line);border-radius:4px;padding:4px 2px;text-align:center}
+.mini-rsi b{display:block;font-size:15px}
+.mini-rsi span{font-size:10px;font-weight:700;color:var(--muted)}
+.cell.ob b,.cell.ob span{color:var(--bad)}
+.cell.os b,.cell.os span{color:var(--ok)}
+/* Detail panel: telemetry plus confluence checklist */
+.detail{margin-top:12px}
+.detail-head{display:flex;gap:10px;align-items:baseline;flex-wrap:wrap}
+.detail-sym{font-size:22px;font-weight:800}
+.detail-price{font-size:30px;font-weight:800}
+.detail-grid{display:grid;grid-template-columns:1.15fr .85fr;gap:16px;margin-top:12px}
+.rsi-strip{display:grid;grid-template-columns:repeat(3,1fr);gap:8px}
+.rsi-strip .cell{background:var(--inset);border:1px solid var(--line);border-radius:4px;padding:8px 2px;text-align:center}
+.rsi-strip b{display:block;font-size:27px;line-height:1.1}
+.rsi-strip span{font-size:11px;font-weight:700;color:var(--muted)}
+.sec-title{font-size:12px;font-weight:800;letter-spacing:.1em;color:var(--muted);margin:0 0 8px}
+.trend{width:100%;height:72px;margin-top:10px;display:block}
+.trend .pxline{fill:none;stroke:#5c6a82;stroke-width:1}
 .trend .tline{fill:none;stroke:var(--amber);stroke-width:1.5}
 .trend circle{fill:var(--amber)}
 .trend circle.bounce{fill:var(--bad)}
-section{background:var(--card);border:1px solid var(--line);border-radius:10px;padding:12px;margin-top:12px}
-h2{margin:0 0 8px;font-size:15px;color:var(--ink)}
+.px{margin:8px 0 0;color:var(--muted);font-size:12px}
+.sig{margin:4px 0 0;font-size:12px;font-weight:700;color:var(--amber)}
+.check-head{display:flex;align-items:center;justify-content:space-between;gap:8px}
+.score-text{font-size:17px;font-weight:800}
+.score-text.ready{color:var(--amber)}
+.segments{display:flex;gap:4px;margin:10px 0 4px}
+.segments span{flex:1;height:8px;border:1px solid var(--line);border-radius:2px;background:var(--inset)}
+.segments span.lit{background:var(--ok);border-color:var(--ok)}
+.segments.ready span.lit{background:var(--amber);border-color:var(--amber)}
+.checklist{list-style:none;margin:8px 0 0;padding:0;display:grid;gap:7px}
+.check-row{display:flex;gap:9px;align-items:center;font-size:13px;color:var(--muted)}
+.check-row .mark{flex:0 0 auto;width:20px;height:20px;display:inline-flex;align-items:center;justify-content:center;border-radius:50%;border:1px solid var(--line);background:var(--inset);font-size:11px;font-weight:800;color:var(--muted)}
+.check-row.done{color:var(--ink);font-weight:700}
+.check-row.done .mark{color:var(--ok);border-color:var(--ok)}
+/* 4. Futures bracket strip */
+.bracket{margin-top:14px;border-top:1px solid var(--line);padding-top:12px}
+.bracket-head{display:flex;gap:10px;align-items:baseline;flex-wrap:wrap}
+.bracket-title{font-size:13px;font-weight:800;letter-spacing:.1em}
+.bracket-meta{font-size:11px;color:var(--muted);font-weight:700}
+.bracket-cols{display:grid;grid-template-columns:1fr 1fr;gap:14px;margin-top:10px}
+.bracket-cols.single{grid-template-columns:1fr}
+.side-label{font-size:12px;font-weight:800;letter-spacing:.08em;margin-bottom:6px}
+.side-label.long{color:var(--ok)}
+.side-label.short{color:var(--bad)}
+.cells{display:grid;grid-template-columns:repeat(4,1fr);gap:8px}
+.bcell{background:var(--inset);border:1px solid var(--line);border-radius:4px;padding:8px 10px;min-width:0}
+.bcell .lab{font-size:11px;font-weight:800;letter-spacing:.06em;color:var(--muted)}
+.bcell .val{font-size:20px;font-weight:800;line-height:1.2;white-space:nowrap}
+.bcell .sub{font-size:10px;font-weight:700;color:var(--muted);white-space:nowrap}
+.bcell.tp .val{color:var(--ok)}
+.bcell.runner .val{color:var(--amber)}
+.bcell.stop .val{color:var(--bad)}
+.bcell.stop{border-color:var(--bad)}
+.progress-wrap{margin-top:14px}
+.progress-track{position:relative;height:12px;border:1px solid var(--line);border-radius:3px;background:var(--inset);overflow:visible}
+.progress-track .seg{position:absolute;top:0;height:100%}
+.progress-track .seg.s-stop{background:var(--bad)}
+.progress-track .seg.s-mid{background:var(--amber)}
+.progress-track .seg.s-tp{background:var(--ok)}
+.progress-marker{position:absolute;top:-4px;width:2px;height:18px;background:var(--ink)}
+.progress-marker::after{content:"";position:absolute;top:-6px;left:-3px;width:8px;height:8px;border-radius:50%;background:var(--ink)}
+.progress-labels{display:flex;justify-content:space-between;margin-top:6px;font-size:10.5px;font-weight:800;color:var(--muted)}
+.progress-live{font-size:12px;font-weight:800;color:var(--ink)}
+/* Bottom sections: calibration and tabular logs */
+section.card{margin-top:12px}
+h2{margin:0 0 10px;font-size:14px;font-weight:800;letter-spacing:.08em;color:var(--ink)}
 form{display:grid;grid-template-columns:repeat(3,1fr);gap:8px}
 label{font-size:12px;color:var(--muted);display:flex;flex-direction:column;gap:4px}
-.check{flex-direction:row;align-items:center;color:var(--ink);font-size:13px}
-input[type=number]{padding:6px 8px;border:1px solid var(--line);border-radius:8px;font:inherit;background:var(--inset);color:var(--ink)}
-input[type=checkbox]{accent-color:var(--ok)}
-.actions{grid-column:1/-1;display:flex;gap:8px}
-button{border:1px solid transparent;border-radius:8px;padding:8px 12px;font:inherit;font-weight:700;cursor:pointer}
-.save{background:rgba(46,229,122,.14);color:var(--ok);border-color:rgba(46,229,122,.5);box-shadow:0 0 10px rgba(46,229,122,.35)}
-.flat{background:rgba(255,77,94,.14);color:var(--bad);border-color:rgba(255,77,94,.55);box-shadow:0 0 10px rgba(255,77,94,.4)}
+label.check{flex-direction:row;align-items:center;color:var(--ink);font-size:13px}
+input[type=number],input[type=text],input[type=password],input[type=time]{padding:6px 8px;border:1px solid var(--line);border-radius:4px;font:inherit;background:var(--inset);color:var(--ink)}
+label.wide{grid-column:1/-1}
+input[type=checkbox].inline{accent-color:var(--ok)}
+.actions{grid-column:1/-1;display:flex;gap:8px;flex-wrap:wrap}
 .hint,.msg{color:var(--muted);font-size:12px;margin:8px 0 0}
 table{width:100%;border-collapse:collapse;font-size:12px}
-th,td{text-align:left;padding:4px 6px;border-bottom:1px solid var(--line);white-space:nowrap;color:var(--ink)}
+th,td{text-align:left;padding:5px 6px;border-bottom:1px solid var(--line);white-space:nowrap;color:var(--ink)}
 th{color:var(--muted)}
 td.wrap{white-space:normal}
-.pnl{font-weight:700;margin:0 0 8px;color:var(--ink)}
-@media(max-width:800px){.grid,form{grid-template-columns:1fr 1fr}.pill{margin-left:0}}
-@media(max-width:520px){.grid,form{grid-template-columns:1fr}.futures-price{font-size:22px}}
+.pnl{font-weight:700;margin:0 0 8px}
+@media(max-width:900px){.selector,.detail-grid,.bracket-cols{grid-template-columns:1fr}form{grid-template-columns:1fr 1fr}.cells{grid-template-columns:repeat(2,1fr)}.controls{margin-left:0}}
+@media(max-width:520px){form{grid-template-columns:1fr}.detail-price{font-size:24px}.bcell .val{font-size:17px}}
 </style>
 </head>
 <body>
-<header>
-  <div class="bar">
-    <span id="conn" class="badge down">IBKR</span>
-    <span id="stamp" class="muted">Waiting for scanner</span>
-    <span id="mode" class="pill">AUTO-TRADE: OFF / PAPER (4002)</span>
-  </div>
-</header>
-<main>
-  <div id="cards" class="grid"></div>
-  <section>
-    <h2>Calibration &amp; safety</h2>
-    <form id="form">
-      <label>RSI oversold<input id="lo" type="number" min="1" max="49" step="0.5" required></label>
-      <label>RSI overbought<input id="hi" type="number" min="51" max="99" step="0.5" required></label>
-      <label>Max contracts<input id="shares" type="number" min="1" max="500" step="1" required></label>
-      <label>Daily max loss $<input id="loss" type="number" min="1" step="1" required></label>
-      <label>Stop %<input id="stop" type="number" min="0.01" max="20" step="0.01" required></label>
-      <label>Target %<input id="take" type="number" min="0.01" max="20" step="0.01" required></label>
-      <label class="check"><input id="auto" type="checkbox">Enable auto-trade</label>
-      <div class="actions">
-        <button class="save" type="submit">Save</button>
-        <button class="flat" id="flat" type="button">Emergency Flatten</button>
+<div class="wrap">
+  <header class="card topbar">
+    <div class="brand">
+      <svg class="sensor" width="46" height="46" viewBox="0 0 46 46" aria-hidden="true">
+        <circle cx="23" cy="23" r="19" fill="none" stroke="#ffb020" stroke-width="2.5"/>
+        <circle cx="23" cy="23" r="11" fill="none" stroke="#ff3b5c" stroke-width="2"/>
+        <circle cx="23" cy="23" r="4" fill="#ff3b5c"/>
+        <path d="M23 1v7M23 38v7M1 23h7M38 23h7M7 7l5 5M34 34l5 5M39 7l-5 5M12 34l-5 5" stroke="#ffb020" stroke-width="2"/>
+      </svg>
+      <div>
+        <div class="brand-name">HAL <span class="thin">RSI-3000</span></div>
+        <div class="brand-sub">MULTI-TIMEFRAME HEIKIN ASHI RSI FUTURES SCANNER</div>
       </div>
-    </form>
-    <p class="hint">Each card is a CME future shown under the equity name: SPY is ES, QQQ is NQ, and IWM is M2K. The price is the futures price. Auto-trade, when enabled, orders the front-month of that same CME contract on paper port 4002. Stop and target are a percent of the futures price. Card colors mark RSI at or beyond the saved thresholds.</p>
-    <p id="formMsg" class="msg"></p>
-  </section>
-  <section>
-    <h2>Paper trade log</h2>
-    <p id="pnl" class="pnl">Daily P&amp;L —</p>
-    <table id="pos"><thead><tr><th>Symbol</th><th>Qty</th><th>Avg</th></tr></thead><tbody></tbody></table>
-    <table id="fills"><thead><tr><th>Time</th><th>Event</th></tr></thead><tbody></tbody></table>
-  </section>
-  <section>
-    <h2>Recent alerts</h2>
-    <p id="active" class="msg"></p>
-    <table id="alerts"><thead><tr><th>Time</th><th>Signal</th><th>Side</th><th>Price</th></tr></thead><tbody></tbody></table>
-  </section>
-</main>
+    </div>
+    <div class="controls">
+      <span id="conn" class="badge down"><span class="dot"></span>IBKR DISCONNECTED</span>
+      <span class="badge contract" id="contract-SPY">SPY <b>MES</b></span>
+      <span class="badge contract" id="contract-QQQ">QQQ <b>MNQ</b></span>
+      <span class="badge contract" id="contract-IWM">IWM <b>M2K</b></span>
+      <span id="pnlBadge" class="badge">DAILY PNL —</span>
+      <span id="killBadge" class="badge">LOSS GUARD OK</span>
+      <label class="badge qty-ctl" title="Order quantity (contracts)">QTY
+        <input id="orderQtyTop" type="number" min="1" max="500" step="1" aria-label="Order quantity in contracts">
+      </label>
+      <label class="switch" title="Toggle auto-trade">
+        <input id="autoTop" type="checkbox">
+        <span class="track"></span>
+        <span id="mode">AUTO-TRADE OFF</span>
+      </label>
+      <button class="btn btn-eod" id="eodTop" type="button">GENERATE &amp; SEND TODAY'S EOD TO DISCORD</button>
+      <button class="btn" id="flatTop" type="button">EMERGENCY FLATTEN</button>
+      <span id="stamp" class="stamp">Waiting for scanner</span>
+    </div>
+  </header>
+  <main>
+    <div id="selector" class="selector"></div>
+    <section class="card detail" id="detail"></section>
+    <section class="card">
+      <h2>END-OF-DAY REPORT — NY CLOSE 15:05 CT / 16:05 ET</h2>
+      <div class="eod-actions">
+        <button class="btn btn-eod" id="eodBtn" type="button">Generate &amp; Send Today's EOD to Discord</button>
+        <a class="eod-link" id="eodLink" href="#" target="_blank" rel="noopener" hidden>Open full-size chart</a>
+      </div>
+      <p id="eodMsg" class="msg">The scanner posts today's chart automatically at 15:05 CT (16:05 ET) on trading days, once per day. Use the button to generate and send it now.</p>
+      <img id="eodImg" class="eod-img" alt="Today's EOD chart (MES, MNQ, M2K with entries and exits)" hidden>
+    </section>
+    <section class="card">
+      <h2>CALIBRATION &amp; SAFETY</h2>
+      <form id="form">
+        <label>RSI oversold<input id="lo" type="number" min="1" max="49" step="0.5" required></label>
+        <label>RSI overbought<input id="hi" type="number" min="51" max="99" step="0.5" required></label>
+        <label>Max contracts<input id="shares" type="number" min="1" max="500" step="1" required></label>
+        <label>Daily max loss $<input id="loss" type="number" min="1" step="1" required></label>
+        <label>Stop %<input id="stop" type="number" min="0.01" max="20" step="0.01" required></label>
+        <label>Target %<input id="take" type="number" min="0.01" max="20" step="0.01" required></label>
+        <label>Max concurrent positions<input id="concurrent" type="number" min="0" max="3" step="1" required></label>
+        <label>Cooldown after loss (min)<input id="cdLoss" type="number" min="0" max="240" step="1" required></label>
+        <label>Cooldown after win (min)<input id="cdWin" type="number" min="0" max="240" step="1" required></label>
+        <label>RTH entry start (CT)<input id="rthStart" type="time" step="60" required></label>
+        <label>RTH entry end (CT)<input id="rthEnd" type="time" step="60" required></label>
+        <label class="wide">Discord webhook URL (blank = use DISCORD_WEBHOOK_URL from .env)<input id="webhook" type="password" autocomplete="off" placeholder="https://discord.com/api/webhooks/..."></label>
+        <label class="check"><input class="inline" id="auto" type="checkbox">Enable auto-trade</label>
+        <div class="actions">
+          <button class="btn btn-save" type="submit">Save</button>
+          <button class="btn" id="flat" type="button">Emergency Flatten</button>
+        </div>
+      </form>
+      <p class="hint">Each tile is a CME micro future shown under the equity name: SPY is MES, QQQ is MNQ, and IWM is M2K. The header shows the active front-month contract. Auto-trade, when enabled, orders the front-month of that same CME micro contract on paper port 4002. Stop and target are a percent of the futures price and drive the bracket strip above. Tile colors mark RSI at or beyond the saved thresholds. When several symbols qualify in one cycle only the strongest HA-RSI extreme is traded (up to Max concurrent positions). After an exit that symbol rests for the loss or win cooldown. Entries are accepted only inside the RTH window above (America/Chicago), which skips the noisy open. Leaving the Discord webhook blank keeps the .env value; a URL typed here is saved to settings.json and takes precedence.</p>
+      <p id="formMsg" class="msg"></p>
+    </section>
+    <section class="card">
+      <h2>PAPER TRADE LOG</h2>
+      <p id="pnl" class="pnl">Daily P&amp;L —</p>
+      <table id="pos"><thead><tr><th>Symbol</th><th>Qty</th><th>Avg</th></tr></thead><tbody></tbody></table>
+      <table id="fills"><thead><tr><th>Time</th><th>Event</th></tr></thead><tbody></tbody></table>
+    </section>
+    <section class="card">
+      <h2>RECENT ALERTS</h2>
+      <p id="active" class="msg"></p>
+      <table id="alerts"><thead><tr><th>Time</th><th>Signal</th><th>Side</th><th>Price</th></tr></thead><tbody></tbody></table>
+    </section>
+  </main>
+</div>
 <script>
 const $ = (id) => document.getElementById(id);
 const SYMBOLS = ["SPY", "QQQ", "IWM"];
-const ROOTS = { SPY: "ES", QQQ: "NQ", IWM: "M2K" };
+const ROOTS = { SPY: "MES", QQQ: "MNQ", IWM: "M2K" };
+const TICKS = { MES: 0.25, MNQ: 0.25, M2K: 0.10 };
 let formSet = false;
+let selected = "SPY";
+let selectorTouched = false;
+let lastState = null;
+let loadedEodUrl = null;
+let eodBusy = false;
 
 function esc(value) {
   return String(value == null ? "" : value).replace(/[&<>"]/g, (ch) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;" }[ch]));
@@ -138,34 +266,119 @@ function tone(value, th) {
   if (Number(value) <= th.lo) return "os";
   return "";
 }
-function cardTone(rsi, th) {
-  const values = ["1", "3", "5"].map((key) => rsi[key]).filter((value) => value != null);
-  const overbought = values.some((value) => Number(value) >= th.hi);
-  const oversold = values.some((value) => Number(value) <= th.lo);
-  if (overbought && !oversold) return "ob";
-  if (oversold && !overbought) return "os";
-  return "";
-}
 function tripleTtf(rsi, th) {
   const values = ["1", "3", "5"].map((key) => rsi[key]);
   if (values.some((value) => value == null || Number.isNaN(Number(value)))) return false;
   const nums = values.map(Number);
   return nums.every((value) => value <= th.lo) || nums.every((value) => value >= th.hi);
 }
-function confRow(done, label) {
-  return "<li class='conf-row" + (done ? " done" : "") + "'><span class='mark' aria-hidden='true'>" + (done ? "✓" : "○") + "</span><span>" + esc(label) + "</span></li>";
+function contractLabel(row, symbol) {
+  const local = row && (row.local_symbol || row.localSymbol);
+  return local ? String(local) : ROOTS[symbol];
 }
-function confluenceMatrix(rsi, entry, th) {
+function positionFor(state, symbol) {
+  const positions = (state.paper && state.paper.positions) || [];
+  return positions.find((row) => row.symbol === symbol && Number(row.qty) !== 0) || null;
+}
+function statusFor(row, entry, pos, th) {
+  if (pos) return { text: "IN POSITION · " + (Number(pos.qty) > 0 ? "LONG" : "SHORT") + " ×" + Math.abs(Number(pos.qty)), cls: "pos" };
+  const safe = entry || {};
+  if (safe.state === "FIRED") return { text: "FIRED · HIGH CONFLUENCE", cls: "fired" };
+  if (safe.state === "PARTIAL_FIRED") return { text: "FIRED · STANDARD", cls: "fired" };
+  if (safe.state === "ARMED") {
+    return safe.bounce
+      ? { text: "ARMED", cls: "armed" }
+      : { text: "WAITING FOR BOUNCE", cls: "armed" };
+  }
+  if (tripleTtf(row.rsi || {}, th)) return { text: "TTF EXTREME", cls: "armed" };
+  return { text: "SCANNING", cls: "wait" };
+}
+function roundTick(price, tick) {
+  if (!tick || tick <= 0) return Number(price);
+  return Number((Math.round(Number(price) / tick) * tick).toFixed(2));
+}
+/* Mirror trader.scaled_bracket_prices: TP1 at 0.5x target, TP2 at 1.0x target,
+   single fixed hard stop at Stop % held until BOTH TP1 and TP2 fill,
+   trailing distance at TRAIL_PCT (default 0.12%) of entry, armed only
+   after TP1+TP2 fill on the runner. Legs mirror trader.split_take_profit_quantities. */
+function splitLegs(orderQty) {
+  const qty = Number.isFinite(Number(orderQty)) ? Math.floor(Number(orderQty)) : 3;
+  if (qty <= 0) return { tp1: 0, tp2: 0, runner: 0 };
+  if (qty === 1) return { tp1: 1, tp2: 0, runner: 0 };
+  if (qty === 2) return { tp1: 1, tp2: 1, runner: 0 };
+  return { tp1: 1, tp2: 1, runner: qty - 2 };
+}
+function tierDescription(orderQty) {
+  const legs = splitLegs(orderQty);
+  if (legs.runner > 0) return "TP1 (" + legs.tp1 + ") -> TP2 (" + legs.tp2 + ") -> Runner Trail (" + legs.runner + ")";
+  if (legs.tp2 > 0) return "TP1 (" + legs.tp1 + ") -> TP2 (" + legs.tp2 + ") -> Runner Trail (0)";
+  return "TP1 (" + legs.tp1 + ") -> Runner Trail (0)";
+}
+function bracketFor(side, reference, stopPct, targetPct, tick, trailPct) {
+  const ref = Number(reference);
+  if (!Number.isFinite(ref) || ref <= 0) return null;
+  if (!Number.isFinite(stopPct) || !Number.isFinite(targetPct) || stopPct <= 0 || targetPct <= 0) return null;
+  const dir = side === "LONG" ? 1 : -1;
+  const stopDist = ref * stopPct / 100;
+  const targetDist = ref * targetPct / 100;
+  return {
+    side: side,
+    entry: ref,
+    tp1: roundTick(ref + dir * 0.5 * targetDist, tick),
+    tp2: roundTick(ref + dir * targetDist, tick),
+    stop: roundTick(ref - dir * stopDist, tick),
+    trail: Math.max(roundTick(ref * (Number.isFinite(Number(trailPct)) && Number(trailPct) > 0 ? Number(trailPct) : 0.12) / 100, tick), tick),
+    tick: tick
+  };
+}
+function checkRow(done, label) {
+  return "<li class='check-row" + (done ? " done" : "") + "'><span class='mark' aria-hidden='true'>" + (done ? "✓" : "✕") + "</span><span>" + esc(label) + "</span></li>";
+}
+function checklistCard(rsi, entry, th) {
   const safe = entry || {};
   const score = safe.score == null || Number.isNaN(Number(safe.score)) ? 0 : Number(safe.score);
-  const threshold = safe.threshold == null || Number.isNaN(Number(safe.threshold)) ? 3 : Number(safe.threshold);
-  const ready = score >= threshold;
-  return "<div class='matrix'><h3>Confluence Matrix</h3><ul>"
-    + confRow(tripleTtf(rsi, th), "Triple-TF RSI")
-    + confRow(!!safe.macd, "MACD Curl")
-    + confRow(!!safe.divergence, "RSI Divergence")
-    + confRow(!!safe.bounce, "Trend Bounce")
-    + "</ul><p class='conf-score" + (ready ? " ready" : "") + "'><span>Score</span><b>" + score + " / " + threshold + "</b></p></div>";
+  const ready = !!safe.trade_ready || score >= 2;
+  const lit = Math.max(0, Math.min(4, Math.round(score)));
+  let segments = "";
+  for (let i = 0; i < 4; i++) segments += "<span class='" + (i < lit ? "lit" : "") + "'></span>";
+  return "<div><div class='check-head'><h3 class='sec-title' style='margin:0'>CONFLUENCE CHECKLIST</h3>"
+    + "<span class='score-text" + (ready ? " ready" : "") + "'>Score: " + score + "/4</span></div>"
+    + "<div class='segments" + (ready ? " ready" : "") + "'>" + segments + "</div>"
+    + "<ul class='checklist'>"
+    + checkRow(tripleTtf(rsi, th), "Triple-TF RSI (1m / 3m / 5m HA RSI)")
+    + checkRow(!!safe.macd, "MACD Curl")
+    + checkRow(!!safe.divergence, "RSI Divergence")
+    + checkRow(!!safe.bounce, "Trend Bounce")
+    + checkRow(!safe.extension_blocked, "Not Extended (≤0.15% vs EMA9, no exhausted candle)")
+    + "</ul>"
+    + (safe.label ? "<p class='px'>" + esc(safe.label) + "</p>" : "")
+    + "</div>";
+}
+function bracketCells(b, orderQty) {
+  const val = (v) => (b && v != null ? num(v) : "—");
+  const legs = splitLegs(orderQty == null ? 3 : orderQty);
+  const runnerSub = legs.runner > 0 ? "TRAIL AFTER TP1+TP2" : "NO TRAIL (NO RUNNER)";
+  return "<div class='cells'>"
+    + "<div class='bcell tp'><div class='lab'>TP1 (" + legs.tp1 + ")</div><div class='val'>" + val(b && b.tp1) + "</div><div class='sub'>0.5× · SCALE-OUT</div></div>"
+    + "<div class='bcell tp'><div class='lab'>TP2 (" + legs.tp2 + ")</div><div class='val'>" + val(b && b.tp2) + "</div><div class='sub'>1.0× · SCALE-OUT</div></div>"
+    + "<div class='bcell runner'><div class='lab'>RUNNER TRAIL (" + legs.runner + ")</div><div class='val'>" + (b && legs.runner > 0 ? num(b.trail) + " PTS" : "—") + "</div><div class='sub'>" + runnerSub + "</div></div>"
+    + "<div class='bcell stop'><div class='lab'>STOP</div><div class='val'>" + val(b && b.stop) + "</div><div class='sub'>FIXED UNTIL TP1+TP2</div></div>"
+    + "</div>";
+}
+function progressBar(b, live) {
+  if (!b || live == null || Number.isNaN(Number(live))) return "";
+  const lo = Math.min(b.stop, b.tp2);
+  const hi = Math.max(b.stop, b.tp2);
+  if (!(hi > lo)) return "";
+  const pct = (v) => Math.max(0, Math.min(100, (Number(v) - lo) / (hi - lo) * 100));
+  const segDefs = b.side === "LONG"
+    ? [{ from: b.stop, to: b.entry, cls: "s-stop" }, { from: b.entry, to: b.tp1, cls: "s-mid" }, { from: b.tp1, to: b.tp2, cls: "s-tp" }]
+    : [{ from: b.tp2, to: b.tp1, cls: "s-tp" }, { from: b.tp1, to: b.entry, cls: "s-mid" }, { from: b.entry, to: b.stop, cls: "s-stop" }];
+  const segs = segDefs.map((s) => "<span class='seg " + s.cls + "' style='left:" + pct(s.from).toFixed(2) + "%;width:" + Math.max(0, pct(s.to) - pct(s.from)).toFixed(2) + "%'></span>").join("");
+  const names = b.side === "LONG" ? "<span>STOP</span><span>ENTRY</span><span>TP1</span><span>TP2</span>" : "<span>TP2</span><span>TP1</span><span>ENTRY</span><span>STOP</span>";
+  return "<div class='progress-wrap'><div style='display:flex;justify-content:space-between;align-items:baseline'><span class='progress-live'>LIVE " + num(live) + "</span><span class='muted' style='font-size:11px'>SL ← ENTRY → TP1 → TP2</span></div>"
+    + "<div class='progress-track' style='margin-top:8px'>" + segs + "<span class='progress-marker' style='left:" + pct(live).toFixed(2) + "%'></span></div>"
+    + "<div class='progress-labels'>" + names + "</div></div>";
 }
 function trendChart(trend) {
   if (!trend) return "";
@@ -199,10 +412,110 @@ function trendChart(trend) {
   const label = bars.some((bar) => bar.bounce) ? "<p class='sig'>TTF 1m trendline bounce</p>" : "";
   return "<svg class='trend' viewBox='0 0 " + width + " " + height + "'><path class='pxline' d='" + path + "'/><path class='tline' d='" + line + "'/><circle cx='" + xOf(trend.anchor1.epoch).toFixed(1) + "' cy='" + yOf(trend.anchor1.price).toFixed(1) + "' r='2'/><circle cx='" + xOf(trend.anchor2.epoch).toFixed(1) + "' cy='" + yOf(trend.anchor2.price).toFixed(1) + "' r='2'/>" + marks + "</svg>" + label;
 }
-function entryLabel(entry) {
-  if (!entry || !entry.label) return "";
-  const cls = entry.state === "FIRED" || entry.state === "PARTIAL_FIRED" ? "sig" : "px";
-  return "<p class='" + cls + "'>" + esc(entry.label) + "</p>";
+function bracketSection(state, symbol, row, pos) {
+  const settings = state.settings || {};
+  const stopPct = Number(settings.STOP_LOSS_PCT != null ? settings.STOP_LOSS_PCT : settings.stop_pct);
+  const targetPct = Number(settings.TAKE_PROFIT_PCT != null ? settings.TAKE_PROFIT_PCT : settings.target_pct);
+  const trailPct = Number(settings.TRAIL_PCT != null ? settings.TRAIL_PCT : (settings.trail_pct != null ? settings.trail_pct : 0.12));
+  const orderQty = settings.MAX_SHARES_PER_TRADE != null ? settings.MAX_SHARES_PER_TRADE : settings.order_qty;
+  const tick = TICKS[ROOTS[symbol]] || 0.25;
+  const live = (row.price || {})["1"];
+  const tierDesc = state.bracket_description || tierDescription(orderQty == null ? 3 : orderQty);
+  const meta = tierDesc + " · STOP " + num(stopPct) + "% · TARGET " + num(targetPct) + "% · TRAIL " + num(trailPct) + "% · QTY " + (orderQty == null ? "—" : esc(orderQty)) + " · TICK " + tick;
+  if (pos) {
+    const side = Number(pos.qty) > 0 ? "LONG" : "SHORT";
+    const anchor = Number(pos.avg_cost) > 0 ? Number(pos.avg_cost) : Number(live);
+    const b = bracketFor(side, anchor, stopPct, targetPct, tick, trailPct);
+    return "<div class='bracket'><div class='bracket-head'><span class='bracket-title'>ACTIVE FUTURES BRACKET</span>"
+      + "<span class='bracket-meta'>" + side + " · ENTRY " + num(anchor) + " · " + meta + "</span></div>"
+      + "<div class='bracket-cols single'><div><div class='side-label " + side.toLowerCase() + "'>" + side + " · IN POSITION</div>" + bracketCells(b, orderQty) + "</div></div>"
+      + progressBar(b, live) + "</div>";
+  }
+  const longB = bracketFor("LONG", live, stopPct, targetPct, tick, trailPct);
+  const shortB = bracketFor("SHORT", live, stopPct, targetPct, tick, trailPct);
+  return "<div class='bracket'><div class='bracket-head'><span class='bracket-title'>PROJECTED FUTURES BRACKET</span>"
+    + "<span class='bracket-meta'>" + meta + " · FROM LIVE PRICE " + num(live) + "</span></div>"
+    + "<div class='bracket-cols'>"
+    + "<div><div class='side-label long'>LONG PREVIEW</div>" + bracketCells(longB, orderQty) + "</div>"
+    + "<div><div class='side-label short'>SHORT PREVIEW</div>" + bracketCells(shortB, orderQty) + "</div>"
+    + "</div></div>";
+}
+function renderDetail(state, th) {
+  const symbol = selected;
+  const row = (state.symbols && state.symbols[symbol]) || { rsi: {}, price: {}, bar: {}, signal: "" };
+  const rsi = row.rsi || {};
+  const pos = positionFor(state, symbol);
+  const st = statusFor(row, row.entry, pos, th);
+  const last = (row.price || {})["1"];
+  const bar = (row.bar || {})["1"];
+  const when = bar && bar !== "—" ? " <span class='muted' style='font-size:12px'>· " + esc(bar) + "</span>" : "";
+  const cells = ["1", "3", "5"].map((key) => {
+    const cls = tone(rsi[key], th);
+    return "<div class='cell " + cls + "'><span>" + key + "m HA RSI</span><b>" + num(rsi[key]) + "</b></div>";
+  }).join("");
+  const signal = row.signal ? "<p class='sig'>" + esc(row.signal) + "</p>" : "";
+  $("detail").innerHTML =
+    "<div class='detail-head'><span class='detail-sym'>" + symbol + "</span>"
+    + "<span class='muted' style='font-weight:700'>CME " + esc(contractLabel(row, symbol)) + "</span>"
+    + "<span class='detail-price'>" + num(last) + "</span>" + when
+    + "<span class='pill " + st.cls + "'>" + esc(st.text) + "</span></div>"
+    + "<div class='detail-grid'><div><h3 class='sec-title'>HA RSI TELEMETRY</h3><div class='rsi-strip'>" + cells + "</div>"
+    + trendChart(row.trendline) + signal + "</div>"
+    + checklistCard(rsi, row.entry, th) + "</div>"
+    + bracketSection(state, symbol, row, pos);
+}
+function renderSelector(state, th) {
+  $("selector").innerHTML = SYMBOLS.map((symbol) => {
+    const row = (state.symbols && state.symbols[symbol]) || { rsi: {}, price: {}, bar: {}, signal: "" };
+    const rsi = row.rsi || {};
+    const pos = positionFor(state, symbol);
+    const st = statusFor(row, row.entry, pos, th);
+    const last = (row.price || {})["1"];
+    const bar = (row.bar || {})["1"];
+    const when = bar && bar !== "—" ? " <span class='bar-t'>· " + esc(bar) + "</span>" : "";
+    const minis = ["1", "3", "5"].map((key) => {
+      const cls = tone(rsi[key], th);
+      return "<div class='cell " + cls + "'><span>" + key + "m</span><b>" + num(rsi[key]) + "</b></div>";
+    }).join("");
+    return "<button type='button' class='card sel-card" + (symbol === selected ? " selected" : "") + "' data-symbol='" + symbol + "' aria-pressed='" + (symbol === selected) + "'>"
+      + "<span class='sel-top'><span class='sel-sym'>" + symbol + "</span><span class='sel-contract'>" + esc(contractLabel(row, symbol)) + "</span>"
+      + "<span class='pill " + st.cls + "'>" + esc(st.text) + "</span></span>"
+      + "<span class='sel-price'>" + num(last) + when + "</span>"
+      + "<span class='mini-rsi'>" + minis + "</span></button>";
+  }).join("");
+}
+function renderHeader(state) {
+  const ibkr = state.ibkr || {};
+  const conn = $("conn");
+  conn.className = "badge " + (ibkr.connected ? "up" : "down");
+  conn.innerHTML = "<span class='dot'></span>IBKR " + (ibkr.connected ? "CONNECTED" : "DISCONNECTED");
+  $("stamp").textContent = state.timestamp || "Waiting for scanner";
+  if (state.scan_error) $("stamp").textContent += " (" + state.scan_error + ")";
+  SYMBOLS.forEach((symbol) => {
+    const row = (state.symbols && state.symbols[symbol]) || {};
+    const el = $("contract-" + symbol);
+    if (el) el.innerHTML = esc(symbol) + " <b>" + esc(contractLabel(row, symbol)) + "</b>";
+  });
+  const paper = state.paper || {};
+  const pnl = paper.daily_pnl;
+  const pnlBadge = $("pnlBadge");
+  pnlBadge.textContent = "DAILY PNL " + (pnl == null ? "—" : (Number(pnl) > 0 ? "+" : "") + Number(pnl).toFixed(2));
+  pnlBadge.className = "badge" + (pnl == null ? "" : Number(pnl) >= 0 ? " pnl-pos" : " pnl-neg");
+  const kill = $("killBadge");
+  if (paper.halted) {
+    kill.textContent = "KILL SWITCH ACTIVE";
+    kill.className = "badge halted";
+  } else {
+    kill.textContent = "LOSS GUARD OK";
+    kill.className = "badge up";
+  }
+  const qtyEl = $("orderQtyTop");
+  const qtyVal = state.settings && (state.settings.MAX_SHARES_PER_TRADE != null ? state.settings.MAX_SHARES_PER_TRADE : state.settings.order_qty);
+  if (qtyEl && qtyVal != null && document.activeElement !== qtyEl) qtyEl.value = qtyVal;
+  const on = !!state.auto_trade;
+  $("autoTop").checked = on;
+  $("auto").checked = on;
+  $("mode").textContent = "AUTO-TRADE " + (on ? "ON" : "OFF") + " · PAPER (" + (state.paper_port || 4002) + ")";
 }
 function rows(table, html) {
   table.querySelector("tbody").innerHTML = html || "<tr><td colspan='4'>—</td></tr>";
@@ -216,38 +529,47 @@ function fillForm(settings) {
   $("loss").value = settings.MAX_DAILY_LOSS;
   $("stop").value = settings.STOP_LOSS_PCT;
   $("take").value = settings.TAKE_PROFIT_PCT;
+  $("concurrent").value = settings.MAX_CONCURRENT_POSITIONS != null ? settings.MAX_CONCURRENT_POSITIONS : settings.max_concurrent_positions;
+  $("cdLoss").value = settings.COOLDOWN_LOSS_MINUTES != null ? settings.COOLDOWN_LOSS_MINUTES : settings.cooldown_loss_minutes;
+  $("cdWin").value = settings.COOLDOWN_WIN_MINUTES != null ? settings.COOLDOWN_WIN_MINUTES : settings.cooldown_win_minutes;
+  $("rthStart").value = settings.RTH_START_CT || settings.rth_start_ct || "08:45";
+  $("rthEnd").value = settings.RTH_END_CT || settings.rth_end_ct || "14:55";
+  $("webhook").value = settings.discord_webhook_url || settings.DISCORD_WEBHOOK_URL || "";
   $("auto").checked = !!settings.ENABLE_AUTO_TRADE;
 }
+function renderEod(eod) {
+  if (!eod || eodBusy) return;
+  const parts = [];
+  if (eod.last_sent_date) parts.push("Last EOD sent: " + eod.last_sent_date + ".");
+  else parts.push("No EOD sent yet today; the scanner posts automatically at 15:05 CT (16:05 ET).");
+  parts.push(eod.discord_configured ? "Discord webhook is configured." : "Discord webhook is NOT configured (set it in .env or below).");
+  const msg = $("eodMsg");
+  if (document.activeElement !== $("eodBtn") && document.activeElement !== $("eodTop")) msg.textContent = parts.join(" ");
+  if (eod.chart_url && eod.chart_url !== loadedEodUrl) {
+    loadedEodUrl = eod.chart_url;
+    const img = $("eodImg");
+    img.src = eod.chart_url + "?t=" + Date.now();
+    img.hidden = false;
+    const link = $("eodLink");
+    link.href = eod.chart_url;
+    link.hidden = false;
+  }
+}
 function render(state) {
-  const ibkr = state.ibkr || {};
-  $("conn").textContent = ibkr.connected ? "IBKR connected" : "IBKR disconnected";
-  $("conn").className = "badge " + (ibkr.connected ? "up" : "down");
-  $("stamp").textContent = state.timestamp || "Waiting for scanner";
-  if (state.scan_error) $("stamp").textContent += " (" + state.scan_error + ")";
-  const port = state.paper_port || 4002;
-  $("mode").textContent = "AUTO-TRADE: " + (state.auto_trade ? "ON" : "OFF") + " / PAPER (" + port + ")";
-  $("mode").className = "pill" + (state.auto_trade ? " on" : "");
+  lastState = state;
+  if (!selectorTouched) {
+    const held = SYMBOLS.find((symbol) => positionFor(state, symbol));
+    if (held) selected = held;
+  }
   fillForm(state.settings);
+  renderHeader(state);
+  renderEod(state.eod);
   const th = thresholds(state.settings);
-  $("cards").innerHTML = SYMBOLS.map((symbol) => {
-    const row = (state.symbols && state.symbols[symbol]) || { rsi: {}, price: {}, bar: {}, signal: "" };
-    const rsi = row.rsi || {};
-    const cells = ["1", "3", "5"].map((key) => {
-      const cls = tone(rsi[key], th);
-      return "<div class='tf " + cls + "'><span>" + key + "m</span><b>" + num(rsi[key]) + "</b></div>";
-    }).join("");
-    const last = (row.price || {})["1"];
-    const bar = (row.bar || {})["1"];
-    const when = bar && bar !== "—" ? " <span class='price-bar'>· " + esc(bar) + "</span>" : "";
-    const signal = row.signal ? "<p class='sig'>" + esc(row.signal) + "</p>" : "";
-    const chart = trendChart(row.trendline);
-    const entry = entryLabel(row.entry);
-    const matrix = confluenceMatrix(rsi, row.entry, th);
-    return "<article class='card " + cardTone(rsi, th) + "'><div class='sym'>" + symbol + "</div><p class='root'>CME " + ROOTS[symbol] + "</p><p class='price-label'>LIVE FUTURES PRICE</p><p class='futures-price'>" + num(last) + when + "</p><div class='tfs'>" + cells + "</div>" + matrix + entry + chart + signal + "</article>";
-  }).join("");
+  renderSelector(state, th);
+  renderDetail(state, th);
   const paper = state.paper || {};
   const pnl = paper.daily_pnl;
-  $("pnl").textContent = "Daily P&L " + (pnl == null ? "—" : (Number(pnl) > 0 ? "+" : "") + Number(pnl).toFixed(2)) + (paper.status ? " · " + paper.status : "");
+  $("pnl").textContent = "Daily P&L " + (pnl == null ? "—" : (Number(pnl) > 0 ? "+" : "") + Number(pnl).toFixed(2)) + (paper.status ? " · " + paper.status : "") + (paper.halted ? " · KILL SWITCH ACTIVE" : "");
   const positions = paper.positions || [];
   rows($("pos"), positions.map((row) => "<tr><td>" + esc(row.symbol) + "</td><td>" + num(row.qty) + "</td><td>" + num(row.avg_cost) + "</td></tr>").join(""));
   const fills = paper.fills || [];
@@ -266,6 +588,49 @@ async function tick() {
     $("stamp").textContent = "State unavailable";
   }
 }
+$("selector").addEventListener("click", (event) => {
+  const btn = event.target.closest("[data-symbol]");
+  if (!btn) return;
+  selected = btn.getAttribute("data-symbol");
+  selectorTouched = true;
+  if (lastState) render(lastState);
+});
+$("autoTop").addEventListener("change", async (event) => {
+  const on = event.target.checked;
+  try {
+    const response = await fetch("/api/settings", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ ENABLE_AUTO_TRADE: on })
+    });
+    const payload = await response.json().catch(() => ({}));
+    $("formMsg").textContent = response.ok
+      ? (on ? "Auto-trade ON. The scanner reloads this on the next cycle." : "Auto-trade OFF. The scanner reloads this on the next cycle.")
+      : (payload.detail || "Auto-trade toggle failed");
+  } catch (err) {
+    $("formMsg").textContent = "Auto-trade toggle failed";
+  }
+  tick();
+});
+$("orderQtyTop").addEventListener("change", async (event) => {
+  const qty = Number(event.target.value);
+  if (!Number.isInteger(qty) || qty < 1 || qty > 500) { tick(); return; }
+  try {
+    const response = await fetch("/api/settings", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ MAX_SHARES_PER_TRADE: qty, order_qty: qty })
+    });
+    const payload = await response.json().catch(() => ({}));
+    $("formMsg").textContent = response.ok
+      ? "Order quantity saved: " + qty + " contract(s)."
+      : (payload.detail || "Order quantity save failed");
+    if (response.ok) { $("shares").value = qty; formSet = true; }
+  } catch (err) {
+    $("formMsg").textContent = "Order quantity save failed";
+  }
+  tick();
+});
 $("form").addEventListener("submit", async (event) => {
   event.preventDefault();
   const body = {
@@ -275,6 +640,18 @@ $("form").addEventListener("submit", async (event) => {
     MAX_DAILY_LOSS: Number($("loss").value),
     STOP_LOSS_PCT: Number($("stop").value),
     TAKE_PROFIT_PCT: Number($("take").value),
+    MAX_CONCURRENT_POSITIONS: Number($("concurrent").value),
+    max_concurrent_positions: Number($("concurrent").value),
+    COOLDOWN_LOSS_MINUTES: Number($("cdLoss").value),
+    cooldown_loss_minutes: Number($("cdLoss").value),
+    COOLDOWN_WIN_MINUTES: Number($("cdWin").value),
+    cooldown_win_minutes: Number($("cdWin").value),
+    RTH_START_CT: $("rthStart").value,
+    rth_start_ct: $("rthStart").value,
+    RTH_END_CT: $("rthEnd").value,
+    rth_end_ct: $("rthEnd").value,
+    discord_webhook_url: $("webhook").value.trim(),
+    DISCORD_WEBHOOK_URL: $("webhook").value.trim(),
     ENABLE_AUTO_TRADE: $("auto").checked
   };
   const response = await fetch("/api/settings", {
@@ -288,12 +665,52 @@ $("form").addEventListener("submit", async (event) => {
     : (payload.detail || "Save failed");
   if (response.ok) tick();
 });
-$("flat").addEventListener("click", async () => {
+async function emergencyFlatten() {
   if (!confirm("Flatten paper positions on port 4002? The scanner sends this on its next cycle.")) return;
   const response = await fetch("/api/flatten", { method: "POST" });
   const payload = await response.json();
   $("formMsg").textContent = payload.message || "Flatten request failed";
-});
+}
+$("flat").addEventListener("click", emergencyFlatten);
+$("flatTop").addEventListener("click", emergencyFlatten);
+async function generateEod() {
+  if (eodBusy) return;
+  eodBusy = true;
+  const buttons = [$("eodBtn"), $("eodTop")].filter(Boolean);
+  buttons.forEach((btn) => { btn.disabled = true; });
+  $("eodMsg").textContent = "Generating today's EOD chart and sending it to Discord…";
+  try {
+    const response = await fetch("/api/eod/generate-send", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({})
+    });
+    const payload = await response.json().catch(() => ({}));
+    if (!response.ok) throw new Error(payload.detail || ("HTTP " + response.status));
+    const url = payload.chart_url || (payload.date ? "/reports/eod_" + payload.date + ".png" : null);
+    if (url) {
+      loadedEodUrl = url;
+      const img = $("eodImg");
+      img.src = url + "?t=" + Date.now();
+      img.hidden = false;
+      const link = $("eodLink");
+      link.href = url;
+      link.hidden = false;
+    }
+    const summary = payload.summary || {};
+    const sent = payload.posted ? "Posted to Discord" : (payload.reason || "Chart generated; not posted");
+    $("eodMsg").textContent = sent + ": Net PnL " + (summary.net_pnl == null ? "—" : Number(summary.net_pnl).toFixed(2))
+      + ", Win Rate " + (summary.win_rate == null ? "—" : Number(summary.win_rate).toFixed(1) + "%")
+      + ", Total Trades " + (summary.total_trades == null ? "—" : summary.total_trades) + ".";
+  } catch (err) {
+    $("eodMsg").textContent = "EOD generation failed: " + err.message;
+  } finally {
+    eodBusy = false;
+    buttons.forEach((btn) => { btn.disabled = false; });
+  }
+}
+$("eodBtn").addEventListener("click", generateEod);
+$("eodTop").addEventListener("click", generateEod);
 tick();
 setInterval(() => { if (!document.hidden) tick(); }, 3000);
 </script>

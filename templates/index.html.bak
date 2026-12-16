@@ -1,0 +1,250 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>HA-RSI</title>
+<style>
+:root{--bg:#f4f6f8;--card:#fff;--ink:#1c2430;--muted:#5c6b7a;--line:#e2e8ee;--ok:#087443;--bad:#b42318;--accent:#1f4e79}
+*{box-sizing:border-box}
+body{margin:0;font:14px/1.4 system-ui,sans-serif;background:var(--bg);color:var(--ink)}
+main,header{max-width:980px;margin:0 auto;padding:12px}
+.bar{display:flex;gap:8px;align-items:center;flex-wrap:wrap;background:var(--card);border:1px solid var(--line);border-radius:12px;padding:10px 12px}
+.badge,.pill{border-radius:999px;padding:3px 10px;font-size:12px;font-weight:700}
+.up{background:#e5f6ee;color:var(--ok)}
+.down{background:#fdecea;color:var(--bad)}
+.pill{margin-left:auto;background:#eef3f8;color:var(--accent)}
+.pill.on{background:#fff4e5;color:#9a6700}
+.muted{color:var(--muted);font-size:13px}
+.grid{display:grid;grid-template-columns:repeat(3,1fr);gap:10px;margin-top:12px}
+.card{background:var(--card);border:2px solid var(--line);border-radius:12px;padding:10px 12px}
+.card.ob{border-color:#e11d48}
+.card.os{border-color:#087443}
+.sym{font-weight:750}
+.tfs{display:flex;gap:6px;margin-top:8px}
+.tf{flex:1;background:#f7f9fb;border:1px solid transparent;border-radius:8px;padding:6px 2px;text-align:center}
+.tf b{display:block;font-size:16px}
+.tf span{color:var(--muted);font-size:11px}
+.tf.ob{border-color:#e11d48;background:#fff5f5;color:var(--bad)}
+.tf.os{border-color:#087443;background:#f3fbf7;color:var(--ok)}
+.px{margin:8px 0 0;color:var(--muted);font-size:12px}
+.sig{margin:4px 0 0;font-size:12px;font-weight:700}
+.trend{width:100%;height:64px;margin-top:6px;display:block}
+.trend .pxline{fill:none;stroke:#5c6b7a;stroke-width:1}
+.trend .tline{fill:none;stroke:#1f4e79;stroke-width:1.5}
+.trend circle{fill:#1f4e79}
+.trend circle.bounce{fill:#b42318}
+section{background:var(--card);border:1px solid var(--line);border-radius:12px;padding:12px;margin-top:12px}
+h2{margin:0 0 8px;font-size:15px}
+form{display:grid;grid-template-columns:repeat(3,1fr);gap:8px}
+label{font-size:12px;color:var(--muted);display:flex;flex-direction:column;gap:4px}
+.check{flex-direction:row;align-items:center;color:var(--ink);font-size:13px}
+input[type=number]{padding:6px 8px;border:1px solid var(--line);border-radius:8px;font:inherit;color:var(--ink)}
+.actions{grid-column:1/-1;display:flex;gap:8px}
+button{border:0;border-radius:8px;padding:8px 12px;font-weight:700;cursor:pointer}
+.save{background:var(--accent);color:#fff}
+.flat{background:var(--bad);color:#fff}
+.hint,.msg{color:var(--muted);font-size:12px;margin:8px 0 0}
+table{width:100%;border-collapse:collapse;font-size:12px}
+th,td{text-align:left;padding:4px 6px;border-bottom:1px solid var(--line);white-space:nowrap}
+td.wrap{white-space:normal}
+.pnl{font-weight:700;margin:0 0 8px}
+@media(max-width:800px){.grid,form{grid-template-columns:1fr 1fr}.pill{margin-left:0}}
+</style>
+</head>
+<body>
+<header>
+  <div class="bar">
+    <span id="conn" class="badge down">IBKR</span>
+    <span id="stamp" class="muted">Waiting for scanner</span>
+    <span id="mode" class="pill">AUTO-TRADE: OFF / PAPER (4002)</span>
+  </div>
+</header>
+<main>
+  <div id="cards" class="grid"></div>
+  <section>
+    <h2>Calibration &amp; safety</h2>
+    <form id="form">
+      <label>RSI oversold<input id="lo" type="number" min="1" max="49" step="0.5" required></label>
+      <label>RSI overbought<input id="hi" type="number" min="51" max="99" step="0.5" required></label>
+      <label>Max contracts<input id="shares" type="number" min="1" max="500" step="1" required></label>
+      <label>Daily max loss $<input id="loss" type="number" min="1" step="1" required></label>
+      <label>Stop %<input id="stop" type="number" min="0.01" max="20" step="0.01" required></label>
+      <label>Target %<input id="take" type="number" min="0.01" max="20" step="0.01" required></label>
+      <label class="check"><input id="auto" type="checkbox">Enable auto-trade</label>
+      <div class="actions">
+        <button class="save" type="submit">Save</button>
+        <button class="flat" id="flat" type="button">Emergency Flatten</button>
+      </div>
+    </form>
+    <p class="hint">Each card is a CME future shown under the equity name: SPY is ES, QQQ is NQ, and IWM is M2K. The price is the futures price. Auto-trade, when enabled, orders the front-month of that same CME contract on paper port 4002. Stop and target are a percent of the futures price. Card colors mark RSI at or beyond the saved thresholds.</p>
+    <p id="formMsg" class="msg"></p>
+  </section>
+  <section>
+    <h2>Paper trade log</h2>
+    <p id="pnl" class="pnl">Daily P&amp;L —</p>
+    <table id="pos"><thead><tr><th>Symbol</th><th>Qty</th><th>Avg</th></tr></thead><tbody></tbody></table>
+    <table id="fills"><thead><tr><th>Time</th><th>Event</th></tr></thead><tbody></tbody></table>
+  </section>
+  <section>
+    <h2>Recent alerts</h2>
+    <p id="active" class="msg"></p>
+    <table id="alerts"><thead><tr><th>Time</th><th>Signal</th><th>Side</th><th>Price</th></tr></thead><tbody></tbody></table>
+  </section>
+</main>
+<script>
+const $ = (id) => document.getElementById(id);
+const SYMBOLS = ["SPY", "QQQ", "IWM"];
+const ROOTS = { SPY: "ES", QQQ: "NQ", IWM: "M2K" };
+let formSet = false;
+
+function esc(value) {
+  return String(value == null ? "" : value).replace(/[&<>"]/g, (ch) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;" }[ch]));
+}
+function num(value) {
+  return value == null || value === "" || Number.isNaN(Number(value)) ? "—" : Number(value).toFixed(2);
+}
+function tone(value) {
+  if (value == null || Number.isNaN(Number(value))) return "";
+  if (Number(value) >= 70) return "ob";
+  if (Number(value) <= 30) return "os";
+  return "";
+}
+function cardTone(rsi) {
+  const values = ["1", "3", "5"].map((key) => rsi[key]).filter((value) => value != null);
+  const overbought = values.some((value) => Number(value) >= 70);
+  const oversold = values.some((value) => Number(value) <= 30);
+  if (overbought && !oversold) return "ob";
+  if (oversold && !overbought) return "os";
+  return "";
+}
+function trendChart(trend) {
+  if (!trend) return "";
+  if (trend.status === "cleared") return "<p class='px'>1m trendline cleared</p>";
+  if (trend.status !== "line" || !trend.anchor1 || !trend.anchor2 || trend.projected == null) return "<p class='px'>1m trendline waiting for a confirmed pivot</p>";
+  const bars = trend.bars || [];
+  if (bars.length < 2) return "<p class='px'>1m trendline waiting for a confirmed pivot</p>";
+  const epochs = bars.map((bar) => bar.epoch).concat([trend.anchor1.epoch, trend.anchor2.epoch]);
+  const prices = [trend.anchor1.price, trend.anchor2.price];
+  if (trend.projected != null) prices.push(trend.projected);
+  bars.forEach((bar) => prices.push(bar.low, bar.high));
+  const x0 = Math.min.apply(null, epochs);
+  const x1 = Math.max.apply(null, epochs);
+  let lo = Math.min.apply(null, prices);
+  let hi = Math.max.apply(null, prices);
+  if (lo === hi) { lo -= 1; hi += 1; }
+  const pad = (hi - lo) * 0.08;
+  lo -= pad;
+  hi += pad;
+  const width = 120;
+  const height = 56;
+  const span = Math.max(1, x1 - x0);
+  const xOf = (epoch) => ((epoch - x0) / span) * (width - 4) + 2;
+  const yOf = (price) => (1 - (price - lo) / (hi - lo)) * (height - 4) + 2;
+  const path = bars.map((bar, index) => (index ? "L" : "M") + xOf(bar.epoch).toFixed(1) + " " + yOf(bar.close).toFixed(1)).join("");
+  const line = "M" + xOf(trend.anchor1.epoch).toFixed(1) + " " + yOf(trend.anchor1.price).toFixed(1) + " L" + xOf(x1).toFixed(1) + " " + yOf(trend.projected).toFixed(1);
+  const marks = bars.filter((bar) => bar.bounce).map((bar) => {
+    const price = trend.direction === "SHORT" ? bar.high : bar.low;
+    return "<circle class='bounce' cx='" + xOf(bar.epoch).toFixed(1) + "' cy='" + yOf(price).toFixed(1) + "' r='2.4'/>";
+  }).join("");
+  const label = bars.some((bar) => bar.bounce) ? "<p class='sig'>TTF 1m trendline bounce</p>" : "";
+  return "<svg class='trend' viewBox='0 0 " + width + " " + height + "'><path class='pxline' d='" + path + "'/><path class='tline' d='" + line + "'/><circle cx='" + xOf(trend.anchor1.epoch).toFixed(1) + "' cy='" + yOf(trend.anchor1.price).toFixed(1) + "' r='2'/><circle cx='" + xOf(trend.anchor2.epoch).toFixed(1) + "' cy='" + yOf(trend.anchor2.price).toFixed(1) + "' r='2'/>" + marks + "</svg>" + label;
+}
+function entryLabel(entry) {
+  if (!entry || !entry.label) return "";
+  const cls = entry.state === "FIRED" || entry.state === "PARTIAL_FIRED" ? "sig" : "px";
+  return "<p class='" + cls + "'>" + esc(entry.label) + "</p>";
+}
+function rows(table, html) {
+  table.querySelector("tbody").innerHTML = html || "<tr><td colspan='4'>—</td></tr>";
+}
+function fillForm(settings) {
+  if (formSet || !settings) return;
+  formSet = true;
+  $("lo").value = settings.RSI_OVERSOLD;
+  $("hi").value = settings.RSI_OVERBOUGHT;
+  $("shares").value = settings.MAX_SHARES_PER_TRADE;
+  $("loss").value = settings.MAX_DAILY_LOSS;
+  $("stop").value = settings.STOP_LOSS_PCT;
+  $("take").value = settings.TAKE_PROFIT_PCT;
+  $("auto").checked = !!settings.ENABLE_AUTO_TRADE;
+}
+function render(state) {
+  const ibkr = state.ibkr || {};
+  $("conn").textContent = ibkr.connected ? "IBKR connected" : "IBKR disconnected";
+  $("conn").className = "badge " + (ibkr.connected ? "up" : "down");
+  $("stamp").textContent = state.timestamp || "Waiting for scanner";
+  if (state.scan_error) $("stamp").textContent += " (" + state.scan_error + ")";
+  const port = state.paper_port || 4002;
+  $("mode").textContent = "AUTO-TRADE: " + (state.auto_trade ? "ON" : "OFF") + " / PAPER (" + port + ")";
+  $("mode").className = "pill" + (state.auto_trade ? " on" : "");
+  fillForm(state.settings);
+  $("cards").innerHTML = SYMBOLS.map((symbol) => {
+    const row = (state.symbols && state.symbols[symbol]) || { rsi: {}, price: {}, bar: {}, signal: "" };
+    const rsi = row.rsi || {};
+    const cells = ["1", "3", "5"].map((key) => {
+      const cls = tone(rsi[key]);
+      return "<div class='tf " + cls + "'><span>" + key + "m</span><b>" + num(rsi[key]) + "</b></div>";
+    }).join("");
+    const last = (row.price || {})["1"];
+    const bar = (row.bar || {})["1"];
+    const when = bar && bar !== "—" ? " · " + esc(bar) : "";
+    const signal = row.signal ? "<p class='sig'>" + esc(row.signal) + "</p>" : "";
+    const chart = trendChart(row.trendline);
+    const entry = entryLabel(row.entry);
+    return "<article class='card " + cardTone(rsi) + "'><div class='sym'>" + symbol + "</div><p class='px'>CME " + ROOTS[symbol] + "</p><div class='tfs'>" + cells + "</div><p class='px'>Last " + num(last) + when + "</p>" + entry + chart + signal + "</article>";
+  }).join("");
+  const paper = state.paper || {};
+  const pnl = paper.daily_pnl;
+  $("pnl").textContent = "Daily P&L " + (pnl == null ? "—" : (Number(pnl) > 0 ? "+" : "") + Number(pnl).toFixed(2)) + (paper.status ? " · " + paper.status : "");
+  const positions = paper.positions || [];
+  rows($("pos"), positions.map((row) => "<tr><td>" + esc(row.symbol) + "</td><td>" + num(row.qty) + "</td><td>" + num(row.avg_cost) + "</td></tr>").join(""));
+  const fills = paper.fills || [];
+  rows($("fills"), fills.slice().reverse().map((row) => "<tr><td>" + esc(row.time) + "</td><td class='wrap'>" + esc(row.text) + "</td></tr>").join(""));
+  const active = state.active_alerts || [];
+  $("active").textContent = active.length ? "Active: " + active.map((row) => row.type).join(", ") : "";
+  const alerts = (state.recent_alerts || []).filter((row) => SYMBOLS.includes(row.symbol));
+  rows($("alerts"), alerts.slice().reverse().map((row) => "<tr><td>" + esc(row.time) + "</td><td>" + esc(row.type) + "</td><td>" + esc(row.direction) + "</td><td>" + num(row.price) + "</td></tr>").join(""));
+}
+async function tick() {
+  try {
+    const response = await fetch("/api/state", { cache: "no-store" });
+    if (!response.ok) throw new Error("HTTP " + response.status);
+    render(await response.json());
+  } catch (err) {
+    $("stamp").textContent = "State unavailable";
+  }
+}
+$("form").addEventListener("submit", async (event) => {
+  event.preventDefault();
+  const body = {
+    RSI_OVERSOLD: Number($("lo").value),
+    RSI_OVERBOUGHT: Number($("hi").value),
+    MAX_SHARES_PER_TRADE: Number($("shares").value),
+    MAX_DAILY_LOSS: Number($("loss").value),
+    STOP_LOSS_PCT: Number($("stop").value),
+    TAKE_PROFIT_PCT: Number($("take").value),
+    ENABLE_AUTO_TRADE: $("auto").checked
+  };
+  const response = await fetch("/api/settings", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(body)
+  });
+  const payload = await response.json();
+  $("formMsg").textContent = response.ok
+    ? "Saved. The scanner reloads this on the next cycle without reconnecting."
+    : (payload.detail || "Save failed");
+  if (response.ok) tick();
+});
+$("flat").addEventListener("click", async () => {
+  if (!confirm("Flatten paper positions on port 4002? The scanner sends this on its next cycle.")) return;
+  const response = await fetch("/api/flatten", { method: "POST" });
+  const payload = await response.json();
+  $("formMsg").textContent = payload.message || "Flatten request failed";
+});
+tick();
+setInterval(() => { if (!document.hidden) tick(); }, 3000);
+</script>
+</body>
+</html>

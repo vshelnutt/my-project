@@ -174,7 +174,7 @@ class DiscordAndStateTests(unittest.TestCase):
             }
         )
         self.assertIn("**SPY TTF OVERSOLD**", text)
-        self.assertIn("Ref 6012.5 CME ES", text)
+        self.assertIn("Ref 6012.5 CME MES", text)
 
     def test_router_episode_is_separate_from_another_router(self):
         alert = alerts_from_directions("SPY", ["LONG"], {1: _snap()})[0]

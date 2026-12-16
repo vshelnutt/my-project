@@ -8,7 +8,9 @@
       "macd": false,
       "bounce": false,
       "rearm_block": false,
-      "blocked_direction": null
+      "blocked_direction": null,
+      "extension_blocked": false,
+      "extension_reason": null
     },
     "QQQ": {
       "state": "IDLE",
@@ -18,7 +20,9 @@
       "macd": false,
       "bounce": false,
       "rearm_block": false,
-      "blocked_direction": null
+      "blocked_direction": null,
+      "extension_blocked": false,
+      "extension_reason": null
     },
     "IWM": {
       "state": "IDLE",
@@ -28,7 +32,9 @@
       "macd": false,
       "bounce": false,
       "rearm_block": false,
-      "blocked_direction": null
+      "blocked_direction": null,
+      "extension_blocked": false,
+      "extension_reason": null
     }
   }
 }
