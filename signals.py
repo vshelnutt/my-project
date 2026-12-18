@@ -21,7 +21,7 @@ from config import (
     TRADE_SYMBOLS,
 )
 from data_fetcher import ET, fetch_bars, fetch_summary, front_contract_labels
-from indicators import average_range, calculate_rsi_on_ha, detect_rsi_divergence, ema_last
+from indicators import average_range, calculate_rsi_on_ha, detect_rsi_divergence, ema_last, trend5_metrics
 from settings_store import coerce_settings, load_settings
 
 log = logging.getLogger("scanner.signals")
@@ -108,11 +108,26 @@ def evaluate_frame(df: pd.DataFrame | None, minutes: int, now=None) -> dict | No
     else:
         avg_range = None
 
+    # 5-minute trend-filter inputs (EMA20 slope + ATR14) are measured on
+    # COMPLETED 5m bars only: a still-forming last bar is dropped so it
+    # cannot leak into the slope the trader's SKIP_EMA_SLOPE guard uses.
+    trend5 = None
+    if minutes == 5 and "high" in df.columns and "low" in df.columns:
+        trend5 = trend5_metrics(
+            df["close"].tolist(),
+            df["high"].tolist(),
+            df["low"].tolist(),
+            drop_last=bool(forming),
+        )
+
     return {
         "rsi": float(value),
         "bar": df["date"].iloc[index],
         "close": float(close),
         "forming": forming,
+        "ema20_5m": None if trend5 is None else trend5["ema20"],
+        "ema20_slope_5m": None if trend5 is None else trend5["slope"],
+        "atr14_5m": None if trend5 is None else trend5["atr14"],
         "divergence": detect_rsi_divergence(view_df, view_rsi, DIVERGENCE_LOOKBACK),
         "bars": len(df),
         "ema9": ema_last(prefix["close"].tolist()),
@@ -179,6 +194,9 @@ def _alert(symbol: str, kind: str, timeframe, note: str, direction: str, data: d
         "reference_price": None if reading is None else round(reading["close"], 2),
         "bar_time": None if reading is None else reading["bar"],
         "ema50_1m": None if reading is None else reading.get("ema50"),
+        "ema20_5m": None if not data[symbol].get(5) else data[symbol][5].get("ema20_5m"),
+        "ema20_slope_5m": None if not data[symbol].get(5) else data[symbol][5].get("ema20_slope_5m"),
+        "atr14_5m": None if not data[symbol].get(5) else data[symbol][5].get("atr14_5m"),
     }
     payload.update(_rsi_fields(data, anchor_minutes if not isinstance(timeframe, int) else timeframe))
     return payload
@@ -278,6 +296,9 @@ def scan(now=None, settings: dict | None = None) -> tuple[list[dict], list[dict]
                 "ema9": {minutes: None if readings[minutes] is None else readings[minutes].get("ema9") for minutes in TIMEFRAMES},
                 "ema50": {minutes: None if readings[minutes] is None else readings[minutes].get("ema50") for minutes in TIMEFRAMES},
                 "ema50_1m": None if readings[1] is None else readings[1].get("ema50"),
+                "ema20_5m": None if readings[5] is None else readings[5].get("ema20_5m"),
+                "ema20_slope_5m": None if readings[5] is None else readings[5].get("ema20_slope_5m"),
+                "atr14_5m": None if readings[5] is None else readings[5].get("atr14_5m"),
                 "avg_range": {minutes: None if readings[minutes] is None else readings[minutes].get("avg_range") for minutes in TIMEFRAMES},
                 "trigger_range": {minutes: None if readings[minutes] is None else readings[minutes].get("trigger_range") for minutes in TIMEFRAMES},
                 "trigger_move": {minutes: None if readings[minutes] is None else readings[minutes].get("trigger_move") for minutes in TIMEFRAMES},

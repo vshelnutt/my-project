@@ -104,6 +104,23 @@ COOLDOWN_WIN_MINUTES = 5
 RTH_START_CT = "08:45"
 RTH_END_CT = "14:55"
 
+# --- Trend-protection filters (settings.json overrides these). ---
+# Opening-session blackout: no new entries in the first 20 minutes of the
+# RTH cash session, 08:30-08:50 CT. Indicators/buffers keep updating; only
+# order submission is blocked. An empty window in settings.json disables it.
+OPEN_BLACKOUT_START_CT = "08:30"
+OPEN_BLACKOUT_END_CT = "08:50"
+# Cross-symbol 2-strike directional lockout: after this many consecutive
+# losing closed trades in one direction (LONG or SHORT, counted across
+# MES+MNQ+M2K combined), that direction is locked for the rest of the
+# Chicago trading day. A win in that direction resets its counter (but
+# never unlocks a direction already locked); all strikes reset each day.
+DIRECTION_LOSS_STRIKE_LIMIT = 2
+# 5-minute EMA-slope filter: block SHORT when the 5m 20-EMA slope over the
+# last 3 completed bars exceeds this multiple of the 5m 14-ATR and price is
+# above the EMA20 (LONG mirrors below). Tunable for backtests.
+EMA_SLOPE_ATR_MULTIPLIER = 0.20
+
 # --- Paper trading. Disabled by default. ---
 # settings.json is the live switch. This constant is only the default.
 ENABLE_AUTO_TRADE = False

@@ -62,6 +62,152 @@ def average_range(highs, lows, lookback: int = 20) -> float | None:
     return sum(tail) / len(tail)
 
 
+def _finite_floats(values) -> list[float]:
+    cleaned = []
+    for value in values:
+        try:
+            cleaned.append(float(value))
+        except (TypeError, ValueError):
+            cleaned.append(float("nan"))
+    return cleaned
+
+
+def atr_series(highs, lows, closes, period: int = 14) -> list[float]:
+    """Wilder ATR aligned with the bars; NaN until the SMA seed.
+
+    True range uses the prior close: TR[0] = high-low, then
+    TR[i] = max(high-low, |high-prev_close|, |low-prev_close|). The seed
+    at index ``period - 1`` is the simple average of the first ``period``
+    true ranges; later bars smooth Wilder-style:
+    ATR[i] = (ATR[i-1] * (period - 1) + TR[i]) / period. A non-finite bar
+    anywhere in the seed window leaves every value NaN (mirrors
+    :func:`ema_series`), so callers fail open on unusable data.
+    """
+    high_list = _finite_floats(highs)
+    low_list = _finite_floats(lows)
+    close_list = _finite_floats(closes)
+    count = min(len(high_list), len(low_list), len(close_list))
+    out = [float("nan")] * count
+    if period < 1 or count < period:
+        return out
+    true_ranges = []
+    for i in range(count):
+        high, low = high_list[i], low_list[i]
+        if not (np.isfinite(high) and np.isfinite(low)):
+            true_ranges.append(float("nan"))
+        elif i == 0 or not np.isfinite(close_list[i - 1]):
+            true_ranges.append(high - low if np.isfinite(high - low) else float("nan"))
+        else:
+            prev_close = close_list[i - 1]
+            true_ranges.append(
+                max(
+                    high - low,
+                    abs(high - prev_close),
+                    abs(low - prev_close),
+                )
+            )
+    seed = true_ranges[:period]
+    if any(np.isnan(value) for value in seed):
+        return out
+    atr = sum(seed) / period
+    out[period - 1] = atr
+    for i in range(period, count):
+        if np.isnan(true_ranges[i]):
+            out[i] = float("nan")
+            continue
+        atr = (atr * (period - 1) + true_ranges[i]) / period
+        out[i] = atr
+    return out
+
+
+def atr_last(highs, lows, closes, period: int = 14) -> float | None:
+    """Last seeded ATR value, or None when there is not enough finite data."""
+    for value in reversed(atr_series(highs, lows, closes, period)):
+        if isinstance(value, float) and np.isfinite(value):
+            return float(value)
+    return None
+
+
+def ema_slope(closes, period: int = 20, lookback: int = 3) -> float | None:
+    """Per-bar EMA slope: (EMA[-1] - EMA[-1-lookback]) / lookback.
+
+    ``closes`` must already be restricted to the bars being measured
+    (completed bars only for the 5-minute trend filter). Returns None
+    when either endpoint is unseeded.
+    """
+    if lookback < 1:
+        lookback = 1
+    series = ema_series(closes, period)
+    if len(series) <= lookback:
+        return None
+    latest = series[-1]
+    earlier = series[-1 - lookback]
+    if not (np.isfinite(latest) and np.isfinite(earlier)):
+        return None
+    return (float(latest) - float(earlier)) / lookback
+
+
+def trend5_metrics(closes, highs, lows, *, drop_last: bool = False) -> dict | None:
+    """5-minute trend-filter inputs from completed bars, or None.
+
+    Computes the 20-period EMA (last completed value plus its slope over
+    the last 3 completed bars) and the 14-period Wilder ATR, all on the
+    completed series: pass ``drop_last=True`` when the final bar is still
+    forming so it never leaks into the slope or ATR. Returns None when
+    any input is unseeded, so callers fail open (allow the entry).
+    """
+    close_list = _finite_floats(closes)
+    high_list = _finite_floats(highs)
+    low_list = _finite_floats(lows)
+    if drop_last and close_list:
+        close_list = close_list[:-1]
+        high_list = high_list[:-1]
+        low_list = low_list[:-1]
+    ema20 = ema_last(close_list, period=20)
+    slope = ema_slope(close_list, period=20, lookback=3)
+    atr14 = atr_last(high_list, low_list, close_list, period=14)
+    if ema20 is None or slope is None or atr14 is None:
+        return None
+    return {"ema20": float(ema20), "slope": float(slope), "atr14": float(atr14)}
+
+
+def ema_slope_blocked(
+    direction,
+    price,
+    ema20,
+    slope,
+    atr14,
+    multiplier: float = 0.20,
+) -> bool:
+    """True when the 5m EMA-slope trend filter blocks ``direction``.
+
+    SHORT blocks when slope is strictly greater than
+    ``multiplier * atr14`` and price sits above the 5m EMA20; LONG
+    mirrors strictly below both thresholds. Missing or non-finite
+    inputs never block (fail open, like the extension guard).
+    """
+    if direction not in ("LONG", "SHORT"):
+        return False
+    try:
+        current = float(price)
+        ema_value = float(ema20)
+        slope_value = float(slope)
+        atr_value = float(atr14)
+        threshold = float(multiplier)
+    except (TypeError, ValueError):
+        return False
+    if not all(
+        np.isfinite(value)
+        for value in (current, ema_value, slope_value, atr_value, threshold)
+    ):
+        return False
+    if atr_value <= 0 or threshold < 0:
+        return False
+    if direction == "SHORT":
+        return slope_value > threshold * atr_value and current > ema_value
+    return slope_value < -(threshold * atr_value) and current < ema_value
+
+
 def calculate_heikin_ashi(df: pd.DataFrame) -> pd.DataFrame | None:
     """Heikin Ashi on the native bars.
 

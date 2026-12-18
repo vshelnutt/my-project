@@ -18,6 +18,7 @@ from zoneinfo import ZoneInfo
 from config import (
     COOLDOWN_LOSS_MINUTES,
     COOLDOWN_WIN_MINUTES,
+    EMA_SLOPE_ATR_MULTIPLIER,
     ENABLE_AUTO_TRADE,
     IB_DATA_PORT,
     IB_HOST,
@@ -25,6 +26,8 @@ from config import (
     MAX_CONCURRENT_POSITIONS,
     MAX_DAILY_LOSS,
     MAX_SHARES_PER_TRADE,
+    OPEN_BLACKOUT_END_CT,
+    OPEN_BLACKOUT_START_CT,
     RSI_OVERBOUGHT,
     REQUIRED_ORDER_QTY,
     RSI_OVERSOLD,
@@ -59,6 +62,9 @@ DEFAULTS = {
     "COOLDOWN_WIN_MINUTES": float(COOLDOWN_WIN_MINUTES),
     "RTH_START_CT": RTH_START_CT,
     "RTH_END_CT": RTH_END_CT,
+    "OPEN_BLACKOUT_START_CT": OPEN_BLACKOUT_START_CT,
+    "OPEN_BLACKOUT_END_CT": OPEN_BLACKOUT_END_CT,
+    "EMA_SLOPE_ATR_MULTIPLIER": float(EMA_SLOPE_ATR_MULTIPLIER),
     "DISCORD_WEBHOOK_URL": "",
 }
 
@@ -74,6 +80,13 @@ _ALIASES = {
     "COOLDOWN_WIN_MINUTES": ("cooldown_win_minutes", "cooldown_after_win_minutes"),
     "RTH_START_CT": ("rth_start_ct", "entry_window_start", "rth_entry_start"),
     "RTH_END_CT": ("rth_end_ct", "entry_window_end", "rth_entry_end"),
+    "OPEN_BLACKOUT_START_CT": ("open_blackout_start_ct", "blackout_start_ct"),
+    "OPEN_BLACKOUT_END_CT": ("open_blackout_end_ct", "blackout_end_ct"),
+    "EMA_SLOPE_ATR_MULTIPLIER": (
+        "ema_slope_atr_multiplier",
+        "ema_slope_multiplier",
+        "slope_atr_multiplier",
+    ),
     "DISCORD_WEBHOOK_URL": ("discord_webhook_url", "discord_webhook"),
 }
 _HHMM_RE = re.compile(r"^([01]\d|2[0-3]):[0-5]\d$")
@@ -264,6 +277,39 @@ def interpret_settings(raw: dict | None, *, strict: bool) -> dict:
             raise ValueError("RTH_START_CT must be before RTH_END_CT")
         rth_start, rth_end = DEFAULTS["RTH_START_CT"], DEFAULTS["RTH_END_CT"]
 
+    # Opening-session blackout (first 20 minutes of RTH by default). An
+    # empty bound disables the filter, mirroring the RTH window.
+    raw_blackout_start, _ = _pick(source, "OPEN_BLACKOUT_START_CT", *_ALIASES["OPEN_BLACKOUT_START_CT"])
+    raw_blackout_end, _ = _pick(source, "OPEN_BLACKOUT_END_CT", *_ALIASES["OPEN_BLACKOUT_END_CT"])
+    blackout_start = _hhmm_value(
+        raw_blackout_start, DEFAULTS["OPEN_BLACKOUT_START_CT"], strict, "OPEN_BLACKOUT_START_CT"
+    )
+    blackout_end = _hhmm_value(
+        raw_blackout_end, DEFAULTS["OPEN_BLACKOUT_END_CT"], strict, "OPEN_BLACKOUT_END_CT"
+    )
+    blackout_start_min = hhmm_minutes(blackout_start)
+    blackout_end_min = hhmm_minutes(blackout_end)
+    if (
+        blackout_start_min is not None
+        and blackout_end_min is not None
+        and blackout_start_min >= blackout_end_min
+    ):
+        if strict:
+            raise ValueError("OPEN_BLACKOUT_START_CT must be before OPEN_BLACKOUT_END_CT")
+        blackout_start = DEFAULTS["OPEN_BLACKOUT_START_CT"]
+        blackout_end = DEFAULTS["OPEN_BLACKOUT_END_CT"]
+
+    raw_slope_mult, slope_mult_present = _pick(
+        source, "EMA_SLOPE_ATR_MULTIPLIER", *_ALIASES["EMA_SLOPE_ATR_MULTIPLIER"]
+    )
+    slope_multiplier = (
+        _validated_number(
+            raw_slope_mult, 0, 5, DEFAULTS["EMA_SLOPE_ATR_MULTIPLIER"], strict, "EMA_SLOPE_ATR_MULTIPLIER"
+        )
+        if slope_mult_present
+        else _fail(strict, "EMA_SLOPE_ATR_MULTIPLIER is required", DEFAULTS["EMA_SLOPE_ATR_MULTIPLIER"])
+    )
+
     def _pct_setting(canonical: str) -> float:
         raw_value, present = _pick(source, canonical, *_ALIASES[canonical])
         if not present:
@@ -293,6 +339,9 @@ def interpret_settings(raw: dict | None, *, strict: bool) -> dict:
         "COOLDOWN_WIN_MINUTES": cooldown_win,
         "RTH_START_CT": rth_start,
         "RTH_END_CT": rth_end,
+        "OPEN_BLACKOUT_START_CT": blackout_start,
+        "OPEN_BLACKOUT_END_CT": blackout_end,
+        "EMA_SLOPE_ATR_MULTIPLIER": round(float(slope_multiplier), 4),
         "DISCORD_WEBHOOK_URL": webhook,
     }
     for canonical, aliases in _ALIASES.items():
@@ -338,6 +387,9 @@ _CANONICAL_KEYS = {
     "COOLDOWN_WIN_MINUTES",
     "RTH_START_CT",
     "RTH_END_CT",
+    "OPEN_BLACKOUT_START_CT",
+    "OPEN_BLACKOUT_END_CT",
+    "EMA_SLOPE_ATR_MULTIPLIER",
     "DISCORD_WEBHOOK_URL",
 }
 
@@ -415,6 +467,9 @@ def assemble_state(
             "ema9": row.get("ema9"),
             "ema50": row.get("ema50"),
             "ema50_1m": row.get("ema50_1m"),
+            "ema20_5m": row.get("ema20_5m"),
+            "ema20_slope_5m": row.get("ema20_slope_5m"),
+            "atr14_5m": row.get("atr14_5m"),
             "avg_range": row.get("avg_range"),
             "trigger_range": row.get("trigger_range"),
             "trigger_move": row.get("trigger_move"),

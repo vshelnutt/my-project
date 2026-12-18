@@ -61,6 +61,16 @@ class SettingsTests(unittest.TestCase):
                 "rth_end_ct",
                 "entry_window_end",
                 "rth_entry_end",
+                "OPEN_BLACKOUT_START_CT",
+                "open_blackout_start_ct",
+                "blackout_start_ct",
+                "OPEN_BLACKOUT_END_CT",
+                "open_blackout_end_ct",
+                "blackout_end_ct",
+                "EMA_SLOPE_ATR_MULTIPLIER",
+                "ema_slope_atr_multiplier",
+                "ema_slope_multiplier",
+                "slope_atr_multiplier",
                 "DISCORD_WEBHOOK_URL",
                 "discord_webhook_url",
                 "discord_webhook",
@@ -83,6 +93,12 @@ class SettingsTests(unittest.TestCase):
         self.assertEqual(loaded["COOLDOWN_WIN_MINUTES"], 5)
         self.assertEqual(loaded["RTH_START_CT"], "08:45")
         self.assertEqual(loaded["RTH_END_CT"], "14:55")
+        self.assertEqual(loaded["OPEN_BLACKOUT_START_CT"], "08:30")
+        self.assertEqual(loaded["OPEN_BLACKOUT_END_CT"], "08:50")
+        self.assertEqual(loaded["open_blackout_start_ct"], "08:30")
+        self.assertEqual(loaded["EMA_SLOPE_ATR_MULTIPLIER"], 0.2)
+        self.assertEqual(loaded["ema_slope_atr_multiplier"], 0.2)
+        self.assertEqual(loaded["slope_atr_multiplier"], 0.2)
         self.assertEqual(loaded["discord_webhook_url"], "")
         self.assertTrue(self.path.is_file())
 

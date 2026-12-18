@@ -799,12 +799,15 @@ class TraderGuardsIntegrationTests(unittest.TestCase):
         }
 
     def test_consider_blocks_opening_spike_window(self):
+        # 08:30 CT is inside the opening blackout (08:30-08:50), which is
+        # checked before the RTH window, so the reason is the blackout
+        # token rather than the generic outside-window text.
         with tempfile.TemporaryDirectory() as tmp:
             trader = self._trader(tmp)
             spike = datetime(2026, 12, 14, 8, 30, tzinfo=CT)  # noisy open flush
             line = trader._consider("SPY", "BUY", self._alert_at(spike), spike, 0.0)
             self.assertIsNotNone(line)
-            self.assertIn("outside RTH entry window", line)
+            self.assertIn("SKIP_OPEN_BLACKOUT", line)
 
     def test_consider_blocks_during_loss_cooldown(self):
         with tempfile.TemporaryDirectory() as tmp:

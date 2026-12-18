@@ -30,5 +30,15 @@
   "entry_window_end": "14:55",
   "rth_entry_end": "14:55",
   "discord_webhook_url": "",
-  "discord_webhook": ""
+  "discord_webhook": "",
+  "OPEN_BLACKOUT_START_CT": "08:30",
+  "OPEN_BLACKOUT_END_CT": "08:50",
+  "EMA_SLOPE_ATR_MULTIPLIER": 0.2,
+  "open_blackout_start_ct": "08:30",
+  "blackout_start_ct": "08:30",
+  "open_blackout_end_ct": "08:50",
+  "blackout_end_ct": "08:50",
+  "ema_slope_atr_multiplier": 0.2,
+  "ema_slope_multiplier": 0.2,
+  "slope_atr_multiplier": 0.2
 }

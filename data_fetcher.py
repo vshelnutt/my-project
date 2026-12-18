@@ -922,6 +922,40 @@ def one_minute_ema50(symbol_key: str, frame: pd.DataFrame | None = None) -> floa
     return ema_last(closes, period=50)
 
 
+def _bar_is_forming(timestamp, minutes: int) -> bool:
+    """True when the wall clock is still inside the bar opening at ``timestamp``."""
+    opened = pd.Timestamp(timestamp)
+    if opened.tzinfo is None:
+        opened = opened.tz_localize("UTC")
+    else:
+        opened = opened.tz_convert("UTC")
+    return pd.Timestamp.now(tz="UTC") < opened + pd.Timedelta(minutes=minutes)
+
+
+def five_minute_trend(symbol_key: str, frame: pd.DataFrame | None = None) -> dict | None:
+    """5m EMA20/slope/ATR14 trend-filter inputs for ``symbol_key``, or None.
+
+    The trader's SKIP_EMA_SLOPE fallback reads this off the same resampled
+    5-minute frame the scanner uses (``fetch_bars(symbol, 5)`` aggregates
+    the 1-minute trades into clock-aligned 5-minute buckets); a still
+    forming final bar is dropped so the slope covers completed bars only.
+    Returns None with insufficient history, so the filter fails open.
+    """
+    if frame is None:
+        frame = fetch_bars(symbol_key, 5)
+    if frame is None or frame.empty or not {"close", "high", "low"}.issubset(frame.columns):
+        return None
+    from indicators import trend5_metrics
+
+    forming = "date" in frame.columns and _bar_is_forming(frame["date"].iloc[-1], 5)
+    return trend5_metrics(
+        frame["close"].tolist(),
+        frame["high"].tolist(),
+        frame["low"].tolist(),
+        drop_last=bool(forming),
+    )
+
+
 def front_contract_labels() -> dict[str, str]:
     """Equity label -> resolved front-month ``localSymbol`` (e.g. SPY -> MESZ6).
 

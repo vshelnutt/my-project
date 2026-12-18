@@ -58,6 +58,19 @@ The per-symbol post-exit cooldown starts only when the final contract has
 closed and the live position is verified at 0. Within one scan cycle the
 single best-signal arbitrator still submits only the strongest qualifying
 signal; other symbols may enter on later cycles while a trade is open.
+
+Three trend-protection filters sit alongside the cooldown in the entry
+guardrails, each with its own SKIP_* log token: no new entries during the
+opening blackout (default 08:30-08:50 CT, SKIP_OPEN_BLACKOUT; indicators
+keep updating), a cross-symbol 2-strike directional lockout derived from
+the journal (SKIP_2STRIKE_LOCKOUT; two consecutive losing closes in one
+direction across MES/MNQ/M2K lock that direction for the Chicago day, a
+win resets the counter, all strikes reset each day), and a 5-minute
+EMA-slope filter (SKIP_EMA_SLOPE; SHORT blocked when the completed-bar
+5m 20-EMA slope over 3 bars exceeds EMA_SLOPE_ATR_MULTIPLIER x 5m ATR14
+with price above the EMA20, LONG mirrored). Missing trend data fails
+open. The strike count is derived from journal CLOSED trades on demand,
+so it survives restarts with no extra state file.
 """
 
 from __future__ import annotations
@@ -77,6 +90,8 @@ from config import (
     ALLOW_LIVE_ORDERS,
     CME_EXCHANGE,
     CONFLUENCE_MIN_SCORE,
+    DIRECTION_LOSS_STRIKE_LIMIT,
+    EMA_SLOPE_ATR_MULTIPLIER,
     ENTRY_OFFSET_DOLLARS,
     ENTRY_OFFSET_TICKS,
     FLATTEN_OFFSET_DOLLARS,
@@ -90,6 +105,8 @@ from config import (
     MAX_OPEN_POSITIONS_PER_SYMBOL,
     MAX_SHARES_PER_TRADE,
     MAX_SIGNAL_AGE_SECONDS,
+    OPEN_BLACKOUT_END_CT,
+    OPEN_BLACKOUT_START_CT,
     ORDER_COOLDOWN_SECONDS,
     ORDER_REF,
     REQUIRED_ORDER_QTY,
@@ -105,7 +122,7 @@ from config import (
 )
 from data_fetcher import ET, contract_label, resolve_front_contract
 from ib_loop import ensure_event_loop
-from indicators import ema_last
+from indicators import ema_last, ema_slope_blocked
 from settings_store import ROOT, coerce_settings, hhmm_minutes, load_settings
 
 log = logging.getLogger("scanner.trader")
@@ -577,8 +594,18 @@ def guardrail_decision(
     exit_cooldown_active: bool = False,
     exit_cooldown_kind: str | None = None,
     flat_block_reason: str | None = None,
+    open_blackout_reason: str | None = None,
+    strike_lockout_reason: str | None = None,
+    ema_slope_reason: str | None = None,
 ) -> tuple[bool, str]:
-    """Deterministic allow/deny. The reason is stable and safe to log."""
+    """Deterministic allow/deny. The reason is stable and safe to log.
+
+    The three trend-protection reasons (opening blackout, cross-symbol
+    2-strike directional lockout, 5m EMA slope) are precomputed by the
+    caller and carried verbatim so the SKIP_* tokens land in the log
+    exactly as built. The blackout check runs before the RTH window so
+    the whole 08:30-08:50 CT opening flush reports SKIP_OPEN_BLACKOUT.
+    """
     if symbol not in TRADE_SYMBOLS:
         return False, "symbol is not tradable"
     if side not in {"BUY", "SELL"}:
@@ -589,6 +616,8 @@ def guardrail_decision(
         return False, "daily loss halt is active"
     if not fresh:
         return False, "quote is stale"
+    if open_blackout_reason:
+        return False, open_blackout_reason
     if not rth_open:
         return False, "outside RTH entry window"
     if exit_cooldown_active:
@@ -596,6 +625,10 @@ def guardrail_decision(
         return False, f"cooldown active after {kind}"
     if flat_block_reason:
         return False, flat_block_reason
+    if strike_lockout_reason:
+        return False, strike_lockout_reason
+    if ema_slope_reason:
+        return False, ema_slope_reason
     if max_concurrent_positions is not None and int(concurrent_positions) >= int(max_concurrent_positions):
         return False, "max concurrent positions reached"
     if not order_qty_ok(quantity):
@@ -682,6 +715,168 @@ def in_entry_window(now: datetime, start: str | None = "08:45", end: str | None 
 is_in_rth_window = in_entry_window
 within_entry_window = in_entry_window
 entry_window_open = in_entry_window
+
+
+def in_open_blackout(
+    now: datetime,
+    start: str | None = OPEN_BLACKOUT_START_CT,
+    end: str | None = OPEN_BLACKOUT_END_CT,
+    tz=None,
+) -> bool:
+    """True inside the opening-session blackout (default 08:30-08:50 CT).
+
+    Half-open at minute granularity: 08:30 is blacked out, 08:50 is
+    tradable again. An empty or invalid bound (or start >= end) disables
+    the filter. Only order submission is blocked; indicators keep
+    updating so the bot is ready the moment the window ends.
+    """
+    zone = tz or CT
+    start_min = hhmm_minutes(start) if start else None
+    end_min = hhmm_minutes(end) if end else None
+    if start_min is None or end_min is None or start_min >= end_min:
+        return False
+    current = now.astimezone(zone) if now.tzinfo else now.replace(tzinfo=zone)
+    minute = current.hour * 60 + current.minute
+    return start_min <= minute < end_min
+
+
+def open_blackout_reason(
+    now: datetime,
+    start: str | None = OPEN_BLACKOUT_START_CT,
+    end: str | None = OPEN_BLACKOUT_END_CT,
+) -> str | None:
+    """SKIP_OPEN_BLACKOUT reason text, or None outside the blackout."""
+    if not in_open_blackout(now, start, end):
+        return None
+    current = now.astimezone(CT) if now.tzinfo else now.replace(tzinfo=CT)
+    return (
+        f"SKIP_OPEN_BLACKOUT: entries blocked {start}-{end} CT "
+        f"(now {current:%H:%M} CT)"
+    )
+
+
+def _trade_ct_date(trade: dict):
+    """Chicago date a journal trade closed on, or None when unknown."""
+    raw = trade.get("closed_at")
+    if not raw:
+        return None
+    try:
+        closed = datetime.fromisoformat(str(raw))
+    except ValueError:
+        return None
+    if closed.tzinfo is None:
+        return closed.replace(tzinfo=CT).date()
+    return closed.astimezone(CT).date()
+
+
+def directional_strike_state(
+    trades,
+    day=None,
+    *,
+    now: datetime | None = None,
+    strike_limit: int = DIRECTION_LOSS_STRIKE_LIMIT,
+) -> dict:
+    """Per-direction consecutive-loss strikes from closed journal trades.
+
+    Counts across the whole MES/MNQ/M2K basket combined (symbol is
+    ignored): a losing close (total pnl < 0) adds a strike to its
+    direction, a win/scratch close (pnl >= 0, matching
+    :func:`classify_exit`) resets that direction's counter. Reaching
+    ``strike_limit`` consecutive losses locks the direction for the rest
+    of the Chicago day; a later win resets the counter but never unlocks
+    it. Only trades closed on ``day`` (default: today's CT date) count,
+    so every lockout resets at the next session automatically. Derived
+    from the journal on demand, which makes it restart-safe.
+    """
+    target_day = day
+    if target_day is None:
+        current = now or datetime.now(CT)
+        target_day = (
+            current.replace(tzinfo=CT).date()
+            if current.tzinfo is None
+            else current.astimezone(CT).date()
+        )
+    state = {
+        "LONG": {"consecutive_losses": 0, "locked": False},
+        "SHORT": {"consecutive_losses": 0, "locked": False},
+    }
+    closed_trades = []
+    for trade in trades or []:
+        if not isinstance(trade, dict) or trade.get("status") != "CLOSED":
+            continue
+        if _trade_ct_date(trade) != target_day:
+            continue
+        direction = str(trade.get("direction") or "").upper()
+        if direction not in state:
+            side = str(trade.get("side") or "").upper()
+            direction = "LONG" if side == "BUY" else "SHORT" if side == "SELL" else ""
+        if direction not in state:
+            continue
+        try:
+            closed_key = str(trade.get("closed_at") or "")
+            pnl = float(trade.get("pnl") or 0)
+        except (TypeError, ValueError):
+            continue
+        if not math.isfinite(pnl):
+            continue
+        closed_trades.append((closed_key, direction, pnl))
+    closed_trades.sort(key=lambda item: item[0])
+    limit = max(1, int(strike_limit))
+    for _closed_key, direction, pnl in closed_trades:
+        row = state[direction]
+        if pnl < 0:
+            row["consecutive_losses"] += 1
+            if row["consecutive_losses"] >= limit:
+                row["locked"] = True
+        else:
+            row["consecutive_losses"] = 0
+    return state
+
+
+def strike_lockout_reason(state: dict | None, direction: str | None) -> str | None:
+    """SKIP_2STRIKE_LOCKOUT reason text, or None when direction is free."""
+    if direction not in ("LONG", "SHORT") or not isinstance(state, dict):
+        return None
+    row = state.get(direction) or {}
+    if not row.get("locked"):
+        return None
+    losses = int(row.get("consecutive_losses") or 0)
+    return (
+        f"SKIP_2STRIKE_LOCKOUT: {direction} locked for today after "
+        f"{losses} consecutive losses across MES/MNQ/M2K"
+    )
+
+
+def trend_slope_reason(direction, price, metrics: dict | None, multiplier: float) -> str | None:
+    """SKIP_EMA_SLOPE reason text, or None when the trend filter allows.
+
+    ``metrics`` carries the completed-bar 5m ``ema20``/``slope``/``atr14``
+    values. Missing metrics fail open (None), exactly like the extension
+    guard's missing-input rule.
+    """
+    if direction not in ("LONG", "SHORT") or not isinstance(metrics, dict):
+        return None
+    ema20 = metrics.get("ema20")
+    slope = metrics.get("slope")
+    atr14 = metrics.get("atr14")
+    if not ema_slope_blocked(direction, price, ema20, slope, atr14, multiplier):
+        return None
+    try:
+        mult = float(multiplier)
+        threshold = mult * float(atr14)
+    except (TypeError, ValueError):
+        return None
+    if direction == "SHORT":
+        return (
+            f"SKIP_EMA_SLOPE: SHORT blocked, 5m EMA20 slope {float(slope):.4f} "
+            f"> {mult:.2f}xATR14 {float(atr14):.4f} (thr {threshold:.4f}) "
+            f"and price {float(price):.2f} above EMA20 {float(ema20):.2f}"
+        )
+    return (
+        f"SKIP_EMA_SLOPE: LONG blocked, 5m EMA20 slope {float(slope):.4f} "
+        f"< -{mult:.2f}xATR14 {float(atr14):.4f} (thr {-threshold:.4f}) "
+        f"and price {float(price):.2f} below EMA20 {float(ema20):.2f}"
+    )
 
 
 def classify_exit(pnl: float | None) -> str:
@@ -927,6 +1122,10 @@ class PaperTrader:
         self._cooldown_win_minutes = 5.0
         self._rth_start = "08:45"
         self._rth_end = "14:55"
+        # Trend-protection settings (refreshed from settings.json each cycle).
+        self._open_blackout_start = OPEN_BLACKOUT_START_CT
+        self._open_blackout_end = OPEN_BLACKOUT_END_CT
+        self._ema_slope_multiplier = float(EMA_SLOPE_ATR_MULTIPLIER)
         self._journal_path = Path(journal_path) if journal_path is not None else TRADE_JOURNAL_PATH
         self._cooldown_path = Path(cooldown_path) if cooldown_path is not None else COOLDOWN_STATE_PATH
         self._trades: list[dict] = _read_json_list(self._journal_path)
@@ -947,6 +1146,15 @@ class PaperTrader:
         # watchdog for open symbols with no fresh alert this cycle.
         self._price_hints: dict[str, float] = {}
         self.ema50_provider = None
+        # 5m trend hints keyed by equity label (fed by main.py from the
+        # scan rows and by process() from alerts): completed-bar EMA20,
+        # its 3-bar slope, and ATR14 for the SKIP_EMA_SLOPE guard.
+        # ``trend5_provider`` (callable(symbol) -> dict|None, or a dict)
+        # is authoritative when set, for tests/embedders; with neither,
+        # _live_trend5 reads the shared data feed only when already
+        # connected (never opens a socket), else the filter fails open.
+        self._trend5_hints: dict[str, dict] = {}
+        self.trend5_provider = None
 
     def process(self, alerts: list[dict], now: datetime | None = None, settings: dict | None = None) -> list[str]:
         """Apply guardrails and, when enabled, submit brackets. Returns log lines.
@@ -994,6 +1202,20 @@ class PaperTrader:
         self._cooldown_win_minutes = float(active.get("COOLDOWN_WIN_MINUTES", 5))
         self._rth_start = str(active.get("RTH_START_CT", "08:45") or "")
         self._rth_end = str(active.get("RTH_END_CT", "14:55") or "")
+        self._open_blackout_start = str(
+            active.get("OPEN_BLACKOUT_START_CT", OPEN_BLACKOUT_START_CT) or ""
+        )
+        self._open_blackout_end = str(
+            active.get("OPEN_BLACKOUT_END_CT", OPEN_BLACKOUT_END_CT) or ""
+        )
+        try:
+            self._ema_slope_multiplier = float(
+                active.get("EMA_SLOPE_ATR_MULTIPLIER", EMA_SLOPE_ATR_MULTIPLIER)
+            )
+        except (TypeError, ValueError):
+            self._ema_slope_multiplier = float(EMA_SLOPE_ATR_MULTIPLIER)
+        if not math.isfinite(self._ema_slope_multiplier) or self._ema_slope_multiplier < 0:
+            self._ema_slope_multiplier = float(EMA_SLOPE_ATR_MULTIPLIER)
 
         current = now or datetime.now(ET)
         self._roll_halt_day(current)
@@ -1063,6 +1285,23 @@ class PaperTrader:
                 ema_value = None
             if ema_value is not None and ema_value > 0:
                 self._ema50_hints[str(alert["symbol"])] = ema_value
+        # Alert-carried 5m trend values refresh the SKIP_EMA_SLOPE hints
+        # (main.py also seeds hints from the scan rows each cycle).
+        for alert in alerts:
+            if not isinstance(alert, dict) or not alert.get("symbol"):
+                continue
+            try:
+                trend_hint = {
+                    "ema20": float(alert.get("ema20_5m")),
+                    "slope": float(alert.get("ema20_slope_5m")),
+                    "atr14": float(alert.get("atr14_5m")),
+                }
+            except (TypeError, ValueError):
+                continue
+            if all(math.isfinite(value) for value in trend_hint.values()):
+                if not hasattr(self, "_trend5_hints") or self._trend5_hints is None:
+                    self._trend5_hints = {}
+                self._trend5_hints[str(alert["symbol"])] = trend_hint
         actions.extend(self._manage_scaled_exits(current, price_hints=price_hints))
         # Start any deferred post-exit cooldown whose trade is now verified
         # flat at IBKR (e.g. a flatten that filled between cycles).
@@ -1176,6 +1415,15 @@ class PaperTrader:
             "status": status,
             "cooldowns": cooldowns,
             "max_concurrent_positions": self._max_concurrent,
+            "directional_strikes": directional_strike_state(self._trades),
+            "open_blackout_active": in_open_blackout(
+                datetime.now(CT),
+                getattr(self, "_open_blackout_start", OPEN_BLACKOUT_START_CT),
+                getattr(self, "_open_blackout_end", OPEN_BLACKOUT_END_CT),
+            ),
+            "ema_slope_atr_multiplier": getattr(
+                self, "_ema_slope_multiplier", float(EMA_SLOPE_ATR_MULTIPLIER)
+            ),
         }
 
     def _active_positions_snapshot(self, live_positions: list[dict] | None = None) -> dict:
@@ -2177,6 +2425,27 @@ class PaperTrader:
         except AttributeError:
             score = None
         exit_remaining = self.cooldown_remaining_seconds(symbol, now)
+        # Trend-protection filters (each carries its own SKIP_* token):
+        # opening blackout, cross-symbol 2-strike directional lockout
+        # derived from today's closed journal trades, and the completed-
+        # bar 5m EMA-slope guard against the alert's reference price.
+        direction = "LONG" if side == "BUY" else "SHORT"
+        blackout_reason = open_blackout_reason(
+            now,
+            getattr(self, "_open_blackout_start", OPEN_BLACKOUT_START_CT),
+            getattr(self, "_open_blackout_end", OPEN_BLACKOUT_END_CT),
+        )
+        strike_reason = strike_lockout_reason(
+            directional_strike_state(self._trades, now=now), direction
+        )
+        slope_reason = None
+        if reference:
+            slope_reason = trend_slope_reason(
+                direction,
+                float(reference),
+                self._live_trend5(symbol),
+                getattr(self, "_ema_slope_multiplier", float(EMA_SLOPE_ATR_MULTIPLIER)),
+            )
         allowed, reason = guardrail_decision(
             symbol=symbol,
             side=side,
@@ -2199,6 +2468,9 @@ class PaperTrader:
             exit_cooldown_active=exit_remaining > 0,
             exit_cooldown_kind=self.cooldown_kind(symbol),
             flat_block_reason=flat_block,
+            open_blackout_reason=blackout_reason,
+            strike_lockout_reason=strike_reason,
+            ema_slope_reason=slope_reason,
         )
         if not allowed and exit_remaining > 0 and reason.startswith("cooldown active after"):
             reason = f"cooldown active after {self.cooldown_kind(symbol) or 'exit'} ({exit_remaining / 60:.1f} min left)"
@@ -2584,6 +2856,62 @@ class PaperTrader:
             return ema50_from_bars(fetch_bars(symbol, 1))
         except Exception:
             log.debug("1m 50-EMA fetch failed for %s", symbol, exc_info=True)
+            return None
+
+    @staticmethod
+    def _valid_trend5(value) -> dict | None:
+        """Normalize a trend-metrics mapping, or None when unusable."""
+        if not isinstance(value, dict):
+            return None
+        try:
+            metrics = {
+                "ema20": float(value.get("ema20")),
+                "slope": float(value.get("slope")),
+                "atr14": float(value.get("atr14")),
+            }
+        except (TypeError, ValueError):
+            return None
+        if not all(math.isfinite(v) for v in metrics.values()):
+            return None
+        if metrics["ema20"] <= 0 or metrics["atr14"] <= 0:
+            return None
+        return metrics
+
+    def _live_trend5(self, symbol: str) -> dict | None:
+        """Completed-bar 5m EMA20/slope/ATR14 for ``symbol``, or None.
+
+        Resolution order mirrors :meth:`_live_ema50`: explicit
+        ``trend5_provider`` (authoritative when set), then scanner hints
+        (``_trend5_hints``, fed each cycle by main.py / alert
+        enrichment), then the shared data_fetcher 5-minute frame -- but
+        only when that feed is already connected, so a trader-only/test
+        process never opens a market-data socket here. None means no
+        usable trend data: the SKIP_EMA_SLOPE guard fails open.
+        """
+        provider = getattr(self, "trend5_provider", None)
+        if provider is not None:
+            try:
+                if callable(provider):
+                    value = provider(symbol)
+                elif isinstance(provider, dict):
+                    value = provider.get(symbol)
+                else:
+                    value = None
+            except Exception:
+                log.debug("trend5_provider failed for %s", symbol, exc_info=True)
+                return None
+            return self._valid_trend5(value)
+        hint = self._valid_trend5((getattr(self, "_trend5_hints", None) or {}).get(symbol))
+        if hint is not None:
+            return hint
+        try:
+            from data_fetcher import connection_status, five_minute_trend
+
+            if not connection_status().get("connected"):
+                return None
+            return self._valid_trend5(five_minute_trend(symbol))
+        except Exception:
+            log.debug("5m trend fetch failed for %s", symbol, exc_info=True)
             return None
 
     def _live_price(self, contract) -> float | None:

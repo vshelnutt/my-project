@@ -71,6 +71,9 @@ def _plain_rows(rows: list[dict]) -> list[dict]:
                 "ema9": {str(k): (None if (row.get("ema9") or {}).get(k) is None else round(float(row["ema9"][k]), 2)) for k in (1, 3, 5)} if isinstance(row.get("ema9"), dict) else row.get("ema9"),
                 "ema50": {str(k): (None if (row.get("ema50") or {}).get(k) is None else round(float(row["ema50"][k]), 2)) for k in (1, 3, 5)} if isinstance(row.get("ema50"), dict) else row.get("ema50"),
                 "ema50_1m": (None if row.get("ema50_1m") is None else round(float(row["ema50_1m"]), 2)) if row.get("ema50_1m") is not None else ((row.get("ema50") or {}).get(1) if isinstance(row.get("ema50"), dict) else None),
+                "ema20_5m": (None if row.get("ema20_5m") is None else round(float(row["ema20_5m"]), 2)),
+                "ema20_slope_5m": (None if row.get("ema20_slope_5m") is None else round(float(row["ema20_slope_5m"]), 4)),
+                "atr14_5m": (None if row.get("atr14_5m") is None else round(float(row["atr14_5m"]), 4)),
                 "avg_range": row.get("avg_range"),
                 "trigger_range": row.get("trigger_range"),
                 "trigger_move": row.get("trigger_move"),
@@ -336,6 +339,25 @@ def _cycle(book: MasterBook, trader: PaperTrader) -> int:
         }
     except Exception:
         logging.getLogger("scanner").debug("Price hint seeding failed", exc_info=True)
+    # Seed the trader's 5m EMA-slope hints from this cycle's scan rows so
+    # the SKIP_EMA_SLOPE guard sees completed-bar EMA20/slope/ATR14 even
+    # on symbols whose fresh alert does not carry them.
+    try:
+        trader._trend5_hints = {
+            row["symbol"]: {
+                "ema20": float(row["ema20_5m"]),
+                "slope": float(row["ema20_slope_5m"]),
+                "atr14": float(row["atr14_5m"]),
+            }
+            for row in rows
+            if isinstance(row, dict)
+            and row.get("symbol")
+            and row.get("ema20_5m") is not None
+            and row.get("ema20_slope_5m") is not None
+            and row.get("atr14_5m") is not None
+        }
+    except Exception:
+        logging.getLogger("scanner").debug("Trend5 hint seeding failed", exc_info=True)
     actions = trader.process(ranked, settings=settings)
     for line in actions:
         print(line, flush=True)
