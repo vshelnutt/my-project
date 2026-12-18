@@ -193,6 +193,10 @@ def _alert(symbol: str, kind: str, timeframe, note: str, direction: str, data: d
         "note": note,
         "reference_price": None if reading is None else round(reading["close"], 2),
         "bar_time": None if reading is None else reading["bar"],
+        # 1m EMA9 / average range feed the trader's normalized basket
+        # setup score (ATR-style stretch leg); see trader.setup_score.
+        "ema9_1m": None if reading is None else reading.get("ema9"),
+        "avg_range_1m": None if reading is None else reading.get("avg_range"),
         "ema50_1m": None if reading is None else reading.get("ema50"),
         "ema20_5m": None if not data[symbol].get(5) else data[symbol][5].get("ema20_5m"),
         "ema20_slope_5m": None if not data[symbol].get(5) else data[symbol][5].get("ema20_slope_5m"),

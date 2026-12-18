@@ -27,7 +27,7 @@ from macd_curl import scan_macd_curl
 from master_entry import MasterBook, advance_book, entry_views
 from settings_store import assemble_state, consume_flatten, load_settings, read_state, write_state
 from signals import format_bar_time, format_status_table, scan
-from trader import PaperTrader, rank_signals, select_best_signals, select_single_best
+from trader import PaperTrader, format_setup_score, rank_signals, select_basket_candidates, select_best_signals
 from trendline_bounce import scan_trendline
 
 
@@ -155,16 +155,30 @@ def _trade_alerts(alerts: list[dict], entries: dict | None) -> list[dict]:
     return ready
 
 
-def _arbitrate(alerts: list[dict], rows: list[dict], settings: dict) -> list[dict]:
-    """Single best-signal arbitrator for ONE scan cycle.
+def _arbitrate_detailed(
+    alerts: list[dict], rows: list[dict], settings: dict, open_side_counts: dict | None = None
+) -> tuple[list[dict], list[dict]]:
+    """Basket-ranked selection for ONE scan cycle, with skip details.
 
-    Only the strongest HA-RSI extreme reaches the trader from a cycle in
-    which several symbols fire at once. Other symbols may still enter on
-    later cycles (up to MAX_CONCURRENT_POSITIONS, default 3 = 1 per
-    index) while an earlier trade is open; the trader's per-symbol
-    flat-before-reentry lock blocks duplicates on the same symbol.
+    Candidates (already filtered by the master-entry score/extension
+    gate in ``_trade_alerts``) rank per direction by normalized setup
+    score (``trader.setup_score``); per direction at most
+    MAX_CONCURRENT_SAME_SIDE (default 1) candidates pass, after
+    subtracting positions already open in that direction. The trader
+    re-runs the same selection against live IBKR counts before ordering.
     """
-    return select_single_best(alerts, rows, settings)
+    return select_basket_candidates(alerts, rows, settings, open_side_counts=open_side_counts)
+
+
+def _arbitrate(
+    alerts: list[dict],
+    rows: list[dict],
+    settings: dict,
+    open_side_counts: dict | None = None,
+) -> list[dict]:
+    """Selected candidates for one cycle (see ``_arbitrate_detailed``)."""
+    selected, _skipped = _arbitrate_detailed(alerts, rows, settings, open_side_counts=open_side_counts)
+    return selected
 
 
 arbitrate_signals = _arbitrate
@@ -303,14 +317,40 @@ def _cycle(book: MasterBook, trader: PaperTrader) -> int:
             print(f"{symbol} {view['label']}", flush=True)
 
     qualifying = _trade_alerts(alerts, entries)
-    ranked = _arbitrate(qualifying, rows, settings)
-    if len(qualifying) > len(ranked):
+    # Open-position side counts from the pre-scan snapshot so the basket
+    # cap is visible before ordering; trader.process re-counts live
+    # IBKR positions authoritatively and enforces the same cap.
+    open_side_counts = {"LONG": 0, "SHORT": 0}
+    for position in pre_paper.get("positions") or []:
+        if not isinstance(position, dict):
+            continue
+        try:
+            qty_value = float(position.get("qty"))
+        except (TypeError, ValueError):
+            continue
+        if qty_value > 0:
+            open_side_counts["LONG"] += 1
+        elif qty_value < 0:
+            open_side_counts["SHORT"] += 1
+    ranked, basket_skipped = _arbitrate_detailed(
+        qualifying, rows, settings, open_side_counts=open_side_counts
+    )
+    for skip in basket_skipped:
+        print(
+            f"SKIP_BASKET_RANK {skip['symbol']} {skip['direction']} "
+            f"score={format_setup_score(skip['score'])} vs {skip['winner_symbol']} "
+            f"score={format_setup_score(skip['winner_score'])} "
+            f"(same-side cap {skip['cap']}, open {skip['direction']}={skip['open_count']})",
+            flush=True,
+        )
+    if basket_skipped:
         kept = ", ".join(
             f"{alert.get('symbol')} ({alert.get('direction')})" for alert in ranked
         ) or "none"
         print(
-            f"Best-signal arbitrator: {len(qualifying)} qualifying -> {len(ranked)} "
-            f"(single best this cycle; max concurrent {settings.get('MAX_CONCURRENT_POSITIONS', 3)}): {kept}",
+            f"Basket arbitrator: {len(qualifying)} qualifying -> {len(ranked)} selected "
+            f"(same-side cap {settings.get('MAX_CONCURRENT_SAME_SIDE', 1)}; "
+            f"max concurrent {settings.get('MAX_CONCURRENT_POSITIONS', 3)}): {kept}",
             flush=True,
         )
     # Seed the trader's live 1m 50-EMA hints from this cycle's scan rows

@@ -99,6 +99,12 @@ DISCORD_WEBHOOK_URL = DISCORD_WEBHOOK
 # --- Smart anti-overtrading defaults (settings.json overrides these). ---
 # 3 = 1 active trade per index (MES/MNQ/M2K independently); 1 = global lock.
 MAX_CONCURRENT_POSITIONS = 3
+# Same-direction basket cap: at most this many indices may hold an open
+# position in the SAME direction (LONG or SHORT) at once, counting live
+# open positions plus higher-ranked candidates selected this scan cycle.
+# The default 1 guarantees correlated MES/MNQ/M2K losses can never stack
+# up in the same direction at the same time.
+MAX_CONCURRENT_SAME_SIDE = 1
 COOLDOWN_LOSS_MINUTES = 20
 COOLDOWN_WIN_MINUTES = 5
 RTH_START_CT = "08:45"

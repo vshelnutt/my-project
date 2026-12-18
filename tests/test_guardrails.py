@@ -997,11 +997,11 @@ class ScaledExitTests(unittest.TestCase):
             )
         self.assertTrue(line.startswith("submitted SELL QQQ"), line)
 
-    def test_process_single_best_per_cycle_then_other_symbol_next_cycle(self):
-        # Same-cycle arbitrator: 3 qualifying alerts -> only the strongest
-        # submits. Next cycle, with SPY still open (max 3 / per-index),
-        # the next-strongest qualifying symbol may enter.
-        from trader import select_best_signals  # noqa: F401  (import sanity)
+    def test_process_basket_rank_per_side_and_open_position_blocks_same_side(self):
+        # Two-pass basket arbitrator: same-direction candidates collapse
+        # to the highest-scored one (cap 1/side), the opposite direction
+        # ranks independently, and a position already open in a direction
+        # consumes that direction's only slot on later cycles.
         from settings_store import coerce_settings
 
         trader, fake, contract, patch = self._fake_trader()
@@ -1024,27 +1024,81 @@ class ScaledExitTests(unittest.TestCase):
         with patch("trader.front_contract", return_value=contract):
             actions = trader.process(cycle1, now=base, settings=settings)
         submitted = [a for a in actions if a.startswith("submitted")]
-        self.assertEqual(len(submitted), 1, actions)
-        self.assertIn("SPY", submitted[0])
+        # LONG winner SPY (confluence 4 > IWM 2 at equal weakest extremity)
+        # and SHORT winner QQQ both submit; IWM is basket-skipped.
+        self.assertEqual(len(submitted), 2, actions)
         self.assertIn("SPY", trader._scaled_positions)
-        self.assertNotIn("QQQ", trader._scaled_positions)
-        fake.qty = 3.0  # SPY entry filled and still open
+        self.assertIn("QQQ", trader._scaled_positions)
+        self.assertNotIn("IWM", trader._scaled_positions)
+        basket_skips = [a for a in actions if "SKIP_BASKET_RANK" in a]
+        self.assertEqual(len(basket_skips), 1, actions)
+        self.assertIn("IWM", basket_skips[0])
+        self.assertIn("vs SPY", basket_skips[0])
+        fake.qty = 3.0  # SPY LONG still open at IBKR
 
         later = base + pd.Timedelta(minutes=1)
         later = later.to_pydatetime() if hasattr(later, "to_pydatetime") else later
-        cycle2 = [
-            _alert("QQQ", "SHORT", 20000.0, 3),
-            _alert("IWM", "LONG", 2400.0, 2),
-        ]
+        cycle2 = [_alert("IWM", "LONG", 2400.0, 2)]
         for item in cycle2:
             item["bar_time"] = pd.Timestamp(later - pd.Timedelta(seconds=20))
         with patch("trader.front_contract", return_value=contract):
             actions = trader.process(cycle2, now=later, settings=settings)
         submitted = [a for a in actions if a.startswith("submitted")]
+        self.assertEqual(submitted, [], actions)
+        basket_skips = [a for a in actions if "SKIP_BASKET_RANK" in a]
+        self.assertEqual(len(basket_skips), 1, actions)
+        self.assertIn("IWM", basket_skips[0])
+        self.assertIn("open LONG=1", basket_skips[0])
+        self.assertNotIn("IWM", trader._scaled_positions)
+
+    def test_process_simultaneous_same_side_only_top_ranked_executes(self):
+        # MES+MNQ+M2K all LONG on one cycle: only the highest normalized
+        # setup score submits (QQQ wins on 9-EMA stretch despite SPY's
+        # deeper RSI extremity); SPY/IWM log SKIP_BASKET_RANK vs QQQ.
+        from settings_store import coerce_settings
+
+        trader, fake, contract, patch = self._fake_trader()
+        trader.connected = True
+        base = datetime(2026, 12, 10, 10, 0, tzinfo=ET)  # 09:00 CT, in RTH window
+        settings = coerce_settings(
+            {
+                "ENABLE_AUTO_TRADE": True,
+                "MAX_CONCURRENT_POSITIONS": 3,
+                "MAX_CONCURRENT_SAME_SIDE": 1,
+            }
+        )
+
+        def _alert(symbol, reference, ema9, avg_range, rsi_min):
+            return {
+                "symbol": symbol, "direction": "LONG", "score": 3,
+                "reference_price": reference, "ema9_1m": ema9, "avg_range_1m": avg_range,
+                "rsi": {1: rsi_min, 3: rsi_min + 2.0, 5: rsi_min + 4.0},
+                "bar_time": pd.Timestamp(base - pd.Timedelta(seconds=20)),
+            }
+
+        cycle = [
+            _alert("SPY", 6000.0, 5998.0, 2.0, 20.0),  # ext 10, stretch 1.0 -> 12.00
+            _alert("QQQ", 20000.0, 19970.0, 10.0, 22.0),  # ext 8, stretch 3.0 -> 14.00
+            _alert("IWM", 2400.0, 2399.0, 2.0, 26.0),  # ext 4, stretch 0.5 -> 5.00
+        ]
+        with patch("trader.front_contract", return_value=contract):
+            actions = trader.process(cycle, now=base, settings=settings)
+        submitted = [a for a in actions if a.startswith("submitted")]
         self.assertEqual(len(submitted), 1, actions)
         self.assertIn("QQQ", submitted[0])
-        self.assertIn("QQQ", trader._scaled_positions)
-        self.assertIn("SPY", trader._scaled_positions)
+        self.assertEqual(set(trader._scaled_positions), {"QQQ"})
+        market_entries = [t.order for t in fake.trades if t.order.orderType == "MKT"]
+        self.assertEqual(len(market_entries), 1)
+        basket_skips = [a for a in actions if "SKIP_BASKET_RANK" in a]
+        self.assertEqual(len(basket_skips), 2, actions)
+        self.assertTrue(
+            any("SPY" in a and "score=12.00 vs QQQ score=14.00" in a for a in basket_skips),
+            basket_skips,
+        )
+        self.assertTrue(
+            any("IWM" in a and "score=5.00 vs QQQ score=14.00" in a for a in basket_skips),
+            basket_skips,
+        )
 
     def test_snapshot_active_positions_after_tp1(self):
         from datetime import timedelta

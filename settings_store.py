@@ -24,6 +24,7 @@ from config import (
     IB_HOST,
     IB_PAPER_PORT,
     MAX_CONCURRENT_POSITIONS,
+    MAX_CONCURRENT_SAME_SIDE,
     MAX_DAILY_LOSS,
     MAX_SHARES_PER_TRADE,
     OPEN_BLACKOUT_END_CT,
@@ -58,6 +59,7 @@ DEFAULTS = {
     "TRAIL_PCT": float(TRAIL_PCT),
     "MAX_DAILY_LOSS": float(MAX_DAILY_LOSS),
     "MAX_CONCURRENT_POSITIONS": int(MAX_CONCURRENT_POSITIONS),
+    "MAX_CONCURRENT_SAME_SIDE": int(MAX_CONCURRENT_SAME_SIDE),
     "COOLDOWN_LOSS_MINUTES": float(COOLDOWN_LOSS_MINUTES),
     "COOLDOWN_WIN_MINUTES": float(COOLDOWN_WIN_MINUTES),
     "RTH_START_CT": RTH_START_CT,
@@ -76,6 +78,7 @@ _ALIASES = {
     "TAKE_PROFIT_PCT": ("target_pct",),
     "TRAIL_PCT": ("trail_pct", "trailing_pct"),
     "MAX_CONCURRENT_POSITIONS": ("max_concurrent_positions",),
+    "MAX_CONCURRENT_SAME_SIDE": ("max_concurrent_same_side",),
     "COOLDOWN_LOSS_MINUTES": ("cooldown_loss_minutes", "cooldown_after_loss_minutes"),
     "COOLDOWN_WIN_MINUTES": ("cooldown_win_minutes", "cooldown_after_win_minutes"),
     "RTH_START_CT": ("rth_start_ct", "entry_window_start", "rth_entry_start"),
@@ -253,6 +256,19 @@ def interpret_settings(raw: dict | None, *, strict: bool) -> dict:
         concurrent = DEFAULTS["MAX_CONCURRENT_POSITIONS"]
     concurrent = int(concurrent)
 
+    # Same-direction basket cap (0-3): how many indices may be open in
+    # one direction at once. 0 blocks every entry; the default 1 keeps
+    # correlated MES/MNQ/M2K exposure to a single index per direction.
+    raw_same_side, _ = _pick(source, "MAX_CONCURRENT_SAME_SIDE", *_ALIASES["MAX_CONCURRENT_SAME_SIDE"])
+    same_side = _minutes_value(
+        raw_same_side, 0, 3, DEFAULTS["MAX_CONCURRENT_SAME_SIDE"], strict, "MAX_CONCURRENT_SAME_SIDE"
+    )
+    if isinstance(same_side, float) and not float(same_side).is_integer():
+        if strict:
+            raise ValueError("MAX_CONCURRENT_SAME_SIDE must be a whole number")
+        same_side = DEFAULTS["MAX_CONCURRENT_SAME_SIDE"]
+    same_side = int(same_side)
+
     raw_loss_cd, _ = _pick(
         source, "COOLDOWN_LOSS_MINUTES", "STOP_LOSS_COOLDOWN_MINUTES", *_ALIASES["COOLDOWN_LOSS_MINUTES"]
     )
@@ -335,6 +351,7 @@ def interpret_settings(raw: dict | None, *, strict: bool) -> dict:
             _number(source, "MAX_DAILY_LOSS", 1, 1_000_000, DEFAULTS["MAX_DAILY_LOSS"], strict), 2
         ),
         "MAX_CONCURRENT_POSITIONS": concurrent,
+        "MAX_CONCURRENT_SAME_SIDE": same_side,
         "COOLDOWN_LOSS_MINUTES": cooldown_loss,
         "COOLDOWN_WIN_MINUTES": cooldown_win,
         "RTH_START_CT": rth_start,
@@ -383,6 +400,7 @@ _CANONICAL_KEYS = {
     "TRAIL_PCT",
     "MAX_DAILY_LOSS",
     "MAX_CONCURRENT_POSITIONS",
+    "MAX_CONCURRENT_SAME_SIDE",
     "COOLDOWN_LOSS_MINUTES",
     "COOLDOWN_WIN_MINUTES",
     "RTH_START_CT",

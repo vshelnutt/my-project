@@ -56,8 +56,10 @@ trade (max_concurrent_positions defaults to 3). Setting
 max_concurrent_positions == 1 restores the global lock across all symbols.
 The per-symbol post-exit cooldown starts only when the final contract has
 closed and the live position is verified at 0. Within one scan cycle the
-single best-signal arbitrator still submits only the strongest qualifying
-signal; other symbols may enter on later cycles while a trade is open.
+two-pass basket arbitrator (see ``select_basket_candidates``) ranks every
+qualifying candidate by normalized setup score and submits per direction
+only up to ``max_concurrent_same_side`` (default 1), counting positions
+already open in that direction; the opposite direction ranks separately.
 
 Three trend-protection filters sit alongside the cooldown in the entry
 guardrails, each with its own SKIP_* log token: no new entries during the
@@ -101,6 +103,7 @@ from config import (
     IB_PAPER_CLIENT_ID,
     IB_PAPER_PORT,
     MAX_CONCURRENT_POSITIONS as DEFAULT_MAX_CONCURRENT_POSITIONS,
+    MAX_CONCURRENT_SAME_SIDE as DEFAULT_MAX_CONCURRENT_SAME_SIDE,
     MAX_DAILY_LOSS,
     MAX_OPEN_POSITIONS_PER_SYMBOL,
     MAX_SHARES_PER_TRADE,
@@ -929,8 +932,8 @@ def rsi_extremity(direction: str | None, rsi_values, oversold: float = 30.0, ove
     return max(values) - float(overbought)
 
 
-def extremity_from_alert(alert: dict, oversold: float = 30.0, overbought: float = 70.0) -> float:
-    """HA-RSI extremity carried on the alert itself (per-symbol RSI fields)."""
+def _alert_rsi_values(alert: dict) -> list[float]:
+    """RSI values carried on the alert itself (per-symbol RSI fields)."""
     symbol = str(alert.get("symbol") or "").upper()
     key = {"SPY": "spy_rsi", "QQQ": "qqq_rsi", "IWM": "iwm_rsi"}.get(symbol)
     values = []
@@ -946,7 +949,108 @@ def extremity_from_alert(alert: dict, oversold: float = 30.0, overbought: float 
         for name in ("rsi_1m", "rsi1", "rsi_3m", "rsi3", "rsi_5m", "rsi5"):
             if alert.get(name) is not None:
                 values.append(alert[name])
-    return rsi_extremity(alert.get("direction"), values, oversold, overbought)
+    return values
+
+
+def extremity_from_alert(alert: dict, oversold: float = 30.0, overbought: float = 70.0) -> float:
+    """HA-RSI extremity carried on the alert itself (per-symbol RSI fields)."""
+    return rsi_extremity(alert.get("direction"), _alert_rsi_values(alert), oversold, overbought)
+
+
+# --- Cross-index basket ranking: normalized setup score -------------------
+# Two-pass execution: the scan collects every qualifying candidate first
+# (master-entry score/extension gate in main.py, then the trader
+# guardrails in _consider), and only then does the basket arbitrator rank
+# and cap them. Ranking uses ONE normalized score so MES, MNQ, and M2K
+# setups compare on an equal scale regardless of index price level:
+#
+#   extremity (RSI points beyond the entry threshold)
+#     LONG:  oversold_threshold  - min(RSI_1m, RSI_3m, RSI_5m)
+#     SHORT: max(RSI_1m, RSI_3m, RSI_5m) - overbought_threshold
+#   stretch (average-range units from the 1m 9-EMA, signed with the trade)
+#     LONG:  (reference_price - ema9_1m) / avg_range_1m
+#     SHORT: (ema9_1m - reference_price) / avg_range_1m
+#   score = extremity + SETUP_STRETCH_WEIGHT * stretch
+#
+# Missing RSI data scores -inf (weakest, mirroring rsi_extremity);
+# missing EMA9/average-range/reference data contributes stretch 0.0.
+SETUP_STRETCH_WEIGHT = 2.0
+
+
+def _finite_float(value) -> float | None:
+    try:
+        number = float(value)
+    except (TypeError, ValueError):
+        return None
+    return number if math.isfinite(number) else None
+
+
+def _one_minute_value(*candidates) -> float | None:
+    """First finite value from per-timeframe dicts ({1: v}) or scalars."""
+    for candidate in candidates:
+        if isinstance(candidate, dict):
+            for key in (1, "1"):
+                if candidate.get(key) is not None:
+                    value = _finite_float(candidate.get(key))
+                    if value is not None:
+                        return value
+        elif candidate is not None:
+            value = _finite_float(candidate)
+            if value is not None:
+                return value
+    return None
+
+
+def _confluence_score(alert: dict) -> float:
+    try:
+        return float(alert.get("score") or 0)
+    except (TypeError, ValueError):
+        return 0.0
+
+
+def _score_components(alert: dict, row, oversold: float, overbought: float) -> dict:
+    direction = str(alert.get("direction") or "").upper()
+    values = _rsi_values_from_row(row) if isinstance(row, dict) else []
+    if not values:
+        values = _alert_rsi_values(alert)
+    extremity = rsi_extremity(direction, values, oversold, overbought)
+    stretch = 0.0
+    if direction in ("LONG", "SHORT"):
+        reference = _one_minute_value(alert.get("reference_price"))
+        if reference is None and isinstance(row, dict):
+            reference = _one_minute_value(row.get("close"))
+        ema9 = _one_minute_value(
+            row.get("ema9") if isinstance(row, dict) else None,
+            alert.get("ema9_1m"),
+            alert.get("ema9"),
+        )
+        avg_range = _one_minute_value(
+            row.get("avg_range") if isinstance(row, dict) else None,
+            alert.get("avg_range_1m"),
+            alert.get("avg_range"),
+        )
+        if reference is not None and ema9 is not None and avg_range is not None and avg_range > 0:
+            if direction == "LONG":
+                stretch = (reference - ema9) / avg_range
+            else:
+                stretch = (ema9 - reference) / avg_range
+    score = extremity + SETUP_STRETCH_WEIGHT * stretch if math.isfinite(extremity) else float("-inf")
+    return {"direction": direction, "extremity": extremity, "stretch": stretch, "score": score}
+
+
+def setup_score(alert: dict, row=None, settings: dict | None = None) -> dict:
+    """Normalized cross-index setup score for one candidate alert.
+
+    Returns {"direction", "extremity", "stretch", "score"}; see the
+    formula block above. RSI values prefer the scan row (full 1m/3m/5m
+    set), then the alert's own RSI fields; EMA9/average-range prefer the
+    row's 1m entries, then the alert's ``ema9_1m``/``avg_range_1m``.
+    Thresholds come from settings (RSI_OVERSOLD/RSI_OVERBOUGHT).
+    """
+    active = coerce_settings(settings) if settings is not None else coerce_settings({})
+    return _score_components(
+        alert, row, float(active.get("RSI_OVERSOLD", 30)), float(active.get("RSI_OVERBOUGHT", 70))
+    )
 
 
 signal_strength = extremity_from_alert
@@ -978,28 +1082,42 @@ def _rsi_map_from_rows(rows) -> dict[str, list[float]]:
     return mapping
 
 
-def rank_signals(alerts: list[dict], rows=None, settings: dict | None = None) -> list[dict]:
-    """Rank qualifying signals strongest HA-RSI extreme first.
+def _rows_by_symbol(rows) -> dict[str, dict]:
+    """Scan rows keyed by upper-cased symbol (list rows or a symbol dict)."""
+    mapping: dict[str, dict] = {}
+    if isinstance(rows, dict):
+        for symbol, row in rows.items():
+            if isinstance(row, dict):
+                mapping[str(symbol).upper()] = row
+        return mapping
+    for row in rows or []:
+        if isinstance(row, dict) and row.get("symbol"):
+            mapping[str(row["symbol"]).upper()] = row
+    return mapping
 
-    Longs rank by lowest HA-RSI (furthest below oversold first); shorts by
-    highest HA-RSI. Ties break on confluence score, then SPY/QQQ/IWM order.
+
+def rank_signals(alerts: list[dict], rows=None, settings: dict | None = None) -> list[dict]:
+    """Rank qualifying signals by normalized setup score, strongest first.
+
+    ``score = extremity + SETUP_STRETCH_WEIGHT * stretch`` (see
+    ``setup_score``). Ties break on extremity, then confluence score,
+    then SPY/QQQ/IWM order. With no EMA9/average-range data the stretch
+    leg is 0 and ranking reduces to the previous HA-RSI extremity order.
     """
     active = coerce_settings(settings) if settings is not None else coerce_settings({})
     oversold = float(active.get("RSI_OVERSOLD", 30))
     overbought = float(active.get("RSI_OVERBOUGHT", 70))
-    by_symbol = _rsi_map_from_rows(rows)
+    row_by_symbol = _rows_by_symbol(rows)
 
     def key(alert: dict):
         symbol = str(alert.get("symbol") or "").upper()
-        if symbol in by_symbol:
-            strength = rsi_extremity(alert.get("direction"), by_symbol[symbol], oversold, overbought)
-        else:
-            strength = extremity_from_alert(alert, oversold, overbought)
-        try:
-            score = float(alert.get("score") or 0)
-        except (TypeError, ValueError):
-            score = 0.0
-        return (strength, score, -_SYMBOL_ORDER.get(symbol, 99))
+        components = _score_components(alert, row_by_symbol.get(symbol), oversold, overbought)
+        return (
+            components["score"],
+            components["extremity"],
+            _confluence_score(alert),
+            -_SYMBOL_ORDER.get(symbol, 99),
+        )
 
     return sorted(alerts or [], key=key, reverse=True)
 
@@ -1052,6 +1170,124 @@ def select_single_best(
     if cap <= 0:
         return []
     return rank_signals(alerts, rows, settings)[:1]
+
+
+def _same_side_cap(settings: dict | None = None, override: int | None = None) -> int:
+    """MAX_CONCURRENT_SAME_SIDE (default 1), defensively clamped to 0..3."""
+    if override is not None:
+        try:
+            return max(0, min(3, int(override)))
+        except (TypeError, ValueError):
+            pass
+    raw = _settings_value(
+        settings,
+        "max_concurrent_same_side",
+        "MAX_CONCURRENT_SAME_SIDE",
+        default=DEFAULT_MAX_CONCURRENT_SAME_SIDE,
+    )
+    try:
+        cap = int(raw)
+    except (TypeError, ValueError):
+        cap = int(DEFAULT_MAX_CONCURRENT_SAME_SIDE)
+    return max(0, min(3, cap))
+
+
+def format_setup_score(value: float) -> str:
+    number = _finite_float(value)
+    return "n/a" if number is None else f"{number:.2f}"
+
+
+def select_basket_candidates(
+    alerts: list[dict],
+    rows=None,
+    settings: dict | None = None,
+    *,
+    open_side_counts: dict | None = None,
+    max_same_side: int | None = None,
+) -> tuple[list[dict], list[dict]]:
+    """Two-pass basket selection: rank per direction, cap same-side count.
+
+    Candidates are scored with ``setup_score`` and ranked within their
+    direction (LONG and SHORT rank independently). At most
+    ``max_same_side`` candidates per direction are selected, after
+    subtracting positions already open in that direction
+    (``open_side_counts``, e.g. {"LONG": 1, "SHORT": 0}) — so with the
+    default cap of 1, one open MES LONG blocks every other LONG this
+    cycle while SHORTs still rank on their own. Skipped candidates are
+    returned with their score, the winning symbol/score for that
+    direction, the cap, and the open count, so callers can log
+    ``SKIP_BASKET_RANK`` with the comparison. Alerts with a
+    missing/unknown direction pass through unranked (``intent_from_alert``
+    drops them downstream, as before). Returns (selected, skipped) with
+    selected ordered strongest-first across both directions.
+    """
+    active = coerce_settings(settings) if settings is not None else coerce_settings({})
+    cap = _same_side_cap(active, max_same_side)
+    oversold = float(active.get("RSI_OVERSOLD", 30))
+    overbought = float(active.get("RSI_OVERBOUGHT", 70))
+    counts = {"LONG": 0, "SHORT": 0}
+    for direction, count in (open_side_counts or {}).items():
+        key = str(direction).upper()
+        if key in counts:
+            try:
+                counts[key] = max(0, int(count))
+            except (TypeError, ValueError):
+                pass
+    row_by_symbol = _rows_by_symbol(rows)
+
+    scored = []
+    passthrough = []
+    for alert in alerts or []:
+        if not isinstance(alert, dict):
+            passthrough.append(alert)
+            continue
+        symbol = str(alert.get("symbol") or "").upper()
+        components = _score_components(alert, row_by_symbol.get(symbol), oversold, overbought)
+        if components["direction"] not in ("LONG", "SHORT"):
+            passthrough.append(alert)
+            continue
+        scored.append((alert, components))
+
+    def rank_key(item):
+        alert, components = item
+        symbol = str(alert.get("symbol") or "").upper()
+        return (
+            components["score"],
+            components["extremity"],
+            _confluence_score(alert),
+            -_SYMBOL_ORDER.get(symbol, 99),
+        )
+
+    selected: list[tuple[dict, dict]] = []
+    skipped: list[dict] = []
+    for direction in ("LONG", "SHORT"):
+        group = sorted(
+            (item for item in scored if item[1]["direction"] == direction),
+            key=rank_key,
+            reverse=True,
+        )
+        if not group:
+            continue
+        slots = max(0, cap - counts[direction])
+        winners, losers = group[:slots], group[slots:]
+        selected.extend(winners)
+        winner_alert, winner_components = winners[0] if winners else group[0]
+        for alert, components in losers:
+            skipped.append(
+                {
+                    "symbol": str(alert.get("symbol") or "").upper(),
+                    "direction": direction,
+                    "score": components["score"],
+                    "extremity": components["extremity"],
+                    "stretch": components["stretch"],
+                    "winner_symbol": str(winner_alert.get("symbol") or "").upper(),
+                    "winner_score": winner_components["score"],
+                    "cap": cap,
+                    "open_count": counts[direction],
+                }
+            )
+    selected.sort(key=rank_key, reverse=True)
+    return [alert for alert, _components in selected] + passthrough, skipped
 
 
 # Backwards-compatible name for the per-cycle arbitrator.
@@ -1118,6 +1354,9 @@ class PaperTrader:
         # Smart anti-overtrading settings (refreshed from settings.json each cycle).
         # Default 3 = 1 active trade per index; 1 = global lock.
         self._max_concurrent = int(DEFAULT_MAX_CONCURRENT_POSITIONS)
+        # Same-direction basket cap (default 1): at most one index open
+        # per direction at any moment; refreshed each process() cycle.
+        self._max_concurrent_same_side = int(DEFAULT_MAX_CONCURRENT_SAME_SIDE)
         self._cooldown_loss_minutes = 20.0
         self._cooldown_win_minutes = 5.0
         self._rth_start = "08:45"
@@ -1198,6 +1437,7 @@ class PaperTrader:
             )
         except (TypeError, ValueError):
             self._max_concurrent = int(DEFAULT_MAX_CONCURRENT_POSITIONS)
+        self._max_concurrent_same_side = _same_side_cap(active)
         self._cooldown_loss_minutes = float(active.get("COOLDOWN_LOSS_MINUTES", 20))
         self._cooldown_win_minutes = float(active.get("COOLDOWN_WIN_MINUTES", 5))
         self._rth_start = str(active.get("RTH_START_CT", "08:45") or "")
@@ -1306,11 +1546,33 @@ class PaperTrader:
         # Start any deferred post-exit cooldown whose trade is now verified
         # flat at IBKR (e.g. a flatten that filled between cycles).
         self._reconcile_closed_trade_cooldowns(current)
-        # Single best-signal arbitrator: correlated index signals in ONE
-        # cycle collapse to the strongest HA-RSI extreme only. Other
-        # symbols may still enter on later cycles (up to the per-index
-        # max_concurrent cap) while this trade stays open.
-        alerts = select_single_best(alerts, settings=active)
+        # Two-pass basket selection: every qualifying candidate was
+        # collected above; now rank per direction by normalized setup
+        # score and cap same-side exposure, counting positions already
+        # open in that direction. Losers log SKIP_BASKET_RANK with their
+        # score vs the direction winner; the opposite direction ranks
+        # independently. _consider still re-checks every guardrail
+        # (blackout/strike/slope/cooldown/flat-lock) before submitting,
+        # and a denied winner does not backfill lower-ranked candidates.
+        open_counts = self._open_side_counts()
+        alerts, basket_skipped = select_basket_candidates(
+            alerts,
+            settings=active,
+            open_side_counts=open_counts,
+            max_same_side=getattr(
+                self, "_max_concurrent_same_side", int(DEFAULT_MAX_CONCURRENT_SAME_SIDE)
+            ),
+        )
+        for skip in basket_skipped:
+            side = "BUY" if skip["direction"] == "LONG" else "SELL"
+            line = (
+                f"skip {skip['symbol']} {side}: SKIP_BASKET_RANK "
+                f"score={format_setup_score(skip['score'])} vs {skip['winner_symbol']} "
+                f"score={format_setup_score(skip['winner_score'])} "
+                f"(same-side cap {skip['cap']}, open {skip['direction']}={skip['open_count']})"
+            )
+            log.info("%s", line)
+            actions.append(line)
         for alert in alerts:
             parsed = intent_from_alert(alert)
             if parsed is None:
@@ -1415,6 +1677,9 @@ class PaperTrader:
             "status": status,
             "cooldowns": cooldowns,
             "max_concurrent_positions": self._max_concurrent,
+            "max_concurrent_same_side": getattr(
+                self, "_max_concurrent_same_side", int(DEFAULT_MAX_CONCURRENT_SAME_SIDE)
+            ),
             "directional_strikes": directional_strike_state(self._trades),
             "open_blackout_active": in_open_blackout(
                 datetime.now(CT),
@@ -2112,6 +2377,36 @@ class PaperTrader:
         except Exception:
             return len(TRADE_SYMBOLS) + 1
         return len(symbols)
+
+    def _open_side_counts(self) -> dict[str, int]:
+        """Open positions per direction (LONG/SHORT) across the basket.
+
+        Live IBKR quantities decide the side (qty > 0 LONG, < 0 SHORT);
+        internal scaled state fills symbols IBKR does not report.
+        Fails closed like ``_concurrent_open_count``: an unverifiable
+        book returns counts above any cap, so the basket arbitrator
+        selects nothing this cycle instead of guessing.
+        """
+        counts = {"LONG": 0, "SHORT": 0}
+        try:
+            live = self._positions()
+        except Exception:
+            return {"LONG": len(TRADE_SYMBOLS) + 1, "SHORT": len(TRADE_SYMBOLS) + 1}
+        sides: dict[str, str] = {}
+        for symbol, qty in live.items():
+            if qty != 0:
+                sides[symbol] = "LONG" if qty > 0 else "SHORT"
+        for symbol, state in (self._scaled_positions or {}).items():
+            if symbol in sides:
+                continue
+            side = str(state.get("side") or "").upper() if isinstance(state, dict) else ""
+            if side in ("BUY", "LONG"):
+                sides[symbol] = "LONG"
+            elif side in ("SELL", "SHORT"):
+                sides[symbol] = "SHORT"
+        for side in sides.values():
+            counts[side] += 1
+        return counts
 
     # --- Structured trade journal for the EOD report (best effort) ---
 

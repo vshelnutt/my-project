@@ -46,7 +46,9 @@ from trader import (
     parse_hhmm,
     rank_signals,
     rsi_extremity,
+    select_basket_candidates,
     select_best_signals,
+    setup_score,
 )
 
 ET = ZoneInfo("America/New_York")
@@ -155,6 +157,80 @@ class ArbitratorTests(unittest.TestCase):
         ]
         ranked = rank_signals(alerts)
         self.assertEqual([a["symbol"] for a in ranked], ["SPY", "QQQ", "IWM"])
+
+    def test_setup_score_formula_long_and_short(self):
+        # score = RSI extremity beyond threshold + 2.0 * (1m 9-EMA stretch
+        # in average-range units); identical units across MES/MNQ/M2K.
+        long_alert = _alert(
+            "SPY", "LONG", reference_price=6000.0, ema9_1m=5998.0, avg_range_1m=2.0,
+            rsi={1: 20.0, 3: 22.0, 5: 24.0},
+        )
+        comp = setup_score(long_alert)
+        self.assertEqual(comp["extremity"], 10.0)  # 30 - min(20, 22, 24)
+        self.assertEqual(comp["stretch"], 1.0)  # (6000 - 5998) / 2
+        self.assertEqual(comp["score"], 12.0)
+        short_alert = _alert(
+            "QQQ", "SHORT", reference_price=20000.0, ema9_1m=20006.0, avg_range_1m=3.0,
+            rsi={1: 80.0, 3: 84.0, 5: 82.0},
+        )
+        comp = setup_score(short_alert)
+        self.assertEqual(comp["extremity"], 14.0)  # max(80, 84, 82) - 70
+        self.assertEqual(comp["stretch"], 2.0)  # (20006 - 20000) / 3
+        self.assertEqual(comp["score"], 18.0)
+        # Missing RSI is weakest (-inf); missing EMA data adds no stretch.
+        bare = setup_score(_alert("IWM", "LONG"))
+        self.assertEqual(bare["score"], float("-inf"))
+        no_ema = setup_score(_alert("IWM", "LONG", rsi={1: 25.0}))
+        self.assertEqual(no_ema["stretch"], 0.0)
+        self.assertEqual(no_ema["score"], 5.0)
+
+    def test_basket_cap_one_per_side_opposite_direction_independent(self):
+        alerts = [
+            _alert("SPY", "LONG", rsi={1: 20.0}),
+            _alert("QQQ", "LONG", rsi={1: 22.0}),
+            _alert("IWM", "SHORT", rsi={1: 84.0}),
+        ]
+        selected, skipped = select_basket_candidates(alerts)
+        # LONG winner (SPY, extremity 10) + the SHORT both pass; the
+        # second LONG is skipped against the winner.
+        self.assertEqual({a["symbol"] for a in selected}, {"SPY", "IWM"})
+        self.assertEqual(len(skipped), 1)
+        self.assertEqual(skipped[0]["symbol"], "QQQ")
+        self.assertEqual(skipped[0]["winner_symbol"], "SPY")
+        self.assertEqual(skipped[0]["cap"], 1)
+        self.assertEqual(skipped[0]["open_count"], 0)
+
+    def test_basket_open_position_counts_toward_cap(self):
+        alerts = [
+            _alert("QQQ", "LONG", rsi={1: 18.0}),
+            _alert("IWM", "LONG", rsi={1: 24.0}),
+            _alert("SPY", "SHORT", rsi={1: 86.0}),
+        ]
+        selected, skipped = select_basket_candidates(
+            alerts, open_side_counts={"LONG": 1, "SHORT": 0}
+        )
+        # The open LONG consumes the only LONG slot: both LONGs skip,
+        # the SHORT still ranks and passes on its own side.
+        self.assertEqual([a["symbol"] for a in selected], ["SPY"])
+        self.assertEqual({s["symbol"] for s in skipped}, {"QQQ", "IWM"})
+        self.assertTrue(all(s["open_count"] == 1 for s in skipped))
+        # Same through the main-cycle arbitrator entry point.
+        rows = [_row("QQQ", 18.0), _row("IWM", 24.0), _row("SPY", 86.0)]
+        kept = _arbitrate(alerts, rows, coerce_settings({}), open_side_counts={"LONG": 1})
+        self.assertEqual([a["symbol"] for a in kept], ["SPY"])
+
+    def test_basket_cap_two_selects_top_two_same_side(self):
+        alerts = [
+            _alert("SPY", "LONG", rsi={1: 10.0}),
+            _alert("QQQ", "LONG", rsi={1: 20.0}),
+            _alert("IWM", "LONG", rsi={1: 25.0}),
+        ]
+        selected, skipped = select_basket_candidates(
+            alerts, settings=coerce_settings({"MAX_CONCURRENT_SAME_SIDE": 2})
+        )
+        self.assertEqual([a["symbol"] for a in selected], ["SPY", "QQQ"])
+        self.assertEqual([s["symbol"] for s in skipped], ["IWM"])
+        self.assertEqual(skipped[0]["cap"], 2)
 
 
 class CooldownTests(unittest.TestCase):

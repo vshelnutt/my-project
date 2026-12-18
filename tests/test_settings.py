@@ -47,6 +47,8 @@ class SettingsTests(unittest.TestCase):
                 "MAX_DAILY_LOSS",
                 "MAX_CONCURRENT_POSITIONS",
                 "max_concurrent_positions",
+                "MAX_CONCURRENT_SAME_SIDE",
+                "max_concurrent_same_side",
                 "COOLDOWN_LOSS_MINUTES",
                 "cooldown_loss_minutes",
                 "cooldown_after_loss_minutes",
@@ -89,6 +91,8 @@ class SettingsTests(unittest.TestCase):
         self.assertEqual(loaded["MAX_DAILY_LOSS"], 500)
         self.assertEqual(loaded["MAX_CONCURRENT_POSITIONS"], 3)
         self.assertEqual(loaded["max_concurrent_positions"], 3)
+        self.assertEqual(loaded["MAX_CONCURRENT_SAME_SIDE"], 1)
+        self.assertEqual(loaded["max_concurrent_same_side"], 1)
         self.assertEqual(loaded["COOLDOWN_LOSS_MINUTES"], 20)
         self.assertEqual(loaded["COOLDOWN_WIN_MINUTES"], 5)
         self.assertEqual(loaded["RTH_START_CT"], "08:45")
@@ -164,6 +168,24 @@ class SettingsTests(unittest.TestCase):
         self.assertEqual(loaded["MAX_SHARES_PER_TRADE"], 3)
         self.assertEqual(loaded["order_qty"], 3)
         self.assertEqual(loaded["MAX_CONCURRENT_POSITIONS"], 2)
+
+    def test_max_concurrent_same_side_default_alias_and_validation(self):
+        # Default 1: at most one index open per direction (basket cap).
+        self.assertEqual(coerce_settings({})["MAX_CONCURRENT_SAME_SIDE"], 1)
+        self.assertEqual(coerce_settings({})["max_concurrent_same_side"], 1)
+        saved = save_settings({"max_concurrent_same_side": 2}, self.path)
+        self.assertEqual(saved["MAX_CONCURRENT_SAME_SIDE"], 2)
+        self.assertEqual(saved["max_concurrent_same_side"], 2)
+        self.assertEqual(load_settings(self.path)["MAX_CONCURRENT_SAME_SIDE"], 2)
+        # Strict saves reject out-of-range / fractional caps.
+        for bad in (4, -1, 1.5):
+            with self.assertRaises(ValueError):
+                save_settings({"MAX_CONCURRENT_SAME_SIDE": bad}, self.path)
+        # Coerce/load falls back to the default 1 instead of raising.
+        self.assertEqual(coerce_settings({"MAX_CONCURRENT_SAME_SIDE": 4})["MAX_CONCURRENT_SAME_SIDE"], 1)
+        self.assertEqual(coerce_settings({"MAX_CONCURRENT_SAME_SIDE": 1.5})["MAX_CONCURRENT_SAME_SIDE"], 1)
+        self.path.write_text('{"MAX_CONCURRENT_SAME_SIDE": 3}', encoding="utf-8")
+        self.assertEqual(load_settings(self.path)["MAX_CONCURRENT_SAME_SIDE"], 3)
 
     def test_flatten_request_is_one_shot(self):
         request_flatten(self.flatten)
