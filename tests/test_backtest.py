@@ -1,0 +1,712 @@
+"""Replay backtester: no lookahead, live P&L math, live guard tokens.
+
+Data tests stay offline: they never download bars or open an IBKR socket.
+"""
+
+from __future__ import annotations
+
+import json
+import os
+import tempfile
+import unittest
+from datetime import date, datetime, timedelta
+from pathlib import Path
+from unittest import mock
+from zoneinfo import ZoneInfo
+
+import pandas as pd
+
+from backtest import (
+    IBKR_CHUNK_DAYS,
+    SLOPE_GRID,
+    Bar,
+    GuardMode,
+    Step,
+    TRADE_SYMBOLS,
+    _fetch_ibkr_24h,
+    _ibkr_chunk_anchors,
+    _load_backtest_cache,
+    _load_ibkr,
+    _load_yfinance,
+    _save_backtest_cache,
+    anchor_bracket,
+    completed_frame,
+    decide_entry,
+    flatten_ohlc_download,
+    frames_as_of,
+    load_market_data,
+    network_sources_enabled,
+    pad_to_sessions,
+    replay_session_dates,
+    simulate,
+    slip_price,
+    synthesize_frames,
+)
+from eod_chart import normalize_bars
+from config import FUTURE_TICK
+from data_fetcher import resample_ohlc
+from settings_store import coerce_settings
+from signals import evaluate_frame
+from trader import (
+    directional_strike_state,
+    dollars_from_percent,
+    futures_pnl,
+    guardrail_decision,
+    open_blackout_reason,
+    round_tick,
+    scaled_bracket_prices,
+    select_basket_candidates,
+    strike_lockout_reason,
+    trend_slope_reason,
+)
+
+CT = ZoneInfo("America/Chicago")
+COMMISSION = 0.62
+
+
+def _settings(**overrides):
+    raw = {
+        "RSI_OVERSOLD": 30,
+        "RSI_OVERBOUGHT": 70,
+        "ENABLE_AUTO_TRADE": True,
+        "MAX_SHARES_PER_TRADE": 3,
+        "STOP_LOSS_PCT": 0.12,
+        "TAKE_PROFIT_PCT": 0.24,
+        "TRAIL_PCT": 0.12,
+        "MAX_DAILY_LOSS": 500,
+        "MAX_CONCURRENT_POSITIONS": 3,
+        "MAX_CONCURRENT_SAME_SIDE": 1,
+        "COOLDOWN_LOSS_MINUTES": 20,
+        "COOLDOWN_WIN_MINUTES": 5,
+        "RTH_START_CT": "08:45",
+        "RTH_END_CT": "14:55",
+        "OPEN_BLACKOUT_START_CT": "08:30",
+        "OPEN_BLACKOUT_END_CT": "08:50",
+        "EMA_SLOPE_ATR_MULTIPLIER": 0.20,
+        "DISCORD_WEBHOOK_URL": "",
+    }
+    raw.update(overrides)
+    return coerce_settings(raw)
+
+
+def _ramp(start: str, count: int, price: float = 5000.0) -> pd.DataFrame:
+    opened = pd.Timestamp(start)
+    if opened.tzinfo is None:
+        opened = opened.tz_localize("UTC")
+    rows = []
+    for index in range(count):
+        close = price + index * 0.25
+        rows.append(
+            {
+                "date": opened + pd.Timedelta(minutes=index),
+                "open": close - 0.25,
+                "high": close + 0.25,
+                "low": close - 0.50,
+                "close": close,
+            }
+        )
+    return pd.DataFrame(rows)
+
+
+def _at(hour: int, minute: int, day: int = 14) -> datetime:
+    return datetime(2026, 12, day, hour, minute, tzinfo=CT)
+
+
+def _alert(symbol: str, direction: str, price: float) -> dict:
+    return {
+        "symbol": symbol,
+        "direction": direction,
+        "score": 2,
+        "reference_price": price,
+        "type": f"{symbol} TTF",
+    }
+
+
+def _row(symbol: str, price: float, rsi: float) -> dict:
+    return {
+        "symbol": symbol,
+        "rsi": {1: rsi, 3: rsi, 5: rsi},
+        "close": {1: price},
+        "ema9": {1: price},
+        "avg_range": {1: 1.0},
+    }
+
+
+class LookaheadTests(unittest.TestCase):
+    def test_future_bars_cannot_change_rsi_or_five_minute_slope(self):
+        frame = _ramp("2026-12-14 12:00:00", 160, price=5000.0)
+        # Close of bar index 129: 130 completed 1m bars, 26 completed 5m bars.
+        as_of = pd.Timestamp("2026-12-14 12:00:00", tz="UTC") + pd.Timedelta(minutes=130)
+        before = frames_as_of(frame, as_of)
+        rsi_before = evaluate_frame(before[1], 1, now=as_of)["rsi"]
+        slope_before = evaluate_frame(before[5], 5, now=as_of)["ema20_slope_5m"]
+        self.assertIsNotNone(slope_before)
+
+        future = frame.copy()
+        future.loc[130:, ["open", "high", "low", "close"]] = [1.0, 1.0e9, 1.0, 1.0e9]
+        after = frames_as_of(future, as_of)
+        self.assertEqual(evaluate_frame(after[1], 1, now=as_of)["rsi"], rsi_before)
+        self.assertEqual(evaluate_frame(after[5], 5, now=as_of)["ema20_slope_5m"], slope_before)
+        last_open = pd.to_datetime(after[5]["date"].iloc[-1], utc=True)
+        self.assertLessEqual(last_open + pd.Timedelta(minutes=5), as_of)
+
+    def test_partial_five_minute_bucket_is_dropped(self):
+        # Opens 20:00 through 20:06 UTC. At 20:07 the 20:00 bucket has closed
+        # and the 20:05 bucket is only two minutes old.
+        frame = _ramp("2026-12-14 20:00:00", 7, price=100.0)
+        frame.loc[frame.index[-2]:, ["open", "high", "low", "close"]] = [1.0, 1.0e9, 1.0, 1.0e9]
+        as_of = pd.Timestamp("2026-12-14 20:07:00", tz="UTC")
+        visible = frames_as_of(frame, as_of)
+        five = visible[5]
+        self.assertIsNotNone(five)
+        self.assertEqual(len(five), 1)
+        self.assertNotEqual(float(five["close"].iloc[-1]), 1.0e9)
+        # The unfiltered resample still contains the partial bucket, so the
+        # drop is doing real work rather than the resample never emitting it.
+        one = completed_frame(frame, as_of, 1)
+        raw = resample_ohlc(one, 5)
+        self.assertGreaterEqual(len(raw), 2)
+        self.assertLess(len(five), len(raw))
+
+    def test_windowed_frames_match_full_history_tail_without_lookahead(self):
+        from backtest import _frames_as_of_windowed
+
+        frame = _ramp("2026-12-14 12:00:00", 160, price=5000.0)
+        as_of = pd.Timestamp("2026-12-14 12:00:00", tz="UTC") + pd.Timedelta(minutes=130)
+        full = frames_as_of(frame, as_of)
+        windowed = _frames_as_of_windowed(frame, as_of, warmup_bars=50)
+        self.assertEqual(len(windowed[1]), 50)
+        self.assertEqual(float(windowed[1]["close"].iloc[-1]), float(full[1]["close"].iloc[-1]))
+        self.assertEqual(float(windowed[5]["close"].iloc[-1]), float(full[5]["close"].iloc[-1]))
+        last_open = pd.to_datetime(windowed[5]["date"].iloc[-1], utc=True)
+        self.assertLessEqual(last_open + pd.Timedelta(minutes=5), as_of)
+        same = _frames_as_of_windowed(frame, as_of, warmup_bars=10000)
+        self.assertEqual(
+            evaluate_frame(same[1], 1, now=as_of)["rsi"],
+            evaluate_frame(full[1], 1, now=as_of)["rsi"],
+        )
+
+
+class PnlTests(unittest.TestCase):
+    def test_tp1_then_stop_matches_futures_pnl_minus_commission(self):
+        reference = 6000.0
+        tick = FUTURE_TICK["MES"]
+        fill = slip_price("BUY", reference, tick, 1)
+        bracket = anchor_bracket("SPY", "BUY", reference, fill, None, 0.12, 0.24)
+        self.assertIsNotNone(bracket)
+        prices = scaled_bracket_prices(
+            "BUY",
+            reference,
+            stop_dollars=dollars_from_percent(reference, 0.12),
+            target_dollars=dollars_from_percent(reference, 0.24),
+            entry_offset=0,
+            tick=tick,
+        )
+        shift = fill - prices[0]
+        self.assertEqual(bracket["tp1"], round_tick(prices[1] + shift, tick))
+        self.assertEqual(bracket["stop"], round_tick(prices[3] + shift, tick))
+        self.assertLess(bracket["tp1"], bracket["tp2"])
+        self.assertLess(bracket["stop"], fill)
+
+        signal = Step(
+            time=_at(10, 0),
+            bars={"SPY": Bar(reference, reference, reference, reference)},
+            alerts=[_alert("SPY", "LONG", reference)],
+            rows=[_row("SPY", reference, 20.0)],
+            trend5={},
+            ema50={},
+        )
+        # High tags TP1 only. Low stays above the stop.
+        fill_bar = Step(
+            time=_at(10, 1),
+            bars={
+                "SPY": Bar(
+                    reference,
+                    bracket["tp1"],
+                    bracket["stop"] + tick,
+                    reference,
+                )
+            },
+            alerts=[],
+            rows=[],
+            trend5={},
+            ema50={},
+        )
+        stop_bar = Step(
+            time=_at(10, 2),
+            bars={"SPY": Bar(reference, reference, bracket["stop"] - 1.0, reference)},
+            alerts=[],
+            rows=[],
+            trend5={},
+            ema50={},
+        )
+        mode = GuardMode("protected", True, True, True, max_same_side=1)
+        result = simulate([signal, fill_bar, stop_bar], _settings(), mode, commission=COMMISSION, slippage_ticks=1)
+        self.assertEqual(len(result.trades), 1)
+        legs = result.trades[0]["legs"]
+        self.assertEqual([leg["type"] for leg in legs], ["TP1", "STOP"])
+        self.assertEqual(legs[0]["qty"], 1)
+        self.assertEqual(legs[1]["qty"], 2)
+        self.assertEqual(legs[0]["price"], bracket["tp1"])
+        stop_fill = slip_price("SELL", bracket["stop"], tick, 1)
+        self.assertEqual(legs[1]["price"], stop_fill)
+        # TP1 alone must not arm the runner trail: the rest exits at the
+        # initial stop, not at breakeven.
+        self.assertNotEqual(legs[1]["type"], "RUNNER")
+        gross = futures_pnl("SPY", "BUY", fill, bracket["tp1"], 1) + futures_pnl(
+            "SPY", "BUY", fill, stop_fill, 2
+        )
+        expected = gross - COMMISSION * (3 + 1 + 2)
+        self.assertAlmostEqual(result.trades[0]["pnl"], expected, places=6)
+        self.assertAlmostEqual(result.net_pnl, expected, places=6)
+        self.assertAlmostEqual(result.trades[0]["entry_price"], fill, places=6)
+
+
+class GuardParityTests(unittest.TestCase):
+    def _decide(self, mode: GuardMode, now: datetime, alert: dict, **kwargs):
+        defaults = dict(
+            guards=mode,
+            settings=_settings(),
+            position_qty=0.0,
+            pending_entries=0,
+            concurrent_positions=0,
+            daily_pnl=0.0,
+            halted=False,
+            last_order_at=None,
+            now_epoch=now.timestamp(),
+            exit_cooldown_active=False,
+            exit_cooldown_kind=None,
+            closed_trades=[],
+            trend_metrics=None,
+            flat_block_reason=None,
+        )
+        defaults.update(kwargs)
+        return decide_entry(alert, now, **defaults)
+
+    def test_blackout_strike_and_slope_tokens_match_trader(self):
+        protected = GuardMode(
+            "protected",
+            blackout=True,
+            strike_lockout=True,
+            ema_slope=True,
+            max_same_side=1,
+            blackout_start="08:30",
+            blackout_end="08:50",
+            slope_multiplier=0.20,
+        )
+        baseline = GuardMode("baseline", False, False, False, max_same_side=3)
+        alert = _alert("SPY", "LONG", 6000.0)
+
+        opening = _at(8, 45)
+        blackout = open_blackout_reason(opening, "08:30", "08:50")
+        self.assertTrue(blackout.startswith("SKIP_OPEN_BLACKOUT"))
+        allowed, reason = self._decide(protected, opening, alert)
+        self.assertFalse(allowed)
+        self.assertEqual(reason, blackout)
+        base_ok, base_reason = self._decide(baseline, opening, alert)
+        self.assertTrue(base_ok)
+        self.assertEqual(base_reason, "ok")
+        # The protected reason is the live guardrail's reason, not a paraphrase.
+        direct_ok, direct_reason = guardrail_decision(
+            symbol="SPY",
+            side="BUY",
+            quantity=3,
+            max_shares=3,
+            position_qty=0.0,
+            pending_entries=0,
+            max_positions=1,
+            last_order_at=None,
+            now=opening.timestamp(),
+            cooldown_seconds=300,
+            daily_pnl=0.0,
+            max_daily_loss=500.0,
+            halted=False,
+            fresh=True,
+            score=2,
+            max_concurrent_positions=3,
+            concurrent_positions=0,
+            rth_open=True,
+            exit_cooldown_active=False,
+            open_blackout_reason=blackout,
+            strike_lockout_reason=None,
+            ema_slope_reason=None,
+        )
+        self.assertEqual((allowed, reason), (direct_ok, direct_reason))
+
+        metrics = {"ema20": 100.0, "slope": -1.0, "atr14": 1.0}
+        slope = trend_slope_reason("LONG", 99.0, metrics, 0.20)
+        self.assertTrue(slope.startswith("SKIP_EMA_SLOPE"))
+        slope_alert = _alert("SPY", "LONG", 99.0)
+        allowed, reason = self._decide(protected, _at(10, 0), slope_alert, trend_metrics=metrics)
+        self.assertEqual(reason, slope)
+        base_ok, base_reason = self._decide(baseline, _at(10, 0), slope_alert, trend_metrics=metrics)
+        self.assertTrue(base_ok, base_reason)
+
+        losses = [
+            {"status": "CLOSED", "direction": "LONG", "pnl": -10.0, "closed_at": "2026-12-14T09:00:00-06:00"},
+            {"status": "CLOSED", "direction": "LONG", "pnl": -5.0, "closed_at": "2026-12-14T10:00:00-06:00"},
+        ]
+        locked = strike_lockout_reason(directional_strike_state(losses, now=_at(11, 0)), "LONG")
+        self.assertTrue(locked.startswith("SKIP_2STRIKE_LOCKOUT"))
+        allowed, reason = self._decide(protected, _at(11, 0), alert, closed_trades=losses)
+        self.assertEqual(reason, locked)
+        base_ok, base_reason = self._decide(baseline, _at(11, 0), alert, closed_trades=losses)
+        self.assertTrue(base_ok, base_reason)
+
+    def test_basket_rank_count_matches_live_same_side_cap(self):
+        alerts = [
+            _alert("SPY", "LONG", 6000.0),
+            _alert("QQQ", "LONG", 21000.0),
+            _alert("IWM", "LONG", 2500.0),
+        ]
+        rows = [
+            _row("SPY", 6000.0, 15.0),
+            _row("QQQ", 21000.0, 18.0),
+            _row("IWM", 2500.0, 22.0),
+        ]
+        _selected, skipped = select_basket_candidates(
+            alerts, rows, _settings(), open_side_counts={"LONG": 0, "SHORT": 0}, max_same_side=1
+        )
+        self.assertEqual(len(skipped), 2)
+        self.assertEqual({item["symbol"] for item in skipped}, {"QQQ", "IWM"})
+
+        def bars_for(price):
+            return Bar(price, price, price, price)
+
+        steps = [
+            Step(
+                time=_at(10, 0),
+                bars={
+                    "SPY": bars_for(6000.0),
+                    "QQQ": bars_for(21000.0),
+                    "IWM": bars_for(2500.0),
+                },
+                alerts=alerts,
+                rows=rows,
+                trend5={},
+                ema50={},
+            ),
+            Step(
+                time=_at(10, 1),
+                bars={
+                    "SPY": bars_for(6000.0),
+                    "QQQ": bars_for(21000.0),
+                    "IWM": bars_for(2500.0),
+                },
+                alerts=[],
+                rows=[],
+                trend5={},
+                ema50={},
+            ),
+        ]
+        protected = simulate(
+            steps,
+            _settings(),
+            GuardMode("protected", True, True, True, max_same_side=1),
+            commission=COMMISSION,
+        )
+        baseline = simulate(
+            steps,
+            _settings(),
+            GuardMode("baseline", False, False, False, max_same_side=3),
+            commission=COMMISSION,
+        )
+        self.assertEqual(protected.blocks["SKIP_BASKET_RANK"], len(skipped))
+        self.assertEqual(len(protected.trades), 1)
+        self.assertEqual(protected.trades[0]["symbol"], "SPY")
+        self.assertEqual(baseline.blocks["SKIP_BASKET_RANK"], 0)
+        self.assertEqual(len(baseline.trades), 3)
+        self.assertEqual(baseline.blocks["SKIP_OPEN_BLACKOUT"], 0)
+        self.assertEqual(baseline.blocks["SKIP_2STRIKE_LOCKOUT"], 0)
+        self.assertEqual(baseline.blocks["SKIP_EMA_SLOPE"], 0)
+
+
+class DownloadParseTests(unittest.TestCase):
+    def test_yfinance_multiindex_title_case_becomes_bars(self):
+        index = pd.date_range("2026-12-14 15:30", periods=2, freq="min", tz="UTC")
+        columns = pd.MultiIndex.from_tuples(
+            [("Open", "ES=F"), ("High", "ES=F"), ("Low", "ES=F"), ("Close", "ES=F")]
+        )
+        raw = pd.DataFrame(
+            [[100.0, 101.0, 99.0, 100.5], [100.5, 102.0, 100.0, 101.25]],
+            index=index,
+            columns=columns,
+        )
+        raw.index.name = "Datetime"
+        rows = normalize_bars(flatten_ohlc_download(raw))
+        self.assertEqual(len(rows), 2)
+        self.assertEqual(rows[0]["open"], 100.0)
+        self.assertEqual(rows[1]["close"], 101.25)
+
+        flipped = pd.DataFrame(
+            [[1.0, 2.0, 0.5, 1.5]],
+            index=index[:1],
+            columns=pd.MultiIndex.from_tuples(
+                [("ES=F", "Open"), ("ES=F", "High"), ("ES=F", "Low"), ("ES=F", "Close")]
+            ),
+        )
+        flipped.index.name = "Datetime"
+        flipped_rows = normalize_bars(flatten_ohlc_download(flipped))
+        self.assertEqual(len(flipped_rows), 1)
+        self.assertEqual(flipped_rows[0]["low"], 0.5)
+
+
+class OfflineDataTests(unittest.TestCase):
+    def _offline_env(self):
+        env = os.environ.copy()
+        env.pop("BACKTEST_ALLOW_NETWORK", None)
+        return env
+
+    def test_network_loaders_stay_inert_without_opt_in(self):
+        with mock.patch.dict(os.environ, self._offline_env(), clear=True):
+            self.assertFalse(network_sources_enabled())
+            with mock.patch("backtest._load_yfinance_network", side_effect=AssertionError("yfinance")):
+                grouped = _load_yfinance(7)
+            with mock.patch("backtest._load_ibkr_network", side_effect=AssertionError("ibkr")):
+                ibkr = _load_ibkr(5)
+        self.assertEqual(sum(len(rows) for rows in grouped.values()), 0)
+        self.assertEqual(sum(len(rows) for rows in ibkr.values()), 0)
+
+    def test_opt_in_is_required_before_a_download_function_runs(self):
+        calls = []
+
+        def _fake_download(days):
+            calls.append(days)
+            return {symbol: [] for symbol in TRADE_SYMBOLS}
+
+        with mock.patch.dict(os.environ, {"BACKTEST_ALLOW_NETWORK": "1"}):
+            with mock.patch("backtest._load_yfinance_network", side_effect=_fake_download):
+                _load_yfinance(2)
+        self.assertEqual(calls, [2])
+
+    def test_auto_yfinance_and_ibkr_sources_never_touch_the_network(self):
+        missing = Path(tempfile.gettempdir()) / "backtest-missing-cache.json"
+        if missing.exists():
+            missing.unlink()
+        with mock.patch.dict(os.environ, self._offline_env(), clear=True):
+            with mock.patch("backtest._load_yfinance_network", side_effect=AssertionError("yfinance")):
+                with mock.patch("backtest._load_ibkr_network", side_effect=AssertionError("ibkr")):
+                    with mock.patch("eod_chart.bars_from_ibkr_historical", side_effect=AssertionError("gateway")):
+                        auto, auto_meta = load_market_data(
+                            "auto", days=1, synthetic_days=1, cache_path=missing
+                        )
+                        yahoo, _yahoo_meta = load_market_data(
+                            "yfinance", days=7, synthetic_days=0, cache_path=missing
+                        )
+                        ibkr, ibkr_meta = load_market_data(
+                            "ibkr", days=7, synthetic_days=0, cache_path=missing
+                        )
+        self.assertEqual(auto_meta["source"], "synthetic")
+        self.assertEqual(len(replay_session_dates(auto)), 1)
+        self.assertEqual(yahoo, {})
+        self.assertEqual(ibkr, {})
+        self.assertIn("local cache", ibkr_meta["error"])
+
+    def test_synthetic_days_pad_a_short_cache_and_keep_real_prints(self):
+        cached_day = date(2026, 12, 16)
+        stamp = datetime(2026, 12, 16, 10, 0, tzinfo=CT)
+        cached = pd.DataFrame(
+            {"date": [stamp], "open": [7200.0], "high": [7201.0], "low": [7199.0], "close": [7200.5]}
+        )
+        frames = {symbol: cached.copy() for symbol in TRADE_SYMBOLS}
+        merged, info = pad_to_sessions(frames, 3)
+        self.assertEqual(info["cached_replay_sessions"], 1)
+        self.assertEqual(info["synthetic_sessions"], 2)
+        self.assertEqual(len(replay_session_dates(merged)), 3)
+        self.assertTrue((merged["SPY"]["close"] == 7200.5).any())
+        self.assertTrue(all(date.fromisoformat(day) < cached_day for day in info["synthetic_dates"]))
+        self.assertTrue(all(date.fromisoformat(day).weekday() < 5 for day in info["synthetic_dates"]))
+
+        untouched, same = pad_to_sessions(frames, 1)
+        self.assertEqual(same["synthetic_sessions"], 0)
+        self.assertEqual(len(untouched["SPY"]), 1)
+
+    def test_synthetic_bars_are_valid_ohlc_inside_the_replay_window(self):
+        day = date(2026, 12, 16)
+        frames = synthesize_frames([day])
+        self.assertEqual(replay_session_dates(frames), [day])
+        for frame in frames.values():
+            self.assertGreater(len(frame), 400)
+            high_ok = frame["high"] >= frame[["open", "close"]].max(axis=1)
+            low_ok = frame["low"] <= frame[["open", "close"]].min(axis=1)
+            self.assertTrue(bool(high_ok.all()))
+            self.assertTrue(bool(low_ok.all()))
+
+    def test_load_market_data_uses_cache_then_synthetic_days(self):
+        cached_day = date(2026, 12, 16)
+        start = datetime(2026, 12, 16, 10, 0, tzinfo=CT)
+        payload = {"date": cached_day.isoformat(), "bars": {}}
+        for symbol, price in (("SPY", 7200.25), ("QQQ", 26000.25), ("IWM", 2600.2)):
+            payload["bars"][symbol] = [
+                {
+                    "t": (start + timedelta(minutes=index)).isoformat(),
+                    "o": price,
+                    "h": price + 1.0,
+                    "l": price - 1.0,
+                    "c": price,
+                }
+                for index in range(20)
+            ]
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "intraday_bars.json"
+            path.write_text(json.dumps(payload), encoding="utf-8")
+            with mock.patch.dict(os.environ, self._offline_env(), clear=True):
+                with mock.patch("backtest._load_yfinance_network", side_effect=AssertionError("yfinance")):
+                    with mock.patch("backtest._load_ibkr_network", side_effect=AssertionError("ibkr")):
+                        frames, meta = load_market_data(
+                            "auto", days=7, synthetic_days=3, cache_path=path
+                        )
+        self.assertEqual(meta["source"], "cache+synthetic")
+        self.assertEqual(meta["cached_replay_sessions"], 1)
+        self.assertEqual(meta["synthetic_sessions"], 2)
+        self.assertEqual(len(replay_session_dates(frames)), 3)
+        self.assertTrue((frames["SPY"]["close"] == 7200.25).any())
+        self.assertIsNone(meta["error"])
+
+
+class IbkrCacheTests(unittest.TestCase):
+    """24h IBKR fetch + backtest_bars_cache.json, all with fake sockets."""
+
+    def _offline_env(self):
+        env = os.environ.copy()
+        env.pop("BACKTEST_ALLOW_NETWORK", None)
+        return env
+
+    def _grouped_rows(self, count=60):
+        start = datetime(2026, 12, 16, 0, 0, tzinfo=CT)
+        grouped = {}
+        for symbol, price in (("SPY", 7200.25), ("QQQ", 26000.25), ("IWM", 2600.2)):
+            grouped[symbol] = [
+                {
+                    "time": start + timedelta(minutes=index),
+                    "open": price,
+                    "high": price + 1.0,
+                    "low": price - 1.0,
+                    "close": price,
+                }
+                for index in range(count)
+            ]
+        return grouped
+
+    def test_save_and_load_backtest_cache_roundtrip(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "backtest_bars_cache.json"
+            _save_backtest_cache(
+                self._grouped_rows(),
+                path,
+                contracts={"MES": "MESH7", "MNQ": "MNQH7", "M2K": "M2KH7"},
+            )
+            raw = json.loads(path.read_text(encoding="utf-8"))
+            self.assertFalse(raw["use_rth"])
+            self.assertEqual(raw["bar_size"], "1 min")
+            self.assertEqual(raw["contracts"]["MNQ"], "MNQH7")
+            loaded = _load_backtest_cache(path)
+        for symbol in TRADE_SYMBOLS:
+            self.assertEqual(len(loaded[symbol]), 60)
+            self.assertEqual(loaded[symbol][0]["close"], loaded[symbol][-1]["close"])
+
+    def test_auto_loads_backtest_cache_without_network(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "backtest_bars_cache.json"
+            _save_backtest_cache(self._grouped_rows(), path)
+            with mock.patch.dict(os.environ, self._offline_env(), clear=True):
+                with mock.patch("backtest._load_yfinance_network", side_effect=AssertionError("yfinance")):
+                    with mock.patch("backtest._load_ibkr_network", side_effect=AssertionError("ibkr")):
+                        frames, meta = load_market_data(
+                            "auto",
+                            days=7,
+                            synthetic_days=0,
+                            backtest_cache_path=path,
+                        )
+        self.assertEqual(meta["source"], "backtest-cache")
+        self.assertEqual(meta["bars_cache"], str(path))
+        self.assertIsNone(meta["error"])
+        self.assertEqual(len(frames["SPY"]), 60)
+
+    def test_fetch_ibkr_flag_allows_ibkr_but_env_alone_gates_it(self):
+        calls = []
+
+        def _fake_network(days, cache_path=None):
+            calls.append((days, cache_path))
+            return self._grouped_rows()
+
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "backtest_bars_cache.json"
+            _save_backtest_cache(self._grouped_rows(), path)
+            with mock.patch.dict(os.environ, self._offline_env(), clear=True):
+                with mock.patch("backtest._load_ibkr_network", side_effect=_fake_network):
+                    frames, meta = load_market_data(
+                        "ibkr",
+                        days=30,
+                        synthetic_days=0,
+                        backtest_cache_path=path,
+                        fetch_ibkr=True,
+                    )
+            self.assertEqual(calls, [(30, path)])
+            self.assertEqual(meta["source"], "ibkr")
+            self.assertEqual(len(frames["SPY"]), 60)
+
+            calls.clear()
+            with mock.patch.dict(os.environ, self._offline_env(), clear=True):
+                with mock.patch("backtest._load_ibkr_network", side_effect=AssertionError("ibkr")):
+                    frames, meta = load_market_data(
+                        "ibkr",
+                        days=30,
+                        synthetic_days=0,
+                        backtest_cache_path=path,
+                    )
+            self.assertEqual(calls, [])
+            self.assertEqual(meta["source"], "backtest-cache")
+            self.assertEqual(len(frames["SPY"]), 60)
+
+    def test_fetch_ibkr_24h_uses_useth_false_and_merges_chunks(self):
+        from types import SimpleNamespace
+
+        class _FakeIB:
+            def __init__(self):
+                self.calls = []
+
+            def sleep(self, seconds):
+                return None
+
+            def reqHistoricalData(self, contract, **kwargs):
+                self.calls.append((contract, kwargs))
+                end = kwargs["endDateTime"]
+                return [
+                    SimpleNamespace(
+                        date=end - timedelta(minutes=back),
+                        open=100.0,
+                        high=101.0,
+                        low=99.0,
+                        close=100.5,
+                    )
+                    for back in (2, 1, 0)
+                ]
+
+        fake = _FakeIB()
+        contracts = {
+            "MES": SimpleNamespace(symbol="MES", localSymbol="MESH7"),
+            "MNQ": SimpleNamespace(symbol="MNQ", localSymbol="MNQH7"),
+            "M2K": SimpleNamespace(symbol="M2K", localSymbol="M2KH7"),
+        }
+        fixed_now = datetime(2026, 12, 18, 1, 47, tzinfo=CT)
+        anchors = _ibkr_chunk_anchors(30, now=fixed_now, chunk_days=IBKR_CHUNK_DAYS)
+        grouped, labels = _fetch_ibkr_24h(30, ib=fake, contracts=contracts, now=fixed_now)
+        self.assertEqual(labels, {"MES": "MESH7", "MNQ": "MNQH7", "M2K": "M2KH7"})
+        # At least the 3 symbols x anchors weekly chunks; the fake bars are
+        # sparse, so the gap-fill pass legitimately adds daily requests.
+        self.assertGreaterEqual(len(fake.calls), 3 * len(anchors))
+        for _contract, kwargs in fake.calls:
+            self.assertFalse(kwargs["useRTH"])
+            self.assertEqual(kwargs["barSizeSetting"], "1 min")
+            self.assertEqual(kwargs["whatToShow"], "TRADES")
+            self.assertTrue(kwargs["durationStr"].endswith(" D"))
+        for symbol in TRADE_SYMBOLS:
+            self.assertGreaterEqual(len(grouped[symbol]), 3 * len(anchors))
+
+    def test_slope_grid_includes_040(self):
+        self.assertIn(0.40, SLOPE_GRID)
+
+
+if __name__ == "__main__":
+    unittest.main()
