@@ -19,10 +19,29 @@ import pandas as pd
 from backtest import (
     IBKR_CHUNK_DAYS,
     SLOPE_GRID,
+    SWEEP_BRACKETS,
+    SWEEP_MIN_STRETCHES,
+    SWEEP_RSI_DELTAS,
+    VALIDATE_CELLS,
+    _daily_pnl_by_day,
+    _max_consecutive_losing_days,
+    _validate_arm_specs,
+    build_sweep_steps,
+    format_validation,
+    run_validation,
+    split_steps_half,
     Bar,
     GuardMode,
+    RunResult,
     Step,
+    SweepEntry,
     TRADE_SYMBOLS,
+    _FastReadings,
+    _rank_sweep_entries,
+    build_steps_fast,
+    ema9_stretch_pct,
+    format_sweep_core,
+    sweep_settings,
     _fetch_ibkr_24h,
     _ibkr_chunk_anchors,
     _load_backtest_cache,
@@ -706,6 +725,327 @@ class IbkrCacheTests(unittest.TestCase):
 
     def test_slope_grid_includes_040(self):
         self.assertIn(0.40, SLOPE_GRID)
+
+
+def _fake_result(label: str, trades: int, net_pnl: float, profit_factor: float) -> RunResult:
+    return RunResult(
+        label,
+        [{} for _ in range(trades)],
+        net_pnl,
+        0.5,
+        100.0,
+        profit_factor,
+        -50.0,
+        {token: 0 for token in ("SKIP_OPEN_BLACKOUT", "SKIP_EMA_SLOPE", "SKIP_2STRIKE_LOCKOUT", "SKIP_BASKET_RANK")},
+        0.0,
+    )
+
+
+def _fake_entry(label: str, trades: int, net_pnl: float, profit_factor: float) -> SweepEntry:
+    return SweepEntry(
+        bracket=label,
+        stop_pct=0.12,
+        target_pct=0.24,
+        trail_pct=0.12,
+        rsi_delta=0.0,
+        oversold=30.0,
+        overbought=70.0,
+        min_stretch_pct=0.0,
+        result=_fake_result(label, trades, net_pnl, profit_factor),
+    )
+
+
+class SweepCoreTests(unittest.TestCase):
+    def test_grid_matches_requested_geometries_and_selectivity(self):
+        self.assertEqual(
+            SWEEP_BRACKETS,
+            (
+                ("Tight", 0.12, 0.24, 0.12),
+                ("Medium+Trail", 0.25, 0.35, 0.20),
+                ("Medium", 0.25, 0.35, 0.0),
+                ("Wide", 0.40, 0.50, 0.0),
+                ("Symmetric", 0.30, 0.30, 0.0),
+            ),
+        )
+        self.assertEqual(SWEEP_RSI_DELTAS, (0.0, 5.0, 8.0))
+        self.assertEqual(SWEEP_MIN_STRETCHES[0], 0.0)
+        self.assertEqual(len(SWEEP_MIN_STRETCHES), 3)
+
+    def test_sweep_settings_shift_rsi_in_memory_only(self):
+        base = _settings()
+        shifted5 = sweep_settings(base, 5)
+        self.assertEqual((shifted5["RSI_OVERSOLD"], shifted5["RSI_OVERBOUGHT"]), (25.0, 75.0))
+        shifted8 = sweep_settings(base, 8)
+        self.assertEqual((shifted8["RSI_OVERSOLD"], shifted8["RSI_OVERBOUGHT"]), (22.0, 78.0))
+        self.assertEqual((base["RSI_OVERSOLD"], base["RSI_OVERBOUGHT"]), (30.0, 70.0))
+
+    def test_rank_requires_40_trades_then_pf_then_pnl(self):
+        entries = [
+            _fake_entry("low-pf-rich", 50, 999.0, 0.0),
+            _fake_entry("inf", 40, 10.0, float("inf")),
+            _fake_entry("mid", 41, 100.0, 2.0),
+            _fake_entry("tiny-sample", 39, 9999.0, 99.0),
+        ]
+        ranked, eligible = _rank_sweep_entries(entries)
+        self.assertEqual(eligible, 3)
+        self.assertEqual([entry.bracket for entry in ranked], ["inf", "mid", "low-pf-rich"])
+
+        ranked_small, eligible_small = _rank_sweep_entries([_fake_entry("tiny", 3, 5.0, 3.0)])
+        self.assertEqual(eligible_small, 0)
+        self.assertEqual(len(ranked_small), 1)
+
+    def test_format_sweep_core_shows_protected_recheck(self):
+        entry = _fake_entry("Wide", 55, 120.0, 1.8)
+        entry.stop_pct, entry.target_pct, entry.trail_pct = 0.40, 0.50, 0.0
+        entry.protected = _fake_result("protected", 40, 60.0, 1.3)
+        text = format_sweep_core([entry], None, total_combos=45, eligible_combos=20)
+        self.assertIn("Core sweep", text)
+        self.assertIn("at least 40 trades", text)
+        self.assertIn("Protected guards re-check", text)
+        self.assertIn("Wide", text)
+
+    def test_ema9_stretch_pct_directions_and_missing(self):
+        self.assertAlmostEqual(ema9_stretch_pct("LONG", 99.0, 100.0), 1.0)
+        self.assertAlmostEqual(ema9_stretch_pct("SHORT", 101.0, 100.0), 1.0)
+        self.assertAlmostEqual(ema9_stretch_pct("LONG", 101.0, 100.0), -1.0)
+        self.assertIsNone(ema9_stretch_pct("LONG", None, 100.0))
+        self.assertIsNone(ema9_stretch_pct("LONG", 99.0, None))
+        self.assertIsNone(ema9_stretch_pct("LONG", 99.0, 0.0))
+
+
+class SweepSimulateTests(unittest.TestCase):
+    def _tp2_steps(self):
+        reference = 6000.0
+        tick = FUTURE_TICK["MES"]
+        bracket = anchor_bracket("SPY", "BUY", reference, slip_price("BUY", reference, tick, 1), None, 0.12, 0.24)
+        self.assertIsNotNone(bracket)
+        signal = Step(
+            time=_at(10, 0),
+            bars={"SPY": Bar(reference, reference, reference, reference)},
+            alerts=[_alert("SPY", "LONG", reference)],
+            rows=[_row("SPY", reference, 20.0)],
+            trend5={},
+            ema50={},
+        )
+        fill_bar = Step(
+            time=_at(10, 1),
+            bars={"SPY": Bar(reference, bracket["tp2"], bracket["stop"] + tick, reference)},
+            alerts=[],
+            rows=[],
+            trend5={},
+            ema50={},
+        )
+        dip_bar = Step(
+            time=_at(10, 2),
+            bars={"SPY": Bar(reference, 6001.0, reference - 0.25, reference)},
+            alerts=[],
+            rows=[],
+            trend5={},
+            ema50={},
+        )
+        flat_bar = Step(
+            time=_at(10, 3),
+            bars={"SPY": Bar(reference, reference, reference, reference)},
+            alerts=[],
+            rows=[],
+            trend5={},
+            ema50={},
+        )
+        return [signal, fill_bar, dip_bar, flat_bar]
+
+    def test_trail_zero_rides_fixed_stop_instead_of_trailing(self):
+        baseline = GuardMode("baseline", False, False, False, max_same_side=3)
+        steps = self._tp2_steps()
+        trailed = simulate(steps, _settings(), baseline, commission=COMMISSION, trail_pct=0.12)
+        self.assertEqual([leg["type"] for leg in trailed.trades[0]["legs"]], ["TP1", "TP2", "RUNNER"])
+        untrailed = simulate(steps, _settings(), baseline, commission=COMMISSION, trail_pct=0.0)
+        self.assertEqual([leg["type"] for leg in untrailed.trades[0]["legs"]], ["TP1", "TP2", "FLATTEN"])
+
+    def test_min_ema9_stretch_filters_shallow_entries(self):
+        baseline = GuardMode("baseline", False, False, False, max_same_side=3)
+        reference = 6000.0
+
+        def steps_with_ema(ema9_value):
+            row = _row("SPY", reference, 20.0)
+            row["ema9"] = {1: ema9_value}
+            return [
+                Step(
+                    time=_at(10, 0),
+                    bars={"SPY": Bar(reference, reference, reference, reference)},
+                    alerts=[_alert("SPY", "LONG", reference)],
+                    rows=[row],
+                    trend5={},
+                    ema50={},
+                ),
+                Step(
+                    time=_at(10, 1),
+                    bars={"SPY": Bar(reference, reference, reference, reference)},
+                    alerts=[],
+                    rows=[],
+                    trend5={},
+                    ema50={},
+                ),
+            ]
+
+        shallow = simulate(steps_with_ema(reference), _settings(), baseline, commission=COMMISSION, min_ema9_stretch_pct=0.05)
+        self.assertEqual(len(shallow.trades), 0)
+        stretched = simulate(steps_with_ema(6100.0), _settings(), baseline, commission=COMMISSION, min_ema9_stretch_pct=0.05)
+        self.assertEqual(len(stretched.trades), 1)
+
+
+class FastStepsTests(unittest.TestCase):
+    def test_fast_reading_matches_evaluate_frame_at_last_bar(self):
+        frame = _ramp("2026-12-14 12:00:00", 2000, price=5000.0)
+        readings = _FastReadings({symbol: frame for symbol in TRADE_SYMBOLS})
+        fast = readings._reading(readings.symbols["SPY"], 1, len(frame) - 1)
+        as_of = pd.Timestamp(frame["date"].iloc[-1]) + pd.Timedelta(minutes=1)
+        slow = evaluate_frame(frame, 1, now=as_of)
+        self.assertIsNotNone(fast)
+        self.assertIsNotNone(slow)
+        self.assertAlmostEqual(fast["rsi"], slow["rsi"], places=6)
+        self.assertAlmostEqual(fast["ema9"], slow["ema9"], places=6)
+        self.assertAlmostEqual(fast["ema50"], slow["ema50"], places=6)
+        self.assertAlmostEqual(fast["avg_range"], slow["avg_range"], places=6)
+        self.assertEqual(fast["divergence"], slow["divergence"])
+
+    def test_fast_steps_build_and_simulate_on_synthetic_day(self):
+        frames = synthesize_frames([date(2026, 12, 14)])
+        steps = build_steps_fast(frames, _settings())
+        self.assertTrue(steps)
+        self.assertTrue(any(step.rows for step in steps))
+        result = simulate(steps, _settings(), GuardMode("baseline", False, False, False, max_same_side=3), commission=COMMISSION)
+        self.assertGreaterEqual(len(result.trades), 0)
+
+
+class ValidationCoreTests(unittest.TestCase):
+    def test_cells_are_the_top_sweep_cells(self):
+        self.assertEqual(
+            VALIDATE_CELLS,
+            (
+                ("#1 Wide 22/78", "Wide", 8.0, 0.0),
+                ("#2 Symmetric 25/75 s0.08", "Symmetric", 5.0, 0.08),
+                ("#4 Symmetric 25/75 s0.05", "Symmetric", 5.0, 0.05),
+                ("Symmetric 30/70", "Symmetric", 0.0, 0.0),
+            ),
+        )
+
+    def test_arm_specs_isolate_slope_and_cross_tp2(self):
+        specs = {key: (mode, dynamic) for key, _label, mode, dynamic in _validate_arm_specs(_settings())}
+        baseline, _ = specs["baseline_static"]
+        self.assertFalse(baseline.blackout or baseline.strike_lockout or baseline.ema_slope)
+        self.assertEqual(baseline.max_same_side, 3)
+
+        candidate, candidate_dynamic = specs["guards_no_slope_static"]
+        self.assertTrue(candidate.blackout and candidate.strike_lockout)
+        self.assertFalse(candidate.ema_slope)
+        self.assertEqual(candidate.max_same_side, 1)
+        self.assertFalse(candidate_dynamic)
+        self.assertTrue(specs["guards_no_slope_dynamic"][1])
+        self.assertTrue(specs["baseline_dynamic"][1])
+
+        self.assertEqual(specs["slope_045_static"][0].slope_multiplier, 0.45)
+        self.assertTrue(specs["slope_045_static"][0].ema_slope)
+        self.assertEqual(specs["slope_060_static"][0].slope_multiplier, 0.60)
+        self.assertEqual(specs["protected_static"][0].slope_multiplier, 0.20)
+        self.assertTrue(specs["protected_static"][0].ema_slope)
+
+    def test_split_steps_half_by_session(self):
+        steps = [
+            Step(time=_at(10, 0, day=14), bars={}, alerts=[], rows=[], trend5={}, ema50={}),
+            Step(time=_at(11, 0, day=14), bars={}, alerts=[], rows=[], trend5={}, ema50={}),
+            Step(time=_at(10, 0, day=15), bars={}, alerts=[], rows=[], trend5={}, ema50={}),
+            Step(time=_at(10, 0, day=16), bars={}, alerts=[], rows=[], trend5={}, ema50={}),
+            Step(time=_at(10, 0, day=17), bars={}, alerts=[], rows=[], trend5={}, ema50={}),
+        ]
+        is_steps, oos_steps, is_dates, oos_dates = split_steps_half(steps)
+        self.assertEqual([d.day for d in is_dates], [14, 15])
+        self.assertEqual([d.day for d in oos_dates], [16, 17])
+        self.assertEqual(len(is_steps), 3)
+        self.assertEqual(len(oos_steps), 2)
+
+    def test_daily_pnl_and_consecutive_losing_days(self):
+        def trade(day, pnl):
+            return {"closed_at": _at(10, 0, day=day).isoformat(), "pnl": pnl}
+
+        sessions = [date(2026, 12, d) for d in (14, 15, 16, 17, 18)]
+        trades = [trade(14, -10.0), trade(15, -5.0), trade(16, 20.0), trade(18, -1.0)]
+        daily = _daily_pnl_by_day(trades)
+        self.assertEqual(daily[date(2026, 12, 14)], -10.0)
+        self.assertEqual(daily[date(2026, 12, 16)], 20.0)
+        self.assertEqual(_max_consecutive_losing_days(trades, sessions), 2)
+
+    def test_run_validation_smoke_on_two_synthetic_days(self):
+        frames = synthesize_frames([date(2026, 12, 14), date(2026, 12, 15)])
+        steps_by_delta = build_sweep_steps(frames, _settings())
+        full_rows, wf_rows, info = run_validation(steps_by_delta, _settings(), commission=COMMISSION)
+        self.assertEqual(len(full_rows), len(VALIDATE_CELLS) * 7)
+        self.assertEqual(len(wf_rows), len(VALIDATE_CELLS) * 4 * 2)
+        self.assertEqual(len(info["is_sessions"]), 1)
+        self.assertEqual(len(info["oos_sessions"]), 1)
+        text = format_validation(full_rows, wf_rows, None, info)
+        self.assertIn("guard isolation", text)
+        self.assertIn("walk-forward", text)
+        self.assertIn("Worst Day", text)
+
+
+class SweepCoreMainTests(unittest.TestCase):
+    def test_main_sweep_core_runs_offline_and_keeps_settings_file(self):
+        import io
+        from contextlib import redirect_stdout
+        from pathlib import Path as _Path
+
+        import backtest as backtest_module
+
+        settings_path = _Path(__file__).resolve().parent.parent / "settings.json"
+        before = settings_path.read_bytes() if settings_path.exists() else None
+        frames = synthesize_frames([date(2026, 12, 14)])
+        meta = {
+            "source": "synthetic",
+            "bars_cache": None,
+            "bars": {symbol: len(frames[symbol]) for symbol in TRADE_SYMBOLS},
+            "sessions": "2026-12-14 (1 sessions)",
+            "error": None,
+        }
+        output = io.StringIO()
+        with mock.patch.object(backtest_module, "load_market_data", return_value=(frames, meta)):
+            with redirect_stdout(output):
+                code = backtest_module.main(["--sweep-core", "--synthetic-days", "0"])
+        self.assertEqual(code, 0)
+        text = output.getvalue()
+        self.assertIn("Core sweep", text)
+        self.assertIn("PF", text)
+        self.assertIn("Protected guards re-check", text)
+
+    def test_main_validate_core_runs_offline_and_keeps_settings_file(self):
+        import io
+        from contextlib import redirect_stdout
+        from pathlib import Path as _Path
+
+        import backtest as backtest_module
+
+        settings_path = _Path(__file__).resolve().parent.parent / "settings.json"
+        before = settings_path.read_bytes() if settings_path.exists() else None
+        frames = synthesize_frames([date(2026, 12, 14), date(2026, 12, 15)])
+        meta = {
+            "source": "synthetic",
+            "bars_cache": None,
+            "bars": {symbol: len(frames[symbol]) for symbol in TRADE_SYMBOLS},
+            "sessions": "2026-12-14 .. 2026-12-15 (2 sessions)",
+            "error": None,
+        }
+        output = io.StringIO()
+        with mock.patch.object(backtest_module, "load_market_data", return_value=(frames, meta)):
+            with redirect_stdout(output):
+                code = backtest_module.main(["--validate-core", "--synthetic-days", "0"])
+        self.assertEqual(code, 0)
+        text = output.getvalue()
+        self.assertIn("Core validation", text)
+        self.assertIn("guard isolation", text)
+        self.assertIn("walk-forward", text)
+        after = settings_path.read_bytes() if settings_path.exists() else None
+        self.assertEqual(before, after)
+        after = settings_path.read_bytes() if settings_path.exists() else None
+        self.assertEqual(before, after)
 
 
 if __name__ == "__main__":

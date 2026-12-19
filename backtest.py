@@ -29,7 +29,16 @@ and the asymmetric exit cooldown (``trader.cooldown_seconds_for_exit``).
 ``--compare-guards`` turns only the four new guards off in the baseline
 (opening blackout, 2-strike lockout, 5m EMA slope, basket cap) and sets
 ``MAX_CONCURRENT_SAME_SIDE`` to 3 there. The protected arm enables all four
-with the cap at 1.
+with the cap at 1. ``--sweep-core`` is the offline bracket/selectivity
+diagnostic: the unguarded baseline over bracket geometry x stricter RSI
+thresholds x minimum 9-EMA stretch (see ``SWEEP_*`` constants), ranked by
+Profit Factor then Net PnL at >=40 trades, with protected re-runs on the
+top cells; it builds steps from precomputed full-history readings, holds
+TP2 at its static target, and never writes ``settings.json``.
+``--validate-core`` re-runs the top sweep cells under isolated guard arms
+(slope off / 0.45 / 0.60 / live, static vs dynamic TP2) and a chronological
+first-half/second-half walk-forward split with worst-day and
+consecutive-losing-day stats.
 
 Data stays on disk. ``auto`` reads ``backtest_bars_cache.json`` (real
 24-hour Globex + RTH 1m bars, ``useRTH=False``) when present, else
@@ -56,6 +65,7 @@ from datetime import date, datetime, timedelta
 from pathlib import Path
 from zoneinfo import ZoneInfo
 
+import numpy as np
 import pandas as pd
 
 from config import (
@@ -71,7 +81,8 @@ from config import (
     TRADE_SYMBOLS,
 )
 from data_fetcher import resample_ohlc
-from macd_curl import alerts_from_directions, macd_snapshot
+from indicators import atr_series, calculate_heikin_ashi, calculate_rsi_on_ha, ema_series
+from macd_curl import alerts_from_directions, calculate_macd, macd_snapshot
 from master_entry import MasterBook, advance_book, entry_views
 from settings_store import coerce_settings, load_settings
 from signals import _alert, evaluate_frame, ttf_directions
@@ -103,7 +114,7 @@ from trader import (
     trailing_amount,
     trend_slope_reason,
 )
-from trendline_bounce import evaluate_symbol
+from trendline_bounce import build_structure, evaluate_symbol, latest_alerts
 
 ROOT = Path(__file__).resolve().parent
 ET = ZoneInfo("America/New_York")
@@ -152,6 +163,44 @@ GUARD_TOKENS = (
 SLOPE_GRID = (0.10, 0.15, 0.20, 0.25, 0.30, 0.40)
 BLACKOUT_END_GRID = ("08:45", "08:50", "09:00", "09:15")
 SAME_SIDE_GRID = (1, 2)
+
+# --- Core sweep (--sweep-core): bracket geometry x entry selectivity. ---
+# Brackets are (label, stop %, target %, trail %) with TP1 at half the
+# target and TP2 at the full target, exactly as scaled_bracket_prices
+# builds them. trail 0.0% disables the runner trail: after TP1+TP2 the
+# runner stays on the fixed hard stop until the session flatten.
+SWEEP_BRACKETS = (
+    ("Tight", 0.12, 0.24, 0.12),
+    ("Medium+Trail", 0.25, 0.35, 0.20),
+    ("Medium", 0.25, 0.35, 0.0),
+    ("Wide", 0.40, 0.50, 0.0),
+    ("Symmetric", 0.30, 0.30, 0.0),
+)
+# RSI selectivity: points deeper than the live thresholds on each side
+# (live 30/70 -> delta 5 is 25/75, delta 8 is 22/78).
+SWEEP_RSI_DELTAS = (0.0, 5.0, 8.0)
+# Minimum 1m 9-EMA stretch in the mean-reversion direction, in percent
+# of EMA9: LONG needs price at least this far BELOW EMA9, SHORT mirrors.
+SWEEP_MIN_STRETCHES = (0.0, 0.05, 0.08)
+SWEEP_MIN_TRADES = 40
+SWEEP_TOP_N = 15
+SWEEP_PROTECTED_TOP = 5
+
+# --- Validation (--validate-core): guard isolation on the top sweep cells. ---
+# (label, bracket name from SWEEP_BRACKETS, RSI delta, min EMA9 stretch %)
+VALIDATE_CELLS = (
+    ("#1 Wide 22/78", "Wide", 8.0, 0.0),
+    ("#2 Symmetric 25/75 s0.08", "Symmetric", 5.0, 0.08),
+    ("#4 Symmetric 25/75 s0.05", "Symmetric", 5.0, 0.05),
+    ("Symmetric 30/70", "Symmetric", 0.0, 0.0),
+)
+VALIDATE_SLOPE_MULTIPLIERS = (0.45, 0.60)
+VALIDATE_WF_ARM_KEYS = (
+    "baseline_static",
+    "guards_no_slope_static",
+    "guards_no_slope_dynamic",
+    "protected_static",
+)
 
 
 @dataclass(frozen=True)
@@ -339,6 +388,7 @@ def anchor_bracket(
     ema50: float | None,
     stop_pct: float,
     target_pct: float,
+    dynamic_tp2: bool = True,
 ) -> dict | None:
     """Fill-anchored TP1/TP2/STOP using the live bracket helpers.
 
@@ -365,7 +415,7 @@ def anchor_bracket(
         tp1 = round_tick(float(tp1) + shift, tick)
         tp2 = round_tick(float(tp2) + shift, tick)
         stop = round_tick(float(stop) + shift, tick)
-    if ema50:
+    if dynamic_tp2 and ema50:
         dynamic = dynamic_tp2_price(
             side,
             float(fill),
@@ -725,6 +775,470 @@ def build_steps(frames: dict[str, pd.DataFrame], settings: dict) -> list[Step]:
     return steps
 
 
+def _divergence_array(ha_close: np.ndarray, rsi: np.ndarray, lookback: int = 20) -> list:
+    """Per-bar divergence replicating ``detect_rsi_divergence`` on each prefix.
+
+    The live helper compares the last ``lookback`` ha_close/RSI values: the
+    final bar against the first half of the window, NaN anywhere -> None.
+    Vectorized over every bar index once instead of per replay minute.
+    """
+    out: list = [None] * len(ha_close)
+    if lookback < 4 or len(ha_close) < lookback or len(rsi) < lookback:
+        return out
+    windows_price = np.lib.stride_tricks.sliding_window_view(ha_close, lookback)
+    windows_rsi = np.lib.stride_tricks.sliding_window_view(rsi, lookback)
+    half = lookback // 2
+    valid = ~(np.isnan(windows_price).any(axis=1) | np.isnan(windows_rsi).any(axis=1))
+    bullish = (
+        valid
+        & (windows_price[:, -1] < windows_price[:, :half].min(axis=1))
+        & (windows_rsi[:, -1] > windows_rsi[:, :half].min(axis=1))
+    )
+    bearish = (
+        valid
+        & (windows_price[:, -1] > windows_price[:, :half].max(axis=1))
+        & (windows_rsi[:, -1] < windows_rsi[:, :half].max(axis=1))
+    )
+    for offset in range(len(windows_price)):
+        if bullish[offset]:
+            out[offset + lookback - 1] = "BULLISH"
+        elif bearish[offset]:
+            out[offset + lookback - 1] = "BEARISH"
+    return out
+
+
+def _avg_range_array(highs: np.ndarray, lows: np.ndarray, lookback: int = 20) -> np.ndarray:
+    """Mean of the prior ``lookback`` ranges ending before each bar (bar 0: its own range)."""
+    ranges = highs - lows
+    count = len(ranges)
+    if count == 0:
+        return np.empty(0, dtype=float)
+    cumulative = np.concatenate(([0.0], np.cumsum(ranges)))
+    index = np.arange(count)
+    start = np.maximum(0, index - int(lookback))
+    window = np.maximum(index - start, 1)
+    averaged = (cumulative[index] - cumulative[start]) / window
+    averaged[0] = ranges[0]
+    return averaged
+
+
+class _FastReadings:
+    """Full-history indicator series per symbol/TF for fast sweep step building.
+
+    ``build_steps`` re-runs ``signals.evaluate_frame`` on a trailing
+    1,500-bar window every replay minute, which costs tens of minutes on
+    the 46-session cache. These series are computed once over the whole
+    loaded history with the same indicator functions; Wilder/EMA seeds
+    decay over the warmup, so readings at a given completed bar match the
+    windowed path to float dust after warmup. Only the master-entry
+    latch depends on the RSI thresholds, so ``steps_for`` replays just
+    the book per RSI level. Falls back/raises on non-finite bars (the
+    Heikin-Ashi helper refuses those), where callers use ``build_steps``.
+    """
+
+    def __init__(self, frames: dict[str, pd.DataFrame]):
+        self.frames = frames
+        self.clock = _clock(frames)
+        if not self.clock:
+            raise ValueError("no replay clock minutes")
+        self.clock_ct = [_to_ct(stamp) for stamp in self.clock]
+        self.clock_ns = np.array([int(stamp.value) for stamp in self.clock], dtype=np.int64)
+        self.symbols: dict[str, dict | None] = {}
+        for symbol in SYMBOLS:
+            frame_1m = frames.get(symbol)
+            if frame_1m is None or getattr(frame_1m, "empty", True):
+                self.symbols[symbol] = None
+                continue
+            per_tf: dict[int, dict] = {}
+            for minutes in TIMEFRAMES:
+                tf_frame = frame_1m if minutes == 1 else resample_ohlc(frame_1m, minutes)
+                if tf_frame is None or getattr(tf_frame, "empty", True):
+                    raise ValueError(f"empty {minutes}m frame for {symbol}")
+                per_tf[minutes] = self._precompute(tf_frame, minutes)
+            idx = {
+                minutes: np.searchsorted(per_tf[minutes]["close_ns"], self.clock_ns, side="right") - 1
+                for minutes in TIMEFRAMES
+            }
+            opens_1m = per_tf[1]["opens_ns"]
+            targets = self.clock_ns - 60 * 1_000_000_000
+            positions = np.searchsorted(opens_1m, targets)
+            exact = np.full(len(self.clock), -1, dtype=np.int64)
+            in_range = positions < len(opens_1m)
+            hit = np.zeros(len(self.clock), dtype=bool)
+            hit[in_range] = opens_1m[positions[in_range]] == targets[in_range]
+            exact[hit] = positions[hit]
+            idx_at_1m = {
+                minutes: np.searchsorted(
+                    per_tf[minutes]["close_ns"], per_tf[1]["close_ns"], side="right"
+                )
+                - 1
+                for minutes in (3, 5)
+            }
+            self.symbols[symbol] = {
+                "tf": per_tf,
+                "idx": idx,
+                "exact1": exact,
+                "idx_at_1m": idx_at_1m,
+                "frame1": frame_1m,
+            }
+
+    @staticmethod
+    def _precompute(frame: pd.DataFrame, minutes: int) -> dict:
+        opens_ns = (
+            pd.to_datetime(frame["date"], utc=True).to_numpy(dtype="datetime64[ns]").astype(np.int64)
+        )
+        highs = frame["high"].to_numpy(dtype=float)
+        lows = frame["low"].to_numpy(dtype=float)
+        closes = frame["close"].to_numpy(dtype=float)
+        opens = frame["open"].to_numpy(dtype=float)
+        if not (
+            np.isfinite(opens).all()
+            and np.isfinite(highs).all()
+            and np.isfinite(lows).all()
+            and np.isfinite(closes).all()
+        ):
+            raise ValueError("non-finite OHLC bars")
+        rsi_series = calculate_rsi_on_ha(frame)
+        ha = calculate_heikin_ashi(frame)
+        if rsi_series is None or ha is None:
+            raise ValueError("indicator warmup unavailable")
+        rsi = rsi_series.to_numpy(dtype=float)
+        study = calculate_macd(frame)
+        count = len(frame)
+        if study is None:
+            macd = signal = histogram = np.full(count, np.nan)
+        else:
+            macd = study["macd"].to_numpy(dtype=float)
+            signal = study["signal"].to_numpy(dtype=float)
+            histogram = study["histogram"].to_numpy(dtype=float)
+        ema20 = slope = atr = None
+        if minutes == 5:
+            ema20 = np.asarray(ema_series(closes, 20), dtype=float)
+            slope = np.full(count, np.nan)
+            if count > 3:
+                slope[3:] = (ema20[3:] - ema20[:-3]) / 3.0
+            atr = np.asarray(atr_series(highs, lows, closes, 14), dtype=float)
+        return {
+            "frame": frame,
+            "dates": list(frame["date"]),
+            "opens_ns": opens_ns,
+            "close_ns": opens_ns + int(minutes) * 60 * 1_000_000_000,
+            "open": opens,
+            "high": highs,
+            "low": lows,
+            "close": closes,
+            "rsi": rsi,
+            "ema9": np.asarray(ema_series(closes, 9), dtype=float),
+            "ema50": np.asarray(ema_series(closes, 50), dtype=float),
+            "ema20": ema20,
+            "slope": slope,
+            "atr": atr,
+            "avg_range": _avg_range_array(highs, lows),
+            "divergence": _divergence_array(ha["ha_close"].to_numpy(dtype=float), rsi),
+            "macd": macd,
+            "signal": signal,
+            "histogram": histogram,
+        }
+
+    @staticmethod
+    def _reading(data: dict | None, minutes: int, index: int) -> dict | None:
+        """``evaluate_frame``-shaped reading at a completed bar index, or None."""
+        if data is None or index < 0:
+            return None
+        tf = data["tf"][minutes]
+        if index >= len(tf["rsi"]):
+            return None
+        rsi_value = float(tf["rsi"][index])
+        if not math.isfinite(rsi_value):
+            return None
+
+        def _opt(array) -> float | None:
+            if array is None or index >= len(array):
+                return None
+            value = float(array[index])
+            return value if math.isfinite(value) else None
+
+        ema20_5m = slope_5m = atr_5m = None
+        if minutes == 5:
+            trio = (_opt(tf["ema20"]), _opt(tf["slope"]), _opt(tf["atr"]))
+            if all(value is not None for value in trio):
+                ema20_5m, slope_5m, atr_5m = trio
+        close = float(tf["close"][index])
+        open_price = float(tf["open"][index])
+        return {
+            "rsi": rsi_value,
+            "bar": tf["dates"][index],
+            "close": close,
+            "forming": False,
+            "ema20_5m": ema20_5m,
+            "ema20_slope_5m": slope_5m,
+            "atr14_5m": atr_5m,
+            "divergence": tf["divergence"][index],
+            "bars": index + 1,
+            "ema9": _opt(tf["ema9"]),
+            "ema50": _opt(tf["ema50"]),
+            "open": open_price,
+            "high": float(tf["high"][index]),
+            "low": float(tf["low"][index]),
+            "trigger_range": float(tf["high"][index]) - float(tf["low"][index]),
+            "trigger_move": close - open_price,
+            "avg_range": _opt(tf["avg_range"]),
+        }
+
+    @staticmethod
+    def _macd_snapshot_fast(data: dict | None, minutes: int, index: int) -> dict | None:
+        """``macd_snapshot`` at a completed bar (never forming in replay), or None."""
+        if data is None or index < 2:
+            return None
+        tf = data["tf"][minutes]
+        if index >= len(tf["macd"]):
+            return None
+
+        def _at(array, offset: int) -> float:
+            return float(array[index - offset])
+
+        row = {
+            "bar": tf["dates"][index],
+            "close": _at(tf["close"], 0),
+            "macd": _at(tf["macd"], 0),
+            "signal": _at(tf["signal"], 0),
+            "histogram": _at(tf["histogram"], 0),
+            "prev_macd": _at(tf["macd"], 1),
+            "prev2_macd": _at(tf["macd"], 2),
+            "prev_histogram": _at(tf["histogram"], 1),
+            "prev2_histogram": _at(tf["histogram"], 2),
+        }
+        if not all(math.isfinite(value) for key, value in row.items() if key != "bar"):
+            return None
+        return row
+
+    @staticmethod
+    def _direction_runs(data: dict, oversold: float, overbought: float):
+        """Per-1m-bar TTF codes (1 LONG, 2 SHORT, 0 none) and trailing run starts."""
+        tf = data["tf"]
+        rsi_1m = tf[1]["rsi"]
+
+        def _at(minutes: int) -> np.ndarray:
+            indices = data["idx_at_1m"][minutes]
+            values = np.full(len(indices), np.nan)
+            ok = indices >= 0
+            values[ok] = tf[minutes]["rsi"][indices[ok]]
+            return values
+
+        rsi_3m = _at(3)
+        rsi_5m = _at(5)
+        finite = np.isfinite(rsi_1m) & np.isfinite(rsi_3m) & np.isfinite(rsi_5m)
+        long = finite & (rsi_1m <= oversold) & (rsi_3m <= oversold) & (rsi_5m <= oversold)
+        short = finite & (rsi_1m >= overbought) & (rsi_3m >= overbought) & (rsi_5m >= overbought)
+        both = long & short
+        codes = np.zeros(len(rsi_1m), dtype=np.int64)
+        codes[long & ~both] = 1
+        codes[short & ~both] = 2
+        run_start = np.full(len(rsi_1m), -1, dtype=np.int64)
+        current = 0
+        start = -1
+        for bar_index, code in enumerate(codes.tolist()):
+            if code == 0:
+                current = 0
+                start = -1
+                continue
+            if code != current or start < 0:
+                current = code
+                start = bar_index
+            run_start[bar_index] = start
+        return codes, run_start
+
+    @staticmethod
+    def _trend_alerts_fast(symbol: str, data: dict | None, clock_index: int, directions: list, run) -> list:
+        """Trendline bounce alerts via the live structure helpers on a recent slice.
+
+        The episode start comes from the precomputed per-bar direction run;
+        the slice keeps at least 400 bars of ATR warmup before the read bar
+        (the windowed path seeds Wilder ATR over its trailing window).
+        """
+        if data is None or run is None:
+            return []
+        codes, run_start = run
+        bar_index = int(data["idx"][1][clock_index])
+        if bar_index < 0 or bar_index >= len(codes):
+            return []
+        code = int(codes[bar_index])
+        if code == 0:
+            return []
+        direction = "LONG" if code == 1 else "SHORT"
+        if direction not in directions:
+            return []
+        start_index = int(run_start[bar_index])
+        if start_index < 0:
+            return []
+        episode_ns = int(data["tf"][1]["opens_ns"][start_index]) + 60 * 1_000_000_000
+        slice_start = max(0, min(start_index - 15, bar_index - 400))
+        frame_slice = data["frame1"].iloc[slice_start : bar_index + 1]
+        try:
+            structure = build_structure(frame_slice, direction, episode_ns)
+            if not structure:
+                return []
+            return latest_alerts(symbol, structure, frame_slice) or []
+        except Exception:
+            return []
+
+    def steps_for(self, settings: dict) -> list[Step]:
+        """Replay the master-entry latch at ``settings`` thresholds over the clock."""
+        active = coerce_settings(settings)
+        oversold_level = float(active["RSI_OVERSOLD"])
+        overbought_level = float(active["RSI_OVERBOUGHT"])
+        runs = {
+            symbol: (self._direction_runs(data, oversold_level, overbought_level) if data else None)
+            for symbol, data in self.symbols.items()
+        }
+        book = _ReplayBook(path=Path(f"/tmp/backtest-book-{os.getpid()}.json"))
+        steps: list[Step] = []
+        last_day = None
+        total = len(self.clock_ct)
+        for clock_index, ct in enumerate(self.clock_ct):
+            if last_day != ct.date():
+                last_day = ct.date()
+                print(
+                    f"replaying {last_day.isoformat()} ({clock_index + 1}/{total} minutes, "
+                    f"RSI {oversold_level:g}/{overbought_level:g})",
+                    flush=True,
+                )
+            readings_by_symbol: dict[str, dict] = {}
+            for symbol in SYMBOLS:
+                data = self.symbols.get(symbol)
+                readings_by_symbol[symbol] = {
+                    minutes: (
+                        self._reading(data, minutes, int(data["idx"][minutes][clock_index]))
+                        if data
+                        else None
+                    )
+                    for minutes in TIMEFRAMES
+                }
+            alerts: list[dict] = []
+            rows: list[dict] = []
+            macd_alerts: list[dict] = []
+            trend_alerts: list[dict] = []
+            for symbol in SYMBOLS:
+                readings = readings_by_symbol[symbol]
+                directions = ttf_directions(readings, oversold_level, overbought_level)
+                labels: list[str] = []
+                if symbol in TRADE_SYMBOLS and "LONG" in directions:
+                    labels.append("TTF OVERSOLD")
+                    alerts.append(
+                        _alert(symbol, "TTF OVERSOLD", "1/3/5", "HA-RSI oversold on 1m, 3m, and 5m", "LONG", readings_by_symbol, 1)
+                    )
+                    for minutes in TIMEFRAMES:
+                        reading = readings[minutes]
+                        if reading and reading["divergence"] == "BULLISH":
+                            labels.append(f"BULLISH {minutes}m")
+                            alerts.append(
+                                _alert(symbol, "BULLISH DIVERGENCE", minutes, "TTF oversold + bullish divergence on ha_close", "LONG", readings_by_symbol, minutes)
+                            )
+                if symbol in TRADE_SYMBOLS and "SHORT" in directions:
+                    labels.append("TTF OVERBOUGHT")
+                    alerts.append(
+                        _alert(symbol, "TTF OVERBOUGHT", "1/3/5", "HA-RSI overbought on 1m, 3m, and 5m", "SHORT", readings_by_symbol, 1)
+                    )
+                    for minutes in TIMEFRAMES:
+                        reading = readings[minutes]
+                        if reading and reading["divergence"] == "BEARISH":
+                            labels.append(f"BEARISH {minutes}m")
+                            alerts.append(
+                                _alert(symbol, "BEARISH DIVERGENCE", minutes, "TTF overbought + bearish divergence on ha_close", "SHORT", readings_by_symbol, minutes)
+                            )
+                one = readings.get(1)
+                five = readings.get(5)
+                rows.append(
+                    {
+                        "symbol": symbol,
+                        "rsi": {m: None if readings[m] is None else readings[m]["rsi"] for m in TIMEFRAMES},
+                        "bar": {m: None if readings[m] is None else readings[m]["bar"] for m in TIMEFRAMES},
+                        "close": {m: None if readings[m] is None else readings[m]["close"] for m in TIMEFRAMES},
+                        "ema9": {m: None if readings[m] is None else readings[m].get("ema9") for m in TIMEFRAMES},
+                        "ema50": {m: None if readings[m] is None else readings[m].get("ema50") for m in TIMEFRAMES},
+                        "ema50_1m": None if one is None else one.get("ema50"),
+                        "ema20_5m": None if five is None else five.get("ema20_5m"),
+                        "ema20_slope_5m": None if five is None else five.get("ema20_slope_5m"),
+                        "atr14_5m": None if five is None else five.get("atr14_5m"),
+                        "avg_range": {m: None if readings[m] is None else readings[m].get("avg_range") for m in TIMEFRAMES},
+                        "trigger_range": {m: None if readings[m] is None else readings[m].get("trigger_range") for m in TIMEFRAMES},
+                        "trigger_move": {m: None if readings[m] is None else readings[m].get("trigger_move") for m in TIMEFRAMES},
+                        "bars": {m: 0 if readings[m] is None else readings[m]["bars"] for m in TIMEFRAMES},
+                        "signal": ", ".join(labels),
+                    }
+                )
+                if symbol in TRADE_SYMBOLS and directions:
+                    data = self.symbols.get(symbol)
+                    snapshots = {
+                        m: (
+                            self._macd_snapshot_fast(data, m, int(data["idx"][m][clock_index]))
+                            if data
+                            else None
+                        )
+                        for m in TIMEFRAMES
+                    }
+                    macd_alerts.extend(alerts_from_directions(symbol, directions, snapshots))
+                    trend_alerts.extend(
+                        self._trend_alerts_fast(symbol, data, clock_index, directions, runs.get(symbol))
+                    )
+            advance_book(book, rows, alerts, macd_alerts, trend_alerts, active, ct)
+            ready = qualifying_alerts(alerts, entry_views(book))
+            trend5: dict[str, dict] = {}
+            ema50: dict[str, float] = {}
+            bars: dict[str, Bar] = {}
+            for row in rows:
+                symbol = row.get("symbol")
+                if not symbol:
+                    continue
+                if row.get("ema20_5m") is not None and row.get("ema20_slope_5m") is not None and row.get("atr14_5m") is not None:
+                    trend5[symbol] = {
+                        "ema20": float(row["ema20_5m"]),
+                        "slope": float(row["ema20_slope_5m"]),
+                        "atr14": float(row["atr14_5m"]),
+                    }
+                if row.get("ema50_1m") is not None:
+                    try:
+                        ema_value = float(row["ema50_1m"])
+                    except (TypeError, ValueError):
+                        ema_value = float("nan")
+                    if math.isfinite(ema_value) and ema_value > 0:
+                        ema50[symbol] = ema_value
+                data = self.symbols.get(symbol)
+                if data:
+                    exact_index = int(data["exact1"][clock_index])
+                    if exact_index >= 0:
+                        tf1 = data["tf"][1]
+                        bars[symbol] = Bar(
+                            float(tf1["open"][exact_index]),
+                            float(tf1["high"][exact_index]),
+                            float(tf1["low"][exact_index]),
+                            float(tf1["close"][exact_index]),
+                        )
+            steps.append(Step(time=ct, bars=bars, alerts=ready, rows=rows, trend5=trend5, ema50=ema50))
+        return steps
+
+
+def build_steps_fast(frames: dict[str, pd.DataFrame], settings: dict) -> list[Step]:
+    """``build_steps`` equivalent over precomputed full-history readings (sweep path)."""
+    return _FastReadings(frames).steps_for(settings)
+
+
+def build_sweep_steps(frames: dict[str, pd.DataFrame], base_settings: dict) -> dict[float, list[Step]]:
+    """Steps per sweep RSI delta; fast readings once, slow replay only as fallback."""
+    try:
+        readings: _FastReadings | None = _FastReadings(frames)
+    except Exception as exc:
+        print(f"fast sweep readings unavailable ({exc}); falling back to per-level replay", flush=True)
+        readings = None
+    steps_by_delta: dict[float, list[Step]] = {}
+    for delta in SWEEP_RSI_DELTAS:
+        delta_settings = sweep_settings(base_settings, float(delta))
+        steps_by_delta[float(delta)] = (
+            readings.steps_for(delta_settings) if readings is not None else build_steps(frames, delta_settings)
+        )
+    return steps_by_delta
+
+
 def _count_token(blocks: dict[str, int], text: str) -> None:
     for token in GUARD_TOKENS:
         if token in text:
@@ -804,7 +1318,7 @@ def _manage_bar(pos: _Position, bar: Bar, when: datetime, per_contract: float, s
         if not pos.tp2_done and pos.tp2_qty and _target_touched(pos.side, bar, pos.tp2):
             events.append(_book_leg(pos, "TP2", pos.tp2, pos.tp2_qty, when, per_contract))
             pos.tp2_done = True
-        if trailing_allowed(pos.qty, pos.tp1_done, pos.tp2_done) and pos.open_qty() > 0:
+        if pos.trail_pct > 0 and trailing_allowed(pos.qty, pos.tp1_done, pos.tp2_done) and pos.open_qty() > 0:
             pos.trailing = True
             pos.trail_stop = breakeven_price(pos.entry_price, pos.tick)
             pos.best_price = pos.entry_price
@@ -853,6 +1367,27 @@ def _mark(pos: _Position, price: float) -> float:
     return futures_pnl(pos.symbol, pos.side, pos.entry_price, price, qty)
 
 
+def ema9_stretch_pct(direction: str | None, reference, ema9_value) -> float | None:
+    """1m EMA9 stretch in the mean-reversion direction, in percent of EMA9.
+
+    LONG measures how far price sits below EMA9, SHORT mirrors above it.
+    None when either input is unusable (callers fail open, like the live
+    extension guard).
+    """
+    try:
+        reference_price = float(reference)
+        ema_value = float(ema9_value)
+    except (TypeError, ValueError):
+        return None
+    if not (math.isfinite(reference_price) and math.isfinite(ema_value)) or ema_value <= 0:
+        return None
+    if direction == "LONG":
+        return (ema_value - reference_price) / ema_value * 100.0
+    if direction == "SHORT":
+        return (reference_price - ema_value) / ema_value * 100.0
+    return None
+
+
 def simulate(
     steps: list[Step],
     settings: dict,
@@ -860,9 +1395,25 @@ def simulate(
     *,
     commission: float = DEFAULT_COMMISSION_PER_CONTRACT,
     slippage_ticks: int = DEFAULT_SLIPPAGE_TICKS,
+    stop_pct: float | None = None,
+    target_pct: float | None = None,
+    trail_pct: float | None = None,
+    dynamic_tp2: bool = True,
+    min_ema9_stretch_pct: float = 0.0,
 ) -> RunResult:
-    """Execute ``steps`` under one guard mode. Pure: no sockets, no files."""
+    """Execute ``steps`` under one guard mode. Pure: no sockets, no files.
+
+    ``stop_pct`` / ``target_pct`` / ``trail_pct`` override the settings
+    bracket for this run only (``trail_pct=0`` disables the runner trail
+    instead of falling back to the settings default, which settings
+    validation would otherwise restore). ``dynamic_tp2=False`` holds TP2
+    at the static full target; ``min_ema9_stretch_pct`` requires the
+    minimum 1m EMA9 stretch (see :func:`ema9_stretch_pct`) before entry.
+    """
     active = coerce_settings(settings)
+    eff_stop_pct = float(active["STOP_LOSS_PCT"]) if stop_pct is None else float(stop_pct)
+    eff_target_pct = float(active["TAKE_PROFIT_PCT"]) if target_pct is None else float(target_pct)
+    eff_trail_pct = float(active["TRAIL_PCT"]) if trail_pct is None else float(trail_pct)
     blocks = {token: 0 for token in GUARD_TOKENS}
     positions: dict[str, _Position] = {}
     pending: dict[str, _Pending] = {}
@@ -922,8 +1473,9 @@ def simulate(
                 order.reference,
                 fill,
                 order.ema50,
-                float(active["STOP_LOSS_PCT"]),
-                float(active["TAKE_PROFIT_PCT"]),
+                eff_stop_pct,
+                eff_target_pct,
+                dynamic_tp2=dynamic_tp2,
             )
             pending.pop(symbol, None)
             entry_fee = commission_cost(REQUIRED_ORDER_QTY, commission)
@@ -964,8 +1516,8 @@ def simulate(
                 tp1_qty=bracket["tp1_qty"],
                 tp2_qty=bracket["tp2_qty"],
                 runner_qty=bracket["runner_qty"],
-                stop_pct=float(active["STOP_LOSS_PCT"]),
-                trail_pct=float(active["TRAIL_PCT"]),
+                stop_pct=eff_stop_pct,
+                trail_pct=eff_trail_pct,
                 realized=-entry_fee,
             )
 
@@ -980,7 +1532,7 @@ def simulate(
                 positions.pop(symbol, None)
                 continue
             ema = step.ema50.get(symbol)
-            if ema and not pos.tp2_done and not pos.trailing:
+            if dynamic_tp2 and ema and not pos.tp2_done and not pos.trailing:
                 updated = dynamic_tp2_price(
                     pos.side,
                     pos.entry_price,
@@ -1012,6 +1564,7 @@ def simulate(
             _enter(
                 step, active, guards, positions, pending, closed_trades,
                 last_order, cooldowns, daily_realized, halted, blocks,
+                min_ema9_stretch_pct=min_ema9_stretch_pct,
             )
 
         nxt = steps[index + 1] if index + 1 < len(steps) else None
@@ -1055,6 +1608,7 @@ def _enter(
     daily_realized: float,
     halted: bool,
     blocks: dict[str, int],
+    min_ema9_stretch_pct: float = 0.0,
 ) -> None:
     if not step.alerts:
         return
@@ -1074,11 +1628,33 @@ def _enter(
         blocks["SKIP_BASKET_RANK"] += 1
     daily = _daily_mark(positions, step, daily_realized)
     concurrent = len(positions) + len(pending)
+    rows_by_symbol = {
+        str(row.get("symbol") or "").upper(): row
+        for row in (step.rows or [])
+        if isinstance(row, dict)
+    }
     for alert in selected:
         parsed = intent_from_alert(alert)
         if parsed is None:
             continue
         symbol, side = parsed
+        if min_ema9_stretch_pct and float(min_ema9_stretch_pct) > 0:
+            row = rows_by_symbol.get(str(symbol).upper()) or {}
+            ema9_value = None
+            ema9_field = row.get("ema9") if isinstance(row, dict) else None
+            if isinstance(ema9_field, dict):
+                ema9_value = ema9_field.get(1, ema9_field.get("1"))
+            elif ema9_field is not None:
+                ema9_value = ema9_field
+            if ema9_value is None:
+                ema9_value = alert.get("ema9_1m", alert.get("ema9"))
+            stretch = ema9_stretch_pct(
+                "LONG" if side == "BUY" else "SHORT",
+                alert.get("reference_price"),
+                ema9_value,
+            )
+            if stretch is not None and stretch < float(min_ema9_stretch_pct) - 1e-9:
+                continue
         if symbol in positions or symbol in pending:
             flat = "flat-before-entry: position still open"
             qty = positions[symbol].qty if symbol in positions else float(REQUIRED_ORDER_QTY)
@@ -1388,6 +1964,507 @@ def optimize(steps: list[Step], settings: dict, **sim_kwargs) -> list[RunResult]
                 result.label = mode.name
                 results.append(result)
     return results
+
+
+@dataclass
+class SweepEntry:
+    """One --sweep-core cell: bracket + RSI level + EMA stretch, baseline result."""
+
+    bracket: str
+    stop_pct: float
+    target_pct: float
+    trail_pct: float
+    rsi_delta: float
+    oversold: float
+    overbought: float
+    min_stretch_pct: float
+    result: RunResult
+    protected: RunResult | None = None
+
+
+def sweep_settings(base_settings: dict, rsi_delta: float) -> dict:
+    """In-memory settings copy with RSI thresholds shifted deeper by ``rsi_delta``.
+
+    Live 30/70 with delta 5 reads 25/75. Never writes settings.json.
+    """
+    active = coerce_settings(base_settings)
+    delta = float(rsi_delta)
+    oversold = max(1.0, float(active["RSI_OVERSOLD"]) - delta)
+    overbought = min(99.0, float(active["RSI_OVERBOUGHT"]) + delta)
+    if oversold >= overbought:
+        oversold, overbought = float(active["RSI_OVERSOLD"]), float(active["RSI_OVERBOUGHT"])
+    shifted = dict(active)
+    shifted["RSI_OVERSOLD"] = oversold
+    shifted["RSI_OVERBOUGHT"] = overbought
+    return coerce_settings(shifted)
+
+
+def _sweep_rank_key(entry: SweepEntry):
+    factor = entry.result.profit_factor
+    factor_key = 1e18 if math.isinf(factor) else float(factor)
+    return (factor_key, float(entry.result.net_pnl), len(entry.result.trades))
+
+
+def _rank_sweep_entries(
+    entries: list[SweepEntry],
+    *,
+    min_trades: int = SWEEP_MIN_TRADES,
+    top_n: int = SWEEP_TOP_N,
+) -> tuple[list[SweepEntry], int]:
+    """Top ``top_n`` by Profit Factor then Net PnL among trades >= ``min_trades``.
+
+    Returns (displayed, eligible_count). When nothing reaches the trade
+    floor, the best few overall are returned instead so the diagnostic
+    still shows something, flagged by the caller as small-sample.
+    """
+    eligible = [entry for entry in entries if len(entry.result.trades) >= int(min_trades)]
+    ranked = sorted(eligible, key=_sweep_rank_key, reverse=True)
+    if ranked:
+        return ranked[: int(top_n)], len(eligible)
+    overall = sorted(entries, key=_sweep_rank_key, reverse=True)
+    return overall[: min(int(top_n), 5)], 0
+
+
+def run_sweep_core(
+    steps_by_delta: dict,
+    settings: dict,
+    *,
+    commission: float = DEFAULT_COMMISSION_PER_CONTRACT,
+    slippage_ticks: int = DEFAULT_SLIPPAGE_TICKS,
+) -> tuple[list[SweepEntry], dict]:
+    """Baseline grid over brackets x RSI deltas x EMA stretches, then protected top cells.
+
+    ``steps_by_delta`` maps each RSI delta to the replay steps built with
+    that delta's thresholds. Every cell runs unguarded first (baseline
+    mode from :func:`comparison_modes`, static TP2 so the listed target
+    is tested exactly); the top ``SWEEP_PROTECTED_TOP`` ranked cells are
+    then re-run under the protected guards on the same steps/settings.
+    Returns (displayed_top_entries, {"total": n, "eligible": n}).
+    """
+    entries: list[SweepEntry] = []
+    for delta in SWEEP_RSI_DELTAS:
+        steps = steps_by_delta.get(delta)
+        if steps is None:
+            steps = steps_by_delta.get(float(delta)) or []
+        delta_settings = sweep_settings(settings, float(delta))
+        baseline_mode, protected_mode = comparison_modes(delta_settings)
+        for bracket_label, stop_pct, target_pct, trail_pct in SWEEP_BRACKETS:
+            for min_stretch in SWEEP_MIN_STRETCHES:
+                label = (
+                    f"{bracket_label} | RSI +/-{float(delta):g} "
+                    f"({float(delta_settings['RSI_OVERSOLD']):g}/"
+                    f"{float(delta_settings['RSI_OVERBOUGHT']):g}) | "
+                    f"stretch {float(min_stretch):.2f}%"
+                )
+                result = simulate(
+                    steps,
+                    delta_settings,
+                    baseline_mode,
+                    commission=commission,
+                    slippage_ticks=slippage_ticks,
+                    stop_pct=float(stop_pct),
+                    target_pct=float(target_pct),
+                    trail_pct=float(trail_pct),
+                    dynamic_tp2=False,
+                    min_ema9_stretch_pct=float(min_stretch),
+                )
+                result.label = label
+                entries.append(
+                    SweepEntry(
+                        bracket=bracket_label,
+                        stop_pct=float(stop_pct),
+                        target_pct=float(target_pct),
+                        trail_pct=float(trail_pct),
+                        rsi_delta=float(delta),
+                        oversold=float(delta_settings["RSI_OVERSOLD"]),
+                        overbought=float(delta_settings["RSI_OVERBOUGHT"]),
+                        min_stretch_pct=float(min_stretch),
+                        result=result,
+                    )
+                )
+    displayed, eligible_count = _rank_sweep_entries(entries)
+    steps_lookup = {
+        float(delta): (steps_by_delta.get(delta) or steps_by_delta.get(float(delta)) or [])
+        for delta in SWEEP_RSI_DELTAS
+    }
+    for entry in displayed[:SWEEP_PROTECTED_TOP]:
+        delta_settings = sweep_settings(settings, entry.rsi_delta)
+        _baseline_mode, protected_mode = comparison_modes(delta_settings)
+        protected = simulate(
+            steps_lookup[entry.rsi_delta],
+            delta_settings,
+            protected_mode,
+            commission=commission,
+            slippage_ticks=slippage_ticks,
+            stop_pct=entry.stop_pct,
+            target_pct=entry.target_pct,
+            trail_pct=entry.trail_pct,
+            dynamic_tp2=False,
+            min_ema9_stretch_pct=entry.min_stretch_pct,
+        )
+        protected.label = f"{entry.result.label} | Protected"
+        entry.protected = protected
+    return displayed, {"total": len(entries), "eligible": eligible_count}
+
+
+def _sweep_row_cells(entry: SweepEntry, result: RunResult) -> tuple:
+    return (
+        entry.bracket,
+        f"{entry.stop_pct:g}/{entry.target_pct:g}/{entry.trail_pct:g}",
+        f"{entry.oversold:g}/{entry.overbought:g}",
+        f"{entry.min_stretch_pct:.2f}",
+        str(len(result.trades)),
+        f"{result.win_rate * 100:.1f}",
+        _fmt_money(result.net_pnl),
+        _fmt_ratio(result.profit_factor),
+        _fmt_money(-result.max_drawdown),
+    )
+
+
+def format_sweep_core(
+    entries: list[SweepEntry],
+    meta: dict | None = None,
+    *,
+    total_combos: int | None = None,
+    eligible_combos: int | None = None,
+) -> str:
+    """Top-15 sweep table (baseline) plus the protected re-check of the top 5."""
+    headers = ("#", "Bracket", "S/T/Trail%", "RSI OS/OB", "Stretch%", "Trades", "Win%", "Net PnL", "PF", "Max DD")
+    body = []
+    for index, entry in enumerate(entries, start=1):
+        body.append((str(index),) + _sweep_row_cells(entry, entry.result))
+    widths = [len(header) for header in headers]
+    for row in body:
+        for index, cell in enumerate(row):
+            widths[index] = max(widths[index], len(cell))
+
+    def _line(cells):
+        return "  ".join(
+            cell.ljust(widths[i]) if i < 2 else cell.rjust(widths[i])
+            for i, cell in enumerate(cells)
+        )
+
+    lines = ["Core sweep (offline diagnostic)  |  live settings.json untouched", ""]
+    if meta:
+        lines.append(f"Source: {meta.get('source', 'n/a')}")
+        if meta.get("bars_cache"):
+            lines.append(f"Bars cache: {meta['bars_cache']} (24h Globex + RTH, useRTH=False)")
+        lines.append(
+            f"Sessions: {meta.get('sessions', 'n/a')}    "
+            "Bars: " + ", ".join(f"{s} {meta.get('bars', {}).get(s, 0)}" for s in TRADE_SYMBOLS)
+        )
+        lines.append(
+            f"Commission: ${meta.get('commission', DEFAULT_COMMISSION_PER_CONTRACT):.2f}/contract/side"
+            f"    Slippage: {meta.get('slippage_ticks', DEFAULT_SLIPPAGE_TICKS)} tick adverse"
+        )
+    total_text = f" of {total_combos}" if total_combos is not None else ""
+    lines.append(
+        f"Grid: {len(SWEEP_BRACKETS)} brackets x {len(SWEEP_RSI_DELTAS)} RSI levels x "
+        f"{len(SWEEP_MIN_STRETCHES)} EMA stretches = {total_combos if total_combos is not None else '?' } "
+        "combinations (unguarded baseline: guards off, same-side cap 3)"
+    )
+    lines.append(
+        "TP2 held static at the full target in this sweep (1m 50-EMA tracking off) so each "
+        "listed target % is tested exactly; trail 0.00% = runner rides the fixed stop to the "
+        "session flatten (no trailing stop)."
+    )
+    if eligible_combos:
+        lines.append(
+            f"Ranked by Profit Factor, then Net PnL, requiring at least {SWEEP_MIN_TRADES} trades "
+            f"({eligible_combos} eligible{total_text})."
+        )
+    else:
+        lines.append(
+            f"WARNING: no combination reached {SWEEP_MIN_TRADES} trades — showing the best "
+            "few overall (small sample, do not trust)."
+        )
+    lines.append("")
+    lines.append(_line(headers))
+    lines.append(_line(tuple("-" * width for width in widths)))
+    for row in body:
+        lines.append(_line(row))
+    protected_rows = [
+        (str(index),) + _sweep_row_cells(entry, entry.protected)
+        for index, entry in enumerate(entries, start=1)
+        if entry.protected is not None
+    ]
+    if protected_rows:
+        lines.append("")
+        lines.append(f"Protected guards re-check (top {len(protected_rows)} baseline cells, same steps/bracket/stretch):")
+        lines.append(_line(headers))
+        lines.append(_line(tuple("-" * width for width in widths)))
+        for row in protected_rows:
+            lines.append(_line(row))
+    return "\n".join(lines)
+
+
+@dataclass
+class ValidateRow:
+    """One validation cell: bracket/RSI/stretch x guard arm x period."""
+
+    cell: str
+    arm: str
+    period: str
+    result: RunResult
+    worst_day: float
+    consec_losing_days: int
+
+
+def _validate_arm_specs(active: dict) -> list[tuple[str, str, GuardMode, bool]]:
+    """Guard-isolation arms as (key, label, mode, dynamic_tp2) for one settings copy.
+
+    Baseline is unguarded (cap 3). The candidate arms keep ONLY the opening
+    blackout + 2-strike lockout + same-side cap 1, with the EMA-slope guard
+    off, at 0.45/0.60, or at the live multiplier (protected). Static vs
+    dynamic TP2 is crossed on the baseline and candidate arms.
+    """
+    baseline_mode, protected_mode = comparison_modes(active)
+    blackout_start = str(active.get("OPEN_BLACKOUT_START_CT") or "08:30")
+    blackout_end = str(active.get("OPEN_BLACKOUT_END_CT") or "08:50")
+    live_slope = float(active["EMA_SLOPE_ATR_MULTIPLIER"])
+
+    def _guards(name: str, slope_multiplier: float, slope_on: bool) -> GuardMode:
+        return GuardMode(
+            name,
+            blackout=True,
+            strike_lockout=True,
+            ema_slope=slope_on,
+            max_same_side=1,
+            blackout_start=blackout_start,
+            blackout_end=blackout_end,
+            slope_multiplier=float(slope_multiplier),
+        )
+
+    return [
+        ("baseline_static", "Baseline · static TP2", baseline_mode, False),
+        ("baseline_dynamic", "Baseline · dynamic TP2", baseline_mode, True),
+        (
+            "guards_no_slope_static",
+            "Guards−Slope · static TP2",
+            _guards("Guards−Slope", live_slope, False),
+            False,
+        ),
+        (
+            "guards_no_slope_dynamic",
+            "Guards−Slope · dynamic TP2",
+            _guards("Guards−Slope", live_slope, False),
+            True,
+        ),
+        (
+            "slope_045_static",
+            f"Guards+Slope {VALIDATE_SLOPE_MULTIPLIERS[0]:g} · static TP2",
+            _guards("Guards+Slope 0.45", VALIDATE_SLOPE_MULTIPLIERS[0], True),
+            False,
+        ),
+        (
+            "slope_060_static",
+            f"Guards+Slope {VALIDATE_SLOPE_MULTIPLIERS[1]:g} · static TP2",
+            _guards("Guards+Slope 0.60", VALIDATE_SLOPE_MULTIPLIERS[1], True),
+            False,
+        ),
+        (
+            "protected_static",
+            f"Protected · slope {live_slope:g} · static TP2",
+            protected_mode,
+            False,
+        ),
+    ]
+
+
+def split_steps_half(steps: list[Step]) -> tuple[list[Step], list[Step], list, list]:
+    """Chronological session split: first half of session dates vs the rest."""
+    dates = sorted({step.time.astimezone(CT).date() for step in steps})
+    half = len(dates) // 2
+    first = set(dates[:half])
+    is_steps = [step for step in steps if step.time.astimezone(CT).date() in first]
+    oos_steps = [step for step in steps if step.time.astimezone(CT).date() not in first]
+    return is_steps, oos_steps, dates[:half], dates[half:]
+
+
+def _daily_pnl_by_day(trades: list) -> dict:
+    """Net PnL summed by Chicago close date of each closed trade."""
+    daily: dict = {}
+    for trade in trades or []:
+        if not isinstance(trade, dict):
+            continue
+        raw = trade.get("closed_at")
+        if not raw:
+            continue
+        try:
+            closed = datetime.fromisoformat(str(raw))
+        except ValueError:
+            continue
+        day = closed.astimezone(CT).date() if closed.tzinfo else closed.date()
+        try:
+            pnl = float(trade.get("pnl") or 0.0)
+        except (TypeError, ValueError):
+            continue
+        daily[day] = daily.get(day, 0.0) + pnl
+    return daily
+
+
+def _max_consecutive_losing_days(trades: list, sessions: list) -> int:
+    """Longest run of consecutive sessions whose net PnL is negative."""
+    daily = _daily_pnl_by_day(trades)
+    best = 0
+    run = 0
+    for day in sessions or []:
+        if daily.get(day, 0.0) < 0:
+            run += 1
+            best = max(best, run)
+        else:
+            run = 0
+    return best
+
+
+def _validate_row(cell: str, arm: str, period: str, result: RunResult, sessions: list) -> ValidateRow:
+    daily = _daily_pnl_by_day(result.trades)
+    worst = min(0.0, min(daily.values())) if daily else 0.0
+    return ValidateRow(
+        cell=cell,
+        arm=arm,
+        period=period,
+        result=result,
+        worst_day=float(worst),
+        consec_losing_days=_max_consecutive_losing_days(result.trades, sessions),
+    )
+
+
+def run_validation(
+    steps_by_delta: dict,
+    settings: dict,
+    *,
+    commission: float = DEFAULT_COMMISSION_PER_CONTRACT,
+    slippage_ticks: int = DEFAULT_SLIPPAGE_TICKS,
+) -> tuple[list[ValidateRow], list[ValidateRow], dict]:
+    """Guard isolation (full period) plus walk-forward halves for VALIDATE_CELLS.
+
+    Full period runs every arm in :func:`_validate_arm_specs`; walk-forward
+    re-runs the ``VALIDATE_WF_ARM_KEYS`` arms on each chronological half.
+    Steps are sliced by session date; the master latch baked into the steps
+    carries across the split, while simulation state (positions, cooldowns,
+    strikes) resets at each slice start. Returns (full_rows, wf_rows, info).
+    """
+    bracket_map = {name: (stop, target, trail) for name, stop, target, trail in SWEEP_BRACKETS}
+    full_rows: list[ValidateRow] = []
+    wf_rows: list[ValidateRow] = []
+    all_sessions: list = []
+    for cell_label, bracket_name, delta, stretch in VALIDATE_CELLS:
+        steps_all = steps_by_delta.get(float(delta)) or steps_by_delta.get(delta) or []
+        delta_settings = sweep_settings(settings, float(delta))
+        stop_pct, target_pct, trail_pct = bracket_map[bracket_name]
+        is_steps, oos_steps, is_dates, oos_dates = split_steps_half(steps_all)
+        all_sessions = is_dates + oos_dates
+        periods = (
+            (f"IS first {len(is_dates)}", is_steps, is_dates),
+            (f"OOS last {len(oos_dates)}", oos_steps, oos_dates),
+        )
+        for key, arm_label, mode, dynamic_tp2 in _validate_arm_specs(delta_settings):
+            sim_kwargs = dict(
+                commission=commission,
+                slippage_ticks=slippage_ticks,
+                stop_pct=float(stop_pct),
+                target_pct=float(target_pct),
+                trail_pct=float(trail_pct),
+                dynamic_tp2=bool(dynamic_tp2),
+                min_ema9_stretch_pct=float(stretch),
+            )
+            full = simulate(steps_all, delta_settings, mode, **sim_kwargs)
+            full_rows.append(_validate_row(cell_label, arm_label, "Full", full, all_sessions))
+            if key in VALIDATE_WF_ARM_KEYS:
+                for period_label, period_steps, period_dates in periods:
+                    result = simulate(period_steps, delta_settings, mode, **sim_kwargs)
+                    wf_rows.append(_validate_row(cell_label, arm_label, period_label, result, period_dates))
+    info = {
+        "sessions": all_sessions,
+        "is_sessions": all_sessions[: len(all_sessions) // 2],
+        "oos_sessions": all_sessions[len(all_sessions) // 2 :],
+    }
+    return full_rows, wf_rows, info
+
+
+def _validation_table(headers: tuple, body: list) -> list[str]:
+    widths = [len(header) for header in headers]
+    for row in body:
+        for index, cell in enumerate(row):
+            widths[index] = max(widths[index], len(cell))
+
+    def _line(cells) -> str:
+        return "  ".join(
+            cell.ljust(widths[i]) if i < 2 else cell.rjust(widths[i]) for i, cell in enumerate(cells)
+        )
+
+    return [_line(headers), _line(tuple("-" * width for width in widths))] + [_line(row) for row in body]
+
+
+def _validation_cells(row: ValidateRow) -> tuple:
+    result = row.result
+    return (
+        row.arm,
+        str(len(result.trades)),
+        f"{result.win_rate * 100:.1f}",
+        _fmt_money(result.net_pnl),
+        _fmt_ratio(result.profit_factor),
+        _fmt_money(-result.max_drawdown),
+        _fmt_money(row.worst_day),
+        str(row.consec_losing_days),
+    )
+
+
+def format_validation(
+    full_rows: list[ValidateRow],
+    wf_rows: list[ValidateRow],
+    meta: dict | None = None,
+    info: dict | None = None,
+) -> str:
+    """Guard-isolation and walk-forward tables for the validation cells."""
+    lines = ["Core validation (offline)  |  live settings.json untouched", ""]
+    if meta:
+        lines.append(f"Source: {meta.get('source', 'n/a')}")
+        if meta.get("bars_cache"):
+            lines.append(f"Bars cache: {meta['bars_cache']} (24h Globex + RTH, useRTH=False)")
+        lines.append(
+            f"Sessions: {meta.get('sessions', 'n/a')}    "
+            "Bars: " + ", ".join(f"{s} {meta.get('bars', {}).get(s, 0)}" for s in TRADE_SYMBOLS)
+        )
+        lines.append(
+            f"Commission: ${meta.get('commission', DEFAULT_COMMISSION_PER_CONTRACT):.2f}/contract/side"
+            f"    Slippage: {meta.get('slippage_ticks', DEFAULT_SLIPPAGE_TICKS)} tick adverse"
+        )
+    lines.append(
+        "Guard isolation: Baseline (unguarded, cap 3) vs Guards−Slope (OPEN_BLACKOUT + "
+        "2STRIKE_LOCKOUT + MAX_CONCURRENT_SAME_SIDE=1 only) vs +Slope 0.45/0.60 vs Protected "
+        "(live slope multiplier). TP2 static unless the arm says dynamic (1m 50-EMA tracking)."
+    )
+    if info and info.get("is_sessions"):
+        is_dates = info["is_sessions"]
+        oos_dates = info.get("oos_sessions") or []
+        lines.append(
+            f"Walk-forward split by session: IS {is_dates[0].isoformat()}..{is_dates[-1].isoformat()} "
+            f"({len(is_dates)} sessions) vs OOS {oos_dates[0].isoformat()}..{oos_dates[-1].isoformat()} "
+            f"({len(oos_dates)} sessions). Master latch carries across the split; sim state resets."
+        )
+    headers = ("Arm", "Trades", "Win%", "Net PnL", "PF", "Max DD", "Worst Day", "ConsLossD")
+    cell_order: list[str] = []
+    for row in list(full_rows) + list(wf_rows):
+        if row.cell not in cell_order:
+            cell_order.append(row.cell)
+    for cell in cell_order:
+        lines.append("")
+        lines.append(f"{cell}  —  guard isolation (full period)")
+        body = [(row.arm,) + _validation_cells(row)[1:] for row in full_rows if row.cell == cell]
+        lines.extend(_validation_table(headers, body))
+        lines.append("")
+        lines.append(f"{cell}  —  walk-forward (IS vs OOS)")
+        wf_headers = ("Arm", "Period", "Trades", "Win%", "Net PnL", "PF", "Worst Day", "ConsLossD")
+        wf_body = []
+        for row in wf_rows:
+            if row.cell != cell:
+                continue
+            cells = _validation_cells(row)
+            wf_body.append((cells[0], row.period) + cells[1:4] + (cells[4], cells[6], cells[7]))
+        lines.extend(_validation_table(wf_headers, wf_body))
+    return "\n".join(lines)
 
 
 def _usable(grouped: dict) -> bool:
@@ -2088,6 +3165,17 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--compare-guards", action="store_true", help="Baseline vs protected ablation table")
     parser.add_argument("--optimize", action="store_true", help="Sweep slope, blackout end, and same-side cap")
     parser.add_argument(
+        "--sweep-core",
+        action="store_true",
+        help=(
+            "Offline core diagnostic: unguarded baseline grid over bracket geometry "
+            "(tight/medium/wide/symmetric, incl. trail 0) x stricter RSI thresholds "
+            "(+0/+5/+8) x minimum 9-EMA stretch, top 15 by Profit Factor then Net PnL "
+            "with at least 40 trades, protected guards re-run on the top 5. "
+            "Uses in-memory settings copies only; settings.json is left untouched"
+        ),
+    )
+    parser.add_argument(
         "--source",
         choices=("auto", "cache", "yfinance", "ibkr"),
         default="auto",
@@ -2104,6 +3192,16 @@ def main(argv: list[str] | None = None) -> int:
             "Fetch --days calendar days of real 24h (useRTH=False) 1m MES/MNQ/M2K bars from IBKR "
             "on clientId 99 and save them to backtest_bars_cache.json before replaying. "
             "Equivalent to --source ibkr with BACKTEST_ALLOW_NETWORK=1 for this run"
+        ),
+    )
+    parser.add_argument(
+        "--validate-core",
+        action="store_true",
+        help=(
+            "Offline validation of the top sweep cells: guard isolation (baseline vs "
+            "blackout+2strike+cap1 with EMA slope off / 0.45 / 0.60 / live), static vs "
+            "dynamic 50-EMA TP2, and first-half vs second-half walk-forward with worst-day "
+            "and consecutive-losing-day stats. In-memory settings copies only"
         ),
     )
     parser.add_argument(
@@ -2171,12 +3269,52 @@ def main(argv: list[str] | None = None) -> int:
     )
     if not frames:
         print(meta["error"] or "no bars", flush=True)
+        if args.validate_core:
+            return 1
+        if args.sweep_core:
+            print(format_sweep_core([], meta, total_combos=len(SWEEP_BRACKETS) * len(SWEEP_RSI_DELTAS) * len(SWEEP_MIN_STRETCHES), eligible_combos=0))
+            return 1
         print(format_comparison(
             RunResult("Baseline (old)", [], 0, 0, 0, 0, 0, {token: 0 for token in GUARD_TOKENS}, 0),
             RunResult("Protected (new)", [], 0, 0, 0, 0, 0, {token: 0 for token in GUARD_TOKENS}, 0),
             meta,
         ))
         return 1
+
+    if args.validate_core:
+        steps_by_delta = build_sweep_steps(frames, settings)
+        first_steps = next(iter(steps_by_delta.values()), [])
+        print(f"replay minutes: {len(first_steps)}", flush=True)
+        full_rows, wf_rows, info = run_validation(
+            steps_by_delta,
+            settings,
+            commission=args.commission,
+            slippage_ticks=args.slippage_ticks,
+        )
+        print()
+        print(format_validation(full_rows, wf_rows, meta, info))
+        return 0
+
+    if args.sweep_core:
+        steps_by_delta = build_sweep_steps(frames, settings)
+        first_steps = next(iter(steps_by_delta.values()), [])
+        print(f"replay minutes: {len(first_steps)}", flush=True)
+        entries, summary = run_sweep_core(
+            steps_by_delta,
+            settings,
+            commission=args.commission,
+            slippage_ticks=args.slippage_ticks,
+        )
+        print()
+        print(
+            format_sweep_core(
+                entries,
+                meta,
+                total_combos=summary["total"],
+                eligible_combos=summary["eligible"],
+            )
+        )
+        return 0
 
     steps = build_steps(frames, settings)
     print(f"replay minutes: {len(steps)}", flush=True)
