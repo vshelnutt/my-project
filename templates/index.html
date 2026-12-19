@@ -227,6 +227,7 @@ td.wrap{white-space:normal}
         <label>Target %<input id="take" type="number" min="0.01" max="20" step="0.01" required></label>
         <label>Trailing stop % (0 = off)<input id="trail" type="number" min="0" max="20" step="0.01" required></label>
         <label>ADX15 chop gate max (0 = off)<input id="adxMax" type="number" min="0" max="100" step="0.5" required></label>
+        <label>Min ATR15 % vol floor (0 = off)<input id="minAtr15Pct" type="number" min="0" max="5" step="0.01" required></label>
         <label>EMA slope filter<select id="slopeFilter"><option value="on">On</option><option value="off">Off</option></select></label>
         <label>Dynamic TP2 (1M 50 EMA)<select id="dynTp2"><option value="on">On</option><option value="off">Off</option></select></label>
         <label class="wide">Session windows CT (blank = RTH window below)<input id="sessionWindows" type="text" placeholder="08:50-11:30,13:30-14:45" autocomplete="off"></label>
@@ -441,7 +442,14 @@ function regimeLine(row, settings) {
   if (thr === null || !Number.isFinite(thr) || thr <= 0) adxText = "ADX15 gate OFF";
   else if (adx === null || !Number.isFinite(adx)) adxText = "ADX15 — (gate <" + num(thr) + " BLOCKED)";
   else adxText = "ADX15 " + num(adx) + (adx < thr ? " <" : " ≥") + num(thr) + (adx < thr ? " ✓" : " ✕");
-  return "<p class='px'>" + esc(adxText) + " · Sessions " + winText + " CT</p>";
+  const atrRaw = st.MIN_ATR15_PCT != null ? st.MIN_ATR15_PCT : st.min_atr15_pct;
+  const atrThr = atrRaw == null ? null : Number(atrRaw);
+  const atrVal = row && row.atr15_pct != null ? Number(row.atr15_pct) : null;
+  let atrText;
+  if (atrThr === null || !Number.isFinite(atrThr) || atrThr <= 0) atrText = "ATR15% floor OFF";
+  else if (atrVal === null || !Number.isFinite(atrVal)) atrText = "ATR15% — (floor ≥" + num(atrThr) + "% BLOCKED)";
+  else atrText = "ATR15% " + num(atrVal) + (atrVal >= atrThr ? " ≥" : " <") + num(atrThr) + "%" + (atrVal >= atrThr ? " ✓" : " ✕");
+  return "<p class='px'>" + esc(adxText) + " · " + esc(atrText) + " · Sessions " + winText + " CT</p>";
 }
 function checklistCard(rsi, entry, th, regimeHtml) {
   const safe = entry || {};
@@ -654,7 +662,8 @@ function renderHeader(state) {
     const winText = Array.isArray(windows) && windows.length
       ? windows.map((w) => esc(w[0]) + "–" + esc(w[1])).join(" & ")
       : "RTH " + esc(st2.RTH_START_CT || "08:45") + "–" + esc(st2.RTH_END_CT || "14:55");
-    regimeEl.textContent = "REGIME " + winText + " CT · ADX15<" + (adxMax == null ? "—" : num(adxMax));
+    const minAtr = st2.MIN_ATR15_PCT != null ? st2.MIN_ATR15_PCT : st2.min_atr15_pct;
+    regimeEl.textContent = "REGIME " + winText + " CT · ADX15<" + (adxMax == null ? "—" : num(adxMax)) + " · ATR15%≥" + (minAtr == null ? "—" : num(minAtr)) + "%";
   }
   const on = !!state.auto_trade;
   $("autoTop").checked = on;
@@ -675,6 +684,7 @@ function fillForm(settings) {
   $("take").value = settings.TAKE_PROFIT_PCT;
   $("trail").value = settings.TRAIL_PCT != null ? settings.TRAIL_PCT : (settings.trail_pct != null ? settings.trail_pct : "");
   $("adxMax").value = settings.ADX15_MAX_THRESHOLD != null ? settings.ADX15_MAX_THRESHOLD : (settings.adx15_max_threshold != null ? settings.adx15_max_threshold : "");
+  $("minAtr15Pct").value = settings.MIN_ATR15_PCT != null ? settings.MIN_ATR15_PCT : (settings.min_atr15_pct != null ? settings.min_atr15_pct : "");
   const regimeWins = settings.SESSION_WINDOWS != null ? settings.SESSION_WINDOWS : settings.session_windows;
   $("sessionWindows").value = Array.isArray(regimeWins) ? regimeWins.map((w) => w[0] + "-" + w[1]).join(",") : "";
   $("slopeFilter").value = (settings.ENABLE_EMA_SLOPE_FILTER === false || settings.enable_ema_slope_filter === false) ? "off" : "on";
@@ -831,6 +841,10 @@ $("form").addEventListener("submit", async (event) => {
     ADX15_MAX_THRESHOLD: Number($("adxMax").value),
     adx15_max_threshold: Number($("adxMax").value),
     adx15_max: Number($("adxMax").value),
+    MIN_ATR15_PCT: Number($("minAtr15Pct").value),
+    min_atr15_pct: Number($("minAtr15Pct").value),
+    atr15_min_pct: Number($("minAtr15Pct").value),
+    min_atr15_percent: Number($("minAtr15Pct").value),
     SESSION_WINDOWS: sessionWindowsValue(),
     session_windows: sessionWindowsValue(),
     ENABLE_EMA_SLOPE_FILTER: $("slopeFilter").value === "on",

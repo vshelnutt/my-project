@@ -111,6 +111,7 @@ from config import (
     MAX_OPEN_POSITIONS_PER_SYMBOL,
     MAX_SHARES_PER_TRADE,
     MAX_SIGNAL_AGE_SECONDS,
+    MIN_ATR15_PCT,
     OPEN_BLACKOUT_END_CT,
     OPEN_BLACKOUT_START_CT,
     ORDER_COOLDOWN_SECONDS,
@@ -605,17 +606,20 @@ def guardrail_decision(
     ema_slope_reason: str | None = None,
     session_window_reason: str | None = None,
     adx_regime_reason: str | None = None,
+    low_atr_regime_reason: str | None = None,
 ) -> tuple[bool, str]:
     """Deterministic allow/deny. The reason is stable and safe to log.
 
     The trend-protection reasons (opening blackout, cross-symbol
     2-strike directional lockout, 5m EMA slope, session windows, 15m
-    ADX chop gate) are precomputed by the caller and carried verbatim
-    so the SKIP_* tokens land in the log exactly as built. The blackout
-    check runs before the RTH/session window so the whole 08:30-08:50
-    CT opening flush reports SKIP_OPEN_BLACKOUT. A configured
-    session-window reason takes the RTH slot (SKIP_SESSION_WINDOW);
-    with none configured the legacy ``rth_open`` check applies.
+    ADX chop gate, 15m ATR minimum-volatility floor) are precomputed
+    by the caller and carried verbatim so the SKIP_* tokens land in
+    the log exactly as built. The blackout check runs before the
+    RTH/session window so the whole 08:30-08:50 CT opening flush
+    reports SKIP_OPEN_BLACKOUT. A configured session-window reason
+    takes the RTH slot (SKIP_SESSION_WINDOW); with none configured the
+    legacy ``rth_open`` check applies. The ATR floor sits immediately
+    after the ADX chop gate.
     """
     if symbol not in TRADE_SYMBOLS:
         return False, "symbol is not tradable"
@@ -635,6 +639,8 @@ def guardrail_decision(
         return False, "outside RTH entry window"
     if adx_regime_reason:
         return False, adx_regime_reason
+    if low_atr_regime_reason:
+        return False, low_atr_regime_reason
     if exit_cooldown_active:
         kind = exit_cooldown_kind or "exit"
         return False, f"cooldown active after {kind}"
@@ -800,6 +806,31 @@ def adx_regime_reason(adx15, threshold) -> str | None:
         return f"SKIP_ADX_REGIME: 15m ADX unavailable (gate < {thr:g})"
     if value >= thr:
         return f"SKIP_ADX_REGIME: ADX15 {value:.1f} >= {thr:g} chop gate"
+    return None
+
+
+def low_atr_regime_reason(atr15_pct, threshold) -> str | None:
+    """SKIP_LOW_ATR_REGIME reason text, or None when the vol floor allows.
+
+    The gate allows entries only when the last completed 15m ATR(14)
+    percent (of its close) is at least ``threshold``. A missing/
+    non-finite ATR% fails closed. A threshold of 0 (or None) disables
+    the gate.
+    """
+    try:
+        thr = float(threshold) if threshold is not None else None
+    except (TypeError, ValueError):
+        return None
+    if thr is None or thr <= 0 or not math.isfinite(thr):
+        return None
+    try:
+        value = float(atr15_pct) if atr15_pct is not None else None
+    except (TypeError, ValueError):
+        value = None
+    if value is None or not math.isfinite(value):
+        return f"SKIP_LOW_ATR_REGIME: 15m ATR% unavailable (gate >= {thr:g}%)"
+    if value < thr:
+        return f"SKIP_LOW_ATR_REGIME: ATR15 {value:.3f}% < {thr:g}% minimum volatility gate"
     return None
 
 
@@ -1451,6 +1482,7 @@ class PaperTrader:
         self._enable_ema_slope_filter = bool(ENABLE_EMA_SLOPE_FILTER)
         self._enable_dynamic_tp2 = bool(ENABLE_DYNAMIC_TP2)
         self._adx15_max_threshold = float(ADX15_MAX_THRESHOLD)
+        self._min_atr15_pct = float(MIN_ATR15_PCT)
         self._session_windows: list[tuple[str, str]] = []
         self._journal_path = Path(journal_path) if journal_path is not None else TRADE_JOURNAL_PATH
         self._cooldown_path = Path(cooldown_path) if cooldown_path is not None else COOLDOWN_STATE_PATH
@@ -1485,6 +1517,9 @@ class PaperTrader:
         # main.py from the scan rows and by process() from alerts) for
         # the SKIP_ADX_REGIME chop gate.
         self._adx15_hints: dict[str, float] = {}
+        # Last completed 15m ATR(14) percent hints, same feeders, for
+        # the SKIP_LOW_ATR_REGIME minimum-volatility floor.
+        self._atr15_pct_hints: dict[str, float] = {}
 
     def process(self, alerts: list[dict], now: datetime | None = None, settings: dict | None = None) -> list[str]:
         """Apply guardrails and, when enabled, submit brackets. Returns log lines.
@@ -1562,6 +1597,12 @@ class PaperTrader:
             self._adx15_max_threshold = float(ADX15_MAX_THRESHOLD)
         if not math.isfinite(self._adx15_max_threshold) or self._adx15_max_threshold < 0:
             self._adx15_max_threshold = float(ADX15_MAX_THRESHOLD)
+        try:
+            self._min_atr15_pct = float(active.get("MIN_ATR15_PCT", MIN_ATR15_PCT))
+        except (TypeError, ValueError):
+            self._min_atr15_pct = float(MIN_ATR15_PCT)
+        if not math.isfinite(self._min_atr15_pct) or self._min_atr15_pct < 0:
+            self._min_atr15_pct = float(MIN_ATR15_PCT)
         self._session_windows = session_windows_from(active)
 
         current = now or datetime.now(ET)
@@ -1662,6 +1703,19 @@ class PaperTrader:
                 if not hasattr(self, "_adx15_hints") or self._adx15_hints is None:
                     self._adx15_hints = {}
                 self._adx15_hints[str(alert["symbol"])] = adx_value
+        # Alert-carried 15m ATR% values refresh the SKIP_LOW_ATR_REGIME
+        # hints (main.py also seeds hints from the scan rows each cycle).
+        for alert in alerts:
+            if not isinstance(alert, dict) or not alert.get("symbol"):
+                continue
+            try:
+                atr_value = float(alert.get("atr15_pct")) if alert.get("atr15_pct") is not None else None
+            except (TypeError, ValueError):
+                atr_value = None
+            if atr_value is not None and math.isfinite(atr_value):
+                if not hasattr(self, "_atr15_pct_hints") or self._atr15_pct_hints is None:
+                    self._atr15_pct_hints = {}
+                self._atr15_pct_hints[str(alert["symbol"])] = atr_value
         actions.extend(self._manage_scaled_exits(current, price_hints=price_hints))
         # Start any deferred post-exit cooldown whose trade is now verified
         # flat at IBKR (e.g. a flatten that filled between cycles).
@@ -1817,6 +1871,9 @@ class PaperTrader:
             ),
             "adx15_max_threshold": float(
                 getattr(self, "_adx15_max_threshold", float(ADX15_MAX_THRESHOLD))
+            ),
+            "min_atr15_pct": float(
+                getattr(self, "_min_atr15_pct", float(MIN_ATR15_PCT))
             ),
             "session_windows": [
                 [start, end] for start, end in getattr(self, "_session_windows", [])
@@ -2884,6 +2941,10 @@ class PaperTrader:
             self._live_adx15(symbol, alert),
             getattr(self, "_adx15_max_threshold", float(ADX15_MAX_THRESHOLD)),
         )
+        atr_reason = low_atr_regime_reason(
+            self._live_atr15_pct(symbol, alert),
+            getattr(self, "_min_atr15_pct", float(MIN_ATR15_PCT)),
+        )
         allowed, reason = guardrail_decision(
             symbol=symbol,
             side=side,
@@ -2915,6 +2976,7 @@ class PaperTrader:
             ema_slope_reason=slope_reason,
             session_window_reason=session_reason,
             adx_regime_reason=adx_reason,
+            low_atr_regime_reason=atr_reason,
         )
         if not allowed and exit_remaining > 0 and reason.startswith("cooldown active after"):
             reason = f"cooldown active after {self.cooldown_kind(symbol) or 'exit'} ({exit_remaining / 60:.1f} min left)"
@@ -3353,6 +3415,28 @@ class PaperTrader:
         if isinstance(alert, dict):
             candidates.append(alert.get("adx15"))
         candidates.append((getattr(self, "_adx15_hints", None) or {}).get(symbol))
+        for raw in candidates:
+            if raw is None:
+                continue
+            try:
+                value = float(raw)
+            except (TypeError, ValueError):
+                continue
+            if math.isfinite(value):
+                return value
+        return None
+
+    def _live_atr15_pct(self, symbol: str, alert: dict | None = None) -> float | None:
+        """Last completed 15m ATR(14) percent for ``symbol``, or None.
+
+        The alert-carried value wins, then the scanner-seeded hints;
+        anything non-finite is unavailable (the volatility floor fails
+        closed).
+        """
+        candidates = []
+        if isinstance(alert, dict):
+            candidates.append(alert.get("atr15_pct"))
+        candidates.append((getattr(self, "_atr15_pct_hints", None) or {}).get(symbol))
         for raw in candidates:
             if raw is None:
                 continue

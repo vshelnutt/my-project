@@ -81,7 +81,9 @@ Live `settings.json` snapshot (2026-12-19, Monday paper-forward promotion):
 default 3; **1 = global lock**), `MAX_CONCURRENT_SAME_SIDE=1`,
 `RTH_START_CT=08:45`, `RTH_END_CT=14:55` (legacy fallback),
 `SESSION_WINDOWS=[08:50–11:30, 13:30–14:45]`, `ADX15_MAX_THRESHOLD=25`
-(code default 0 = gate off; settings opts in), `ENABLE_EMA_SLOPE_FILTER=false`,
+(code default 0 = gate off; settings opts in), `MIN_ATR15_PCT=0.15`
+(code default 0 = off; settings opts in for the paper forward test),
+`ENABLE_EMA_SLOPE_FILTER=false`,
 `ENABLE_DYNAMIC_TP2=false` (static TP2), blackout `08:30–08:50`,
 `COOLDOWN_LOSS_MINUTES=20`, `COOLDOWN_WIN_MINUTES=5`, `MAX_DAILY_LOSS=500`.
 
@@ -116,8 +118,8 @@ M2K tick 0.10 × $5/pt. Front month rolls when expiry is within
 
 `guardrail_decision` denies in this order (tokens appear in scanner/paper
 logs): opening blackout → session window/RTH window → ADX chop gate →
-exit cooldown → flat-before-entry → 2-strike lockout → EMA slope →
-same-side cap → basket rank (selection, upstream).
+ATR15% vol floor → exit cooldown → flat-before-entry → 2-strike lockout →
+EMA slope → same-side cap → basket rank (selection, upstream).
 
 - `SKIP_OPEN_BLACKOUT` (`OPEN_BLACKOUT_START_CT=08:30` to
   `OPEN_BLACKOUT_END_CT=08:50`, half-open CT): no new entries in the first
@@ -148,6 +150,13 @@ same-side cap → basket rank (selection, upstream).
   Missing ADX fails **closed**. The live gate sits in `_consider` after
   basket selection (unlike the pre-basket research gate), so a blocked top
   pick waits for the next cycle.
+- `SKIP_LOW_ATR_REGIME`: last completed 15m ATR(14) as percent of its
+  close (`signals._atr15_pct_value` on the same completed 15m buckets;
+  scanner seeds trader hints and dashboard rows each cycle) must be at
+  least `MIN_ATR15_PCT` (0 = gate off; code default 0, settings opts in
+  at 0.15). Missing ATR% fails **closed**. Sits in `_consider`
+  immediately after the ADX gate. Backtester twin: `SKIP_ATR_LOWVOL`
+  (`--diagnose-promoted`, pre-basket).
 - `SKIP_BASKET_RANK` + `MAX_CONCURRENT_SAME_SIDE=1`: at most 1 open position
   per direction across all indices (live IBKR qty sign, fail-closed).
   Higher-ranked candidates selected this cycle count against the cap.
@@ -325,7 +334,9 @@ $, stage INITIAL/TP1 HIT/RUNNER TRAIL, TP1/TP2/STOP), Confluence Checklist
 (including the dynamic `TP2 (1M 50 EMA)` clamp). Header shows IBKR
 connection, front-month contracts (`local_symbol`), today-only PnL badges
 (realized/unrealized/net-liq bound directly to IBKR fields), kill switch,
-Auto-Trade switch, and Emergency Flatten (confirm-guarded). Calibration
+Auto-Trade switch, Emergency Flatten (confirm-guarded), and the REGIME
+badge (session windows · ADX15 gate · ATR15% floor; per-symbol regime line
+shows ATR15% vs the floor with ✓/✕). Calibration
 form saves via `/api/settings`; order qty is locked at 3 (save rejects ≠3),
 concurrency toggle offers 1 Global / per-index caps.
 
@@ -389,6 +400,12 @@ concurrency toggle offers 1 Global / per-index caps.
   MaxDD −$2,433 (Q3 −$1,185 PF 0.76, Q4 +$7,345 PF 2.51); ≥0.20% Full
   +$6,947/59 PF 1.79. In-sample only — forward paper-validate any floor
   before touching live values.
+- ATR15% floor WIRED into the live paper gate (2026-12-19, tests 344
+  passed): `MIN_ATR15_PCT` (code default 0 = off; `settings.json` opts
+  in at 0.15 for Monday's forward paper test), `SKIP_LOW_ATR_REGIME` in
+  `_consider` right after the ADX gate (missing ATR% fails closed),
+  `signals._atr15_pct_value` on completed 15m buckets, dashboard REGIME
+  badge + calibration field. Judge it on forward paper evidence only.
 - Full dated history (2026-12-14..19: front-month pin, scaled exits, EOD,
   flat-lock, standalone-exit root cause, watchdog, trend protection, basket
   ranking, backtester builds/runs): [docs/AGENTS_ARCHIVE.md](docs/AGENTS_ARCHIVE.md).
@@ -398,6 +415,7 @@ concurrency toggle offers 1 Global / per-index caps.
   advancing with ADX/session regime badge, flat `positions: []`;
   (2) during Monday RTH confirm the live tokens — `SKIP_SESSION_WINDOW`
   in the 11:30–13:30 gap, `SKIP_ADX_REGIME` when ADX15 ≥ 25,
+  `SKIP_LOW_ATR_REGIME` when ATR15% < 0.15 (dead tape),
   `SKIP_OPEN_BLACKOUT` 08:30–08:50, `SKIP_2STRIKE_LOCKOUT` after a second
   same-direction loss, `SKIP_BASKET_RANK` on simultaneous same-direction
   setups (slope token stays dark while the filter is off);

@@ -137,6 +137,13 @@ EMA_SLOPE_ATR_MULTIPLIER = 0.20
 # guard above off entirely; ENABLE_DYNAMIC_TP2=False holds TP2 at its
 # static full target instead of tracking the 1m 50-EMA.
 ADX15_MAX_THRESHOLD = 0.0
+# Minimum-volatility floor: entries only when the last completed 15m
+# ATR(14) is at least this percent of its close (SKIP_LOW_ATR_REGIME,
+# mirroring the ADX chop gate; missing ATR fails closed). 0.0 disables
+# the gate in code; settings.json opts in at 0.15 for the Monday paper
+# forward test (365-day diagnostic: dead-tape Q3 trades that never
+# reached TP1 were the bleed; the floor cut slice MaxDD by ~60%).
+MIN_ATR15_PCT = 0.0
 SESSION_WINDOWS = []
 ENABLE_EMA_SLOPE_FILTER = True
 ENABLE_DYNAMIC_TP2 = True

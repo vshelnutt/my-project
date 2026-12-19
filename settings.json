@@ -17,6 +17,7 @@
   "OPEN_BLACKOUT_END_CT": "08:50",
   "EMA_SLOPE_ATR_MULTIPLIER": 0.2,
   "ADX15_MAX_THRESHOLD": 25.0,
+  "MIN_ATR15_PCT": 0.15,
   "SESSION_WINDOWS": [
     [
       "08:50",
@@ -57,6 +58,9 @@
   "adx15_max_threshold": 25.0,
   "adx15_max": 25.0,
   "adx_max_threshold": 25.0,
+  "min_atr15_pct": 0.15,
+  "atr15_min_pct": 0.15,
+  "min_atr15_percent": 0.15,
   "session_windows": [
     [
       "08:50",

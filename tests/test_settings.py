@@ -77,6 +77,10 @@ class SettingsTests(unittest.TestCase):
                 "adx15_max_threshold",
                 "adx15_max",
                 "adx_max_threshold",
+                "MIN_ATR15_PCT",
+                "min_atr15_pct",
+                "atr15_min_pct",
+                "min_atr15_percent",
                 "SESSION_WINDOWS",
                 "session_windows",
                 "entry_session_windows",
@@ -113,6 +117,8 @@ class SettingsTests(unittest.TestCase):
         self.assertEqual(loaded["OPEN_BLACKOUT_END_CT"], "08:50")
         self.assertEqual(loaded["open_blackout_start_ct"], "08:30")
         self.assertEqual(loaded["ADX15_MAX_THRESHOLD"], 0.0)
+        self.assertEqual(loaded["MIN_ATR15_PCT"], 0.0)
+        self.assertEqual(loaded["min_atr15_pct"], 0.0)
         self.assertEqual(loaded["SESSION_WINDOWS"], [])
         self.assertTrue(loaded["ENABLE_EMA_SLOPE_FILTER"])
         self.assertTrue(loaded["ENABLE_DYNAMIC_TP2"])
@@ -131,6 +137,7 @@ class SettingsTests(unittest.TestCase):
         loaded = coerce_settings(
             {
                 "adx15_max": 20,
+                "atr15_min_pct": 0.15,
                 "session_windows": "08:50-11:30,13:30-14:45",
                 "enable_ema_slope_filter": False,
                 "dynamic_tp2": False,
@@ -139,6 +146,10 @@ class SettingsTests(unittest.TestCase):
         )
         self.assertEqual(loaded["ADX15_MAX_THRESHOLD"], 20.0)
         self.assertEqual(loaded["adx_max_threshold"], 20.0)
+        self.assertEqual(loaded["MIN_ATR15_PCT"], 0.15)
+        self.assertEqual(loaded["min_atr15_pct"], 0.15)
+        self.assertEqual(loaded["atr15_min_pct"], 0.15)
+        self.assertEqual(loaded["min_atr15_percent"], 0.15)
         self.assertEqual(
             loaded["SESSION_WINDOWS"], [["08:50", "11:30"], ["13:30", "14:45"]]
         )
@@ -147,8 +158,14 @@ class SettingsTests(unittest.TestCase):
         self.assertEqual(loaded["TRAIL_PCT"], 0.0)
         self.assertEqual(loaded["trail_pct"], 0.0)
         base = coerce_settings({})
-        cleaned = validate_settings({**base, "TRAIL_PCT": 0.0})
+        self.assertEqual(base["MIN_ATR15_PCT"], 0.0)
+        cleaned = validate_settings({**base, "TRAIL_PCT": 0.0, "MIN_ATR15_PCT": 0.0})
         self.assertEqual(cleaned["TRAIL_PCT"], 0.0)
+        self.assertEqual(cleaned["MIN_ATR15_PCT"], 0.0)
+        with self.assertRaises(ValueError):
+            validate_settings({**base, "MIN_ATR15_PCT": 6})
+        with self.assertRaises(ValueError):
+            validate_settings({**base, "MIN_ATR15_PCT": -0.1})
         with self.assertRaises(ValueError):
             validate_settings({**base, "SESSION_WINDOWS": [["11:30", "08:50"]]})
         with self.assertRaises(ValueError):

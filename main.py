@@ -75,6 +75,7 @@ def _plain_rows(rows: list[dict]) -> list[dict]:
                 "ema20_slope_5m": (None if row.get("ema20_slope_5m") is None else round(float(row["ema20_slope_5m"]), 4)),
                 "atr14_5m": (None if row.get("atr14_5m") is None else round(float(row["atr14_5m"]), 4)),
                 "adx15": (None if row.get("adx15") is None else round(float(row["adx15"]), 2)),
+                "atr15_pct": (None if row.get("atr15_pct") is None else round(float(row["atr15_pct"]), 4)),
                 "avg_range": row.get("avg_range"),
                 "trigger_range": row.get("trigger_range"),
                 "trigger_move": row.get("trigger_move"),
@@ -412,6 +413,19 @@ def _cycle(book: MasterBook, trader: PaperTrader) -> int:
         }
     except Exception:
         logging.getLogger("scanner").debug("ADX15 hint seeding failed", exc_info=True)
+    # Seed the trader's 15m ATR% hints from this cycle's scan rows so the
+    # SKIP_LOW_ATR_REGIME volatility floor sees the last completed 15m
+    # ATR(14) percent even on symbols whose fresh alert does not carry it.
+    try:
+        trader._atr15_pct_hints = {
+            row["symbol"]: float(row["atr15_pct"])
+            for row in rows
+            if isinstance(row, dict)
+            and row.get("symbol")
+            and row.get("atr15_pct") is not None
+        }
+    except Exception:
+        logging.getLogger("scanner").debug("ATR15 hint seeding failed", exc_info=True)
     actions = trader.process(ranked, settings=settings)
     for line in actions:
         print(line, flush=True)

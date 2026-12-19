@@ -15,10 +15,11 @@ import pandas as pd
 
 from indicators import atr_last, atr_series, ema_slope, ema_slope_blocked, trend5_metrics
 from settings_store import coerce_settings, validate_settings
-from signals import evaluate_frame
+from signals import _atr15_pct_value, evaluate_frame
 from trader import (
     PaperTrader,
     adx_regime_reason,
+    low_atr_regime_reason,
     directional_strike_state,
     guardrail_decision,
     in_open_blackout,
@@ -529,6 +530,52 @@ class TraderIntegrationTests(unittest.TestCase):
             self.assertNotIn("SKIP_ADX_REGIME", line)
             self.assertIn("exactly 3", line)
             self.assertEqual(trader.ib.trades, [])
+
+    def test_low_atr_gate_blocks_quiet_and_unavailable(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            trader = self._regime_trader(tmp)
+            trader._min_atr15_pct = 0.15
+            trader._adx15_hints = {"SPY": 10.0}
+            moment = at(10, 0)
+            trader._atr15_pct_hints = {"SPY": 0.10}
+            line = trader._consider("SPY", "BUY", self._alert(moment), moment, 0.0)
+            self.assertIn("SKIP_LOW_ATR_REGIME", line)
+            self.assertEqual(trader.ib.trades, [])
+            trader._atr15_pct_hints = {}
+            line = trader._consider("SPY", "BUY", self._alert(moment), moment, 0.0)
+            self.assertIn("SKIP_LOW_ATR_REGIME", line)
+            self.assertIn("unavailable", line)
+            self.assertEqual(trader.ib.trades, [])
+            trader._atr15_pct_hints = {"SPY": 0.21}
+            line = trader._consider("SPY", "BUY", self._alert(moment), moment, 0.0)
+            self.assertNotIn("SKIP_LOW_ATR_REGIME", line)
+            self.assertIn("exactly 3", line)
+            self.assertEqual(trader.ib.trades, [])
+
+    def test_low_atr_regime_reason_boundaries(self):
+        self.assertIsNone(low_atr_regime_reason(0.15, 0.15))
+        self.assertIn("SKIP_LOW_ATR_REGIME", low_atr_regime_reason(0.149, 0.15))
+        self.assertIn("unavailable", low_atr_regime_reason(None, 0.15))
+        self.assertIsNone(low_atr_regime_reason(0.01, 0.0))
+        self.assertIsNone(low_atr_regime_reason(None, 0.0))
+
+    def test_atr15_pct_value_completed_buckets_only(self):
+        start = pd.Timestamp("2026-12-14 13:00:00", tz="UTC")
+        closes = [6000.0 + index * 0.25 for index in range(400)]
+        frame = pd.DataFrame(
+            {
+                "date": [start + pd.Timedelta(minutes=index) for index in range(400)],
+                "open": [close - 1.0 for close in closes],
+                "high": [close + 2.0 for close in closes],
+                "low": [close - 2.0 for close in closes],
+                "close": closes,
+            }
+        )
+        value = _atr15_pct_value(frame)
+        self.assertIsNotNone(value)
+        self.assertGreater(value, 0.0)
+        self.assertIsNone(_atr15_pct_value(frame, now=start + pd.Timedelta(minutes=5)))
+        self.assertIsNone(_atr15_pct_value(None))
 
     def test_ema_slope_toggle_off_skips_slope_guard(self):
         with tempfile.TemporaryDirectory() as tmp:

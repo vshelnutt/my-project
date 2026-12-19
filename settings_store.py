@@ -30,6 +30,7 @@ from config import (
     MAX_CONCURRENT_SAME_SIDE,
     MAX_DAILY_LOSS,
     MAX_SHARES_PER_TRADE,
+    MIN_ATR15_PCT,
     OPEN_BLACKOUT_END_CT,
     OPEN_BLACKOUT_START_CT,
     RSI_OVERBOUGHT,
@@ -72,6 +73,7 @@ DEFAULTS = {
     "OPEN_BLACKOUT_END_CT": OPEN_BLACKOUT_END_CT,
     "EMA_SLOPE_ATR_MULTIPLIER": float(EMA_SLOPE_ATR_MULTIPLIER),
     "ADX15_MAX_THRESHOLD": float(ADX15_MAX_THRESHOLD),
+    "MIN_ATR15_PCT": float(MIN_ATR15_PCT),
     "SESSION_WINDOWS": [list(pair) for pair in SESSION_WINDOWS],
     "ENABLE_EMA_SLOPE_FILTER": bool(ENABLE_EMA_SLOPE_FILTER),
     "ENABLE_DYNAMIC_TP2": bool(ENABLE_DYNAMIC_TP2),
@@ -99,6 +101,7 @@ _ALIASES = {
         "slope_atr_multiplier",
     ),
     "ADX15_MAX_THRESHOLD": ("adx15_max_threshold", "adx15_max", "adx_max_threshold"),
+    "MIN_ATR15_PCT": ("min_atr15_pct", "atr15_min_pct", "min_atr15_percent"),
     "SESSION_WINDOWS": ("session_windows", "entry_session_windows"),
     "ENABLE_EMA_SLOPE_FILTER": ("enable_ema_slope_filter",),
     "ENABLE_DYNAMIC_TP2": ("enable_dynamic_tp2", "dynamic_tp2"),
@@ -415,6 +418,18 @@ def interpret_settings(raw: dict | None, *, strict: bool) -> dict:
         if adx_max_present
         else _fail(strict, "ADX15_MAX_THRESHOLD is required", DEFAULTS["ADX15_MAX_THRESHOLD"])
     )
+    # MIN_ATR15_PCT=0 disables the volatility floor (real value, like
+    # TRAIL_PCT=0), so its floor is 0; 15m ATR% above 5% is not a setting.
+    raw_min_atr, min_atr_present = _pick(
+        source, "MIN_ATR15_PCT", *_ALIASES["MIN_ATR15_PCT"]
+    )
+    min_atr15_pct = (
+        _validated_number(
+            raw_min_atr, 0, 5, DEFAULTS["MIN_ATR15_PCT"], strict, "MIN_ATR15_PCT"
+        )
+        if min_atr_present
+        else _fail(strict, "MIN_ATR15_PCT is required", DEFAULTS["MIN_ATR15_PCT"])
+    )
     raw_session_windows, _session_present = _pick(
         source, "SESSION_WINDOWS", *_ALIASES["SESSION_WINDOWS"]
     )
@@ -458,6 +473,7 @@ def interpret_settings(raw: dict | None, *, strict: bool) -> dict:
         "OPEN_BLACKOUT_END_CT": blackout_end,
         "EMA_SLOPE_ATR_MULTIPLIER": round(float(slope_multiplier), 4),
         "ADX15_MAX_THRESHOLD": round(float(adx15_max), 4),
+        "MIN_ATR15_PCT": round(float(min_atr15_pct), 4),
         "SESSION_WINDOWS": session_windows,
         "ENABLE_EMA_SLOPE_FILTER": bool(enable_ema_slope),
         "ENABLE_DYNAMIC_TP2": bool(enable_dynamic_tp2),
@@ -511,6 +527,7 @@ _CANONICAL_KEYS = {
     "OPEN_BLACKOUT_END_CT",
     "EMA_SLOPE_ATR_MULTIPLIER",
     "ADX15_MAX_THRESHOLD",
+    "MIN_ATR15_PCT",
     "SESSION_WINDOWS",
     "ENABLE_EMA_SLOPE_FILTER",
     "ENABLE_DYNAMIC_TP2",

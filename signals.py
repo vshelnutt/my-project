@@ -21,7 +21,7 @@ from config import (
     TRADE_SYMBOLS,
 )
 from data_fetcher import ET, fetch_bars, fetch_summary, front_contract_labels, resample_ohlc
-from indicators import adx_series, average_range, calculate_rsi_on_ha, detect_rsi_divergence, ema_last, trend5_metrics
+from indicators import adx_series, atr_series, average_range, calculate_rsi_on_ha, detect_rsi_divergence, ema_last, trend5_metrics
 from settings_store import coerce_settings, load_settings
 
 log = logging.getLogger("scanner.signals")
@@ -206,6 +206,27 @@ def _alert(symbol: str, kind: str, timeframe, note: str, direction: str, data: d
     return payload
 
 
+def _completed_15m_buckets(frame, now=None):
+    """Clock-aligned 15m buckets closed at or before ``now`` (or None).
+
+    ``now`` defaults to the last 1m close in the frame, so a
+    still-forming 15m bar never reaches the regime gates.
+    """
+    if frame is None or getattr(frame, "empty", True):
+        return None
+    buckets = resample_ohlc(frame, 15)
+    if buckets is None or buckets.empty:
+        return None
+    closes = pd.to_datetime(buckets["date"], utc=True) + pd.Timedelta(minutes=15)
+    if now is not None:
+        as_of = pd.Timestamp(now)
+        as_of = as_of.tz_localize("UTC") if as_of.tzinfo is None else as_of.tz_convert("UTC")
+    else:
+        as_of = pd.to_datetime(frame["date"], utc=True).max() + pd.Timedelta(minutes=1)
+    buckets = buckets.loc[closes <= as_of]
+    return buckets if not buckets.empty else None
+
+
 def _adx15_value(frame, now=None) -> float | None:
     """Last completed 15m ADX(14) from 1m bars, or None when unavailable.
 
@@ -214,26 +235,42 @@ def _adx15_value(frame, now=None) -> float | None:
     the frame) count, so a still-forming 15m bar never reaches the
     SKIP_ADX_REGIME gate. Wilder seeding needs 27 buckets.
     """
-    if frame is None or getattr(frame, "empty", True):
-        return None
     try:
-        buckets = resample_ohlc(frame, 15)
-        if buckets is None or buckets.empty:
-            return None
-        closes = pd.to_datetime(buckets["date"], utc=True) + pd.Timedelta(minutes=15)
-        if now is not None:
-            as_of = pd.Timestamp(now)
-            as_of = as_of.tz_localize("UTC") if as_of.tzinfo is None else as_of.tz_convert("UTC")
-        else:
-            as_of = pd.to_datetime(frame["date"], utc=True).max() + pd.Timedelta(minutes=1)
-        buckets = buckets.loc[closes <= as_of]
-        if buckets.empty:
+        buckets = _completed_15m_buckets(frame, now=now)
+        if buckets is None:
             return None
         for value in reversed(adx_series(buckets["high"], buckets["low"], buckets["close"], 14)):
             if math.isfinite(value):
                 return float(value)
     except Exception:
         log.debug("ADX15 computation failed", exc_info=True)
+    return None
+
+
+def _atr15_pct_value(frame, now=None) -> float | None:
+    """Last completed 15m ATR(14) as percent of its close, or None.
+
+    Same completed-bucket rule as :func:`_adx15_value`; the value feeds
+    the SKIP_LOW_ATR_REGIME minimum-volatility gate (missing ATR fails
+    closed there). Percent of the ATR bar's own close.
+    """
+    try:
+        buckets = _completed_15m_buckets(frame, now=now)
+        if buckets is None:
+            return None
+        atr_values = atr_series(buckets["high"], buckets["low"], buckets["close"], 14)
+        closes = buckets["close"]
+        pairs = list(zip(atr_values, closes))
+        for atr_value, close in reversed(pairs):
+            try:
+                atr_float = float(atr_value)
+                close_float = float(close)
+            except (TypeError, ValueError):
+                continue
+            if math.isfinite(atr_float) and math.isfinite(close_float) and close_float > 0:
+                return atr_float / close_float * 100.0
+    except Exception:
+        log.debug("ATR15 computation failed", exc_info=True)
     return None
 
 
@@ -338,6 +375,7 @@ def scan(now=None, settings: dict | None = None) -> tuple[list[dict], list[dict]
                 "ema20_slope_5m": None if readings[5] is None else readings[5].get("ema20_slope_5m"),
                 "atr14_5m": None if readings[5] is None else readings[5].get("atr14_5m"),
                 "adx15": _adx15_value(frames_1m.get(symbol), now=now),
+                "atr15_pct": _atr15_pct_value(frames_1m.get(symbol), now=now),
                 "avg_range": {minutes: None if readings[minutes] is None else readings[minutes].get("avg_range") for minutes in TIMEFRAMES},
                 "trigger_range": {minutes: None if readings[minutes] is None else readings[minutes].get("trigger_range") for minutes in TIMEFRAMES},
                 "trigger_move": {minutes: None if readings[minutes] is None else readings[minutes].get("trigger_move") for minutes in TIMEFRAMES},

@@ -1280,11 +1280,21 @@ class DashboardEndpointTests(unittest.TestCase):
             self.assertIn(key, status)
         settings = web_dashboard.api_settings()
         self.assertEqual(settings["MAX_CONCURRENT_POSITIONS"], settings["max_concurrent_positions"])
+        self.assertEqual(settings["MIN_ATR15_PCT"], settings["min_atr15_pct"])
         self.assertIn("RTH_START_CT", settings)
         with self.assertRaises(HTTPException):
             web_dashboard.api_report("../settings.json")
         with self.assertRaises(HTTPException):
             web_dashboard.api_report("eod_1999-01-01.png")
+
+    def test_dashboard_template_wires_atr_floor(self):
+        html = (
+            Path(__file__).resolve().parent.parent / "templates" / "index.html"
+        ).read_text(encoding="utf-8")
+        self.assertIn('id="minAtr15Pct"', html)
+        self.assertIn("MIN_ATR15_PCT", html)
+        self.assertIn("atr15_pct", html)
+        self.assertIn("ATR15% floor OFF", html)
 
 
 if __name__ == "__main__":
