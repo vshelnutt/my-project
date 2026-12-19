@@ -43,9 +43,17 @@ from backtest import (
     _rank_sweep_entries,
     build_steps_fast,
     ema9_stretch_pct,
+    EXIT_STRUCTURE_SPECS,
+    _regime_combo_guard_specs,
+    _regime_combo_variant_specs,
+    custom_exit_bracket,
+    format_exit_structures,
+    format_regime_combo,
     format_regime_sweep,
     format_sweep_core,
     regime_block_reason,
+    run_exit_structures,
+    run_regime_combo,
     run_regime_sweep,
     split_steps_at,
     sweep_settings,
@@ -1195,6 +1203,166 @@ class RegimeFilterTests(unittest.TestCase):
         self.assertEqual(len(window_blocked.trades), 0)
         self.assertGreaterEqual(window_blocked.blocks["SKIP_RTH_WINDOW"], 1)
 
+    def test_combo_specs_and_guard_modes(self):
+        variants = [label for label, _kwargs in _regime_combo_variant_specs()]
+        self.assertEqual(
+            variants,
+            [
+                "Standalone ADX15 < 20",
+                "Standalone Morning+Afternoon",
+                "Morning+Afternoon + ADX15 < 20",
+                "Morning+Afternoon + ADX15 < 25",
+                "Morning+Afternoon + ADX15 < 30",
+            ],
+        )
+        combo_kwargs = dict(_regime_combo_variant_specs())[variants[2]]
+        self.assertEqual(combo_kwargs["adx_max"], 20.0)
+        self.assertIsNotNone(combo_kwargs["entry_windows"])
+        guards = dict(_regime_combo_guard_specs(_settings()))
+        without = guards["Without safety guards"]
+        self.assertFalse(without.blackout or without.strike_lockout or without.ema_slope)
+        self.assertEqual(without.max_same_side, 3)
+        with_guards = guards["With safety guards (2STRIKE + cap 1)"]
+        self.assertTrue(with_guards.strike_lockout)
+        self.assertFalse(with_guards.blackout or with_guards.ema_slope)
+        self.assertEqual(with_guards.max_same_side, 1)
+
+    def test_run_regime_combo_smoke(self):
+        # Signal step carries ADX 25 at 10:00 CT (inside Morning+Afternoon).
+        steps = self._regime_steps(adx15=25.0)
+        rows, info = run_regime_combo(
+            {0.0: steps, 5.0: steps}, _settings(), commission=COMMISSION
+        )
+        # 2 cells x 2 guard arms x 5 variants x 3 periods.
+        self.assertEqual(len(rows), 60)
+        full = {(row.filter_name, row.variant): row for row in rows if row.period_key == "Full"}
+        for guard_name in ("Without safety guards", "With safety guards (2STRIKE + cap 1)"):
+            self.assertEqual(len(full[(guard_name, "Standalone ADX15 < 20")].result.trades), 0)
+            self.assertEqual(len(full[(guard_name, "Morning+Afternoon + ADX15 < 20")].result.trades), 0)
+            self.assertEqual(len(full[(guard_name, "Standalone Morning+Afternoon")].result.trades), 1)
+            self.assertEqual(len(full[(guard_name, "Morning+Afternoon + ADX15 < 30")].result.trades), 1)
+        text = format_regime_combo(rows, None, info)
+        self.assertIn("Regime combo sweep", text)
+        self.assertIn("With safety guards (2STRIKE + cap 1)", text)
+        self.assertIn("Both halves profitable", text)
+
+    def _exit_run(self, structure_key, bars_after):
+        reference = 6000.0
+        tick = FUTURE_TICK["MES"]
+        fill = slip_price("BUY", reference, tick, 1)
+        signal = Step(
+            time=_at(10, 0),
+            bars={"SPY": Bar(reference, reference, reference, reference)},
+            alerts=[_alert("SPY", "LONG", reference)],
+            rows=[_row("SPY", reference, 20.0)],
+            trend5={},
+            ema50={},
+        )
+        steps = [signal] + [
+            Step(time=_at(10, index + 1), bars={"SPY": bar}, alerts=[], rows=[], trend5={}, ema50={})
+            for index, bar in enumerate(bars_after)
+        ]
+        result = simulate(
+            steps,
+            _settings(),
+            GuardMode("baseline", False, False, False, max_same_side=3),
+            commission=COMMISSION,
+            exit_structure=structure_key,
+        )
+        return fill, result
+
+    def test_all_out_exits_three_at_target(self):
+        tick = FUTURE_TICK["MES"]
+        fill = slip_price("BUY", 6000.0, tick, 1)
+        bracket = custom_exit_bracket("SPY", "BUY", fill, 0.30, EXIT_STRUCTURE_SPECS["all_out"])
+        _fill, result = self._exit_run(
+            "all_out", [Bar(6000.0, bracket["off_px"], 6000.0, 6000.0)]
+        )
+        self.assertEqual(len(result.trades), 1)
+        legs = result.trades[0]["legs"]
+        self.assertEqual([(leg["type"], leg["qty"]) for leg in legs], [("TP", 3)])
+        self.assertEqual(legs[0]["price"], bracket["off_px"])
+        expected = futures_pnl("SPY", "BUY", fill, bracket["off_px"], 3) - COMMISSION * (3 + 3)
+        self.assertAlmostEqual(result.trades[0]["pnl"], expected, places=6)
+
+    def test_two_off_fixed_runner_target_and_breakeven_stop(self):
+        tick = FUTURE_TICK["MES"]
+        fill = slip_price("BUY", 6000.0, tick, 1)
+        bracket = custom_exit_bracket(
+            "SPY", "BUY", fill, 0.30, EXIT_STRUCTURE_SPECS["two_off_fixed_060"]
+        )
+        _fill, hit = self._exit_run(
+            "two_off_fixed_060",
+            [
+                Bar(6000.0, bracket["off_px"], 6005.0, 6005.0),
+                Bar(bracket["off_px"], bracket["runner_px"], 6020.0, 6020.0),
+            ],
+        )
+        legs = hit.trades[0]["legs"]
+        self.assertEqual(
+            [(leg["type"], leg["qty"], leg["price"]) for leg in legs],
+            [("TP1", 2, bracket["off_px"]), ("TP2", 1, bracket["runner_px"])],
+        )
+        expected = (
+            futures_pnl("SPY", "BUY", fill, bracket["off_px"], 2)
+            + futures_pnl("SPY", "BUY", fill, bracket["runner_px"], 1)
+            - COMMISSION * (3 + 2 + 1)
+        )
+        self.assertAlmostEqual(hit.trades[0]["pnl"], expected, places=6)
+
+        _fill, stopped = self._exit_run(
+            "two_off_fixed_060",
+            [
+                Bar(6000.0, bracket["off_px"], 6005.0, 6005.0),
+                # Low touches the breakeven runner stop (the fill itself).
+                Bar(bracket["off_px"], bracket["off_px"], fill, fill),
+            ],
+        )
+        legs = stopped.trades[0]["legs"]
+        self.assertEqual([(leg["type"], leg["qty"]) for leg in legs], [("TP1", 2), ("STOP", 1)])
+        self.assertEqual(legs[1]["price"], slip_price("SELL", fill, tick, 1))
+
+    def test_two_off_trail_runner(self):
+        tick = FUTURE_TICK["MES"]
+        fill = slip_price("BUY", 6000.0, tick, 1)
+        bracket = custom_exit_bracket(
+            "SPY", "BUY", fill, 0.30, EXIT_STRUCTURE_SPECS["two_off_trail_025"]
+        )
+        _fill, result = self._exit_run(
+            "two_off_trail_025",
+            [
+                Bar(6000.0, bracket["off_px"], 6000.0, 6000.0),
+                # Rally to 6060.25: trail distance 0.25% of entry is 15.00.
+                Bar(6040.25, 6060.25, 6040.25, 6050.25),
+                Bar(6050.25, 6060.25, 6044.0, 6045.0),
+            ],
+        )
+        legs = result.trades[0]["legs"]
+        self.assertEqual([(leg["type"], leg["qty"]) for leg in legs], [("TP1", 2), ("RUNNER", 1)])
+        self.assertEqual(legs[0]["price"], bracket["off_px"])
+        self.assertEqual(legs[1]["price"], slip_price("SELL", 6045.25, tick, 1))
+
+    def test_unknown_exit_structure_rejected(self):
+        with self.assertRaises(ValueError):
+            simulate(
+                self._regime_steps(),
+                _settings(),
+                GuardMode("baseline", False, False, False, max_same_side=3),
+                commission=COMMISSION,
+                exit_structure="bogus",
+            )
+
+    def test_run_exit_structures_smoke(self):
+        steps = self._regime_steps(adx15=10.0)
+        rows, info = run_exit_structures(steps, _settings(), commission=COMMISSION)
+        self.assertEqual(len(rows), 15)
+        self.assertTrue(all(len(row.result.trades) == 1 for row in rows if row.period_key == "Full"))
+        text = format_exit_structures(rows, None, info)
+        self.assertIn("Regime exit structures", text)
+        self.assertIn("2-Off 0.30% + Runner Trail 0.35%", text)
+        self.assertIn("Max DD", text)
+        self.assertIn("Both halves profitable", text)
+
     def test_run_regime_sweep_smoke(self):
         steps = self._regime_steps(adx15=25.0)
         rows, info = run_regime_sweep(
@@ -1303,6 +1471,64 @@ class SweepCoreMainTests(unittest.TestCase):
         self.assertIn("Regime sweep", text)
         self.assertIn("Both halves profitable", text)
         self.assertIn("ADX15 < 20", text)
+        after = settings_path.read_bytes() if settings_path.exists() else None
+        self.assertEqual(before, after)
+
+    def test_main_sweep_regime_combo_runs_offline_and_keeps_settings_file(self):
+        import io
+        from contextlib import redirect_stdout
+        from pathlib import Path as _Path
+
+        import backtest as backtest_module
+
+        settings_path = _Path(__file__).resolve().parent.parent / "settings.json"
+        before = settings_path.read_bytes() if settings_path.exists() else None
+        frames = synthesize_frames([date(2026, 12, 14), date(2026, 12, 15)])
+        meta = {
+            "source": "synthetic",
+            "bars_cache": None,
+            "bars": {symbol: len(frames[symbol]) for symbol in TRADE_SYMBOLS},
+            "sessions": "2026-12-14 .. 2026-12-15 (2 sessions)",
+            "error": None,
+        }
+        output = io.StringIO()
+        with mock.patch.object(backtest_module, "load_market_data", return_value=(frames, meta)):
+            with redirect_stdout(output):
+                code = backtest_module.main(["--sweep-regime-combo", "--synthetic-days", "0"])
+        self.assertEqual(code, 0)
+        text = output.getvalue()
+        self.assertIn("Regime combo sweep", text)
+        self.assertIn("Morning+Afternoon + ADX15 < 20", text)
+        self.assertIn("With safety guards (2STRIKE + cap 1)", text)
+        after = settings_path.read_bytes() if settings_path.exists() else None
+        self.assertEqual(before, after)
+
+    def test_main_sweep_regime_exits_runs_offline_and_keeps_settings_file(self):
+        import io
+        from contextlib import redirect_stdout
+        from pathlib import Path as _Path
+
+        import backtest as backtest_module
+
+        settings_path = _Path(__file__).resolve().parent.parent / "settings.json"
+        before = settings_path.read_bytes() if settings_path.exists() else None
+        frames = synthesize_frames([date(2026, 12, 14)])
+        meta = {
+            "source": "synthetic",
+            "bars_cache": None,
+            "bars": {symbol: len(frames[symbol]) for symbol in TRADE_SYMBOLS},
+            "sessions": "2026-12-14 (1 sessions)",
+            "error": None,
+        }
+        output = io.StringIO()
+        with mock.patch.object(backtest_module, "load_market_data", return_value=(frames, meta)):
+            with redirect_stdout(output):
+                code = backtest_module.main(["--sweep-regime-exits", "--synthetic-days", "0"])
+        self.assertEqual(code, 0)
+        text = output.getvalue()
+        self.assertIn("Regime exit structures", text)
+        self.assertIn("2-Off 0.30% + Runner Trail 0.35%", text)
+        self.assertIn("Max DD", text)
         after = settings_path.read_bytes() if settings_path.exists() else None
         self.assertEqual(before, after)
 

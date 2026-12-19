@@ -47,7 +47,9 @@ mirrored), and C) restricted RTH entry windows. Regime inputs are
 precomputed over the full bar history with no lookahead (last completed
 15m bar; session VWAP from completed bars only) and the gate runs before
 basket ranking, so a filtered setup never consumes the per-direction
-slot.
+slot. ``--sweep-regime-combo`` re-runs the standalone ADX<20 and
+Morning+Afternoon winners plus their pairings at ADX<20/25/30, each with
+and without the 2-strike lockout + same-side-cap-1 safety guards.
 
 Data stays on disk. ``auto`` reads ``backtest_bars_cache.json`` (real
 24-hour Globex + RTH 1m bars, ``useRTH=False``) when present, else
@@ -320,10 +322,21 @@ class _Position:
     realized: float = 0.0
     legs: list[dict] = field(default_factory=list)
     closed: bool = False
+    # Custom exit structures (--sweep-regime-exits); "scaled" is the live
+    # TP1/TP2/runner bracket. Custom modes track filled contracts in
+    # ``custom_filled`` instead of the split-based stop quantity.
+    custom_mode: str = "scaled"
+    off_px: float = 0.0
+    off_qty: int = 0
+    off_done: bool = False
+    runner_px: float = 0.0
+    custom_filled: int = 0
 
     def open_qty(self) -> int:
         if self.closed:
             return 0
+        if self.custom_mode != "scaled":
+            return max(0, int(self.qty) - int(self.custom_filled))
         if self.trailing:
             return int(self.runner_qty)
         return int(stop_quantity_after_fills(self.qty, self.tp1_done, self.tp2_done))
@@ -484,6 +497,103 @@ def anchor_bracket(
         "tp1_qty": tp1_qty,
         "tp2_qty": tp2_qty,
         "runner_qty": runner_qty,
+    }
+
+
+# --- Exit structures (--sweep-regime-exits) on the regime winner. ---
+# Keys are simulate(exit_structure=...) values. "scaled" (default) is the
+# live TP1(0.5x target)/TP2(1.0x)/runner-trail bracket. The custom modes
+# anchor every distance off the actual fill: the stop at stop_pct, the
+# off leg at off_pct, and the runner either at a fixed runner_pct target
+# or trailing at a fixed trail_pct (no tighten step, no upper cap).
+EXIT_STRUCTURE_SPECS = {
+    "all_out": {"mode": "all_out", "off_pct": 0.30, "off_qty": 3},
+    "two_off_fixed_060": {
+        "mode": "fixed",
+        "off_pct": 0.30,
+        "off_qty": 2,
+        "runner_pct": 0.60,
+    },
+    "two_off_fixed_090": {
+        "mode": "fixed",
+        "off_pct": 0.30,
+        "off_qty": 2,
+        "runner_pct": 0.90,
+    },
+    "two_off_trail_025": {
+        "mode": "trail",
+        "off_pct": 0.30,
+        "off_qty": 2,
+        "trail_pct": 0.25,
+    },
+    "two_off_trail_035": {
+        "mode": "trail",
+        "off_pct": 0.30,
+        "off_qty": 2,
+        "trail_pct": 0.35,
+    },
+}
+EXIT_STRUCTURE_LABELS = {
+    "all_out": "All-Out 0.30% (3 @ TP)",
+    "two_off_fixed_060": "2-Off 0.30% + Fixed Runner +0.60%",
+    "two_off_fixed_090": "2-Off 0.30% + Fixed Runner +0.90%",
+    "two_off_trail_025": "2-Off 0.30% + Runner Trail 0.25%",
+    "two_off_trail_035": "2-Off 0.30% + Runner Trail 0.35%",
+}
+
+
+def custom_exit_bracket(symbol: str, side: str, fill: float, stop_pct: float, spec: dict) -> dict | None:
+    """Fill-anchored custom bracket for one exit structure, or None.
+
+    Distances are percents of the fill itself, tick-rounded. The dict
+    carries the scaled-bracket keys (``tp1`` = off leg, ``tp2`` = fixed
+    runner target or the off leg) plus the custom-mode fields
+    ``_Position`` needs.
+    """
+    root = SYMBOLS.get(symbol, symbol)
+    tick = float(FUTURE_TICK.get(root, 0.01))
+    fill = float(fill)
+    if fill <= 0 or tick <= 0:
+        return None
+    is_buy = side == "BUY"
+    stop_dollars = dollars_from_percent(fill, float(stop_pct))
+    off_dollars = dollars_from_percent(fill, float(spec["off_pct"]))
+    if is_buy:
+        stop = round_tick(fill - stop_dollars, tick)
+        off_px = round_tick(fill + off_dollars, tick)
+    else:
+        stop = round_tick(fill + stop_dollars, tick)
+        off_px = round_tick(fill - off_dollars, tick)
+    runner_px = float(off_px)
+    runner_pct = spec.get("runner_pct")
+    if runner_pct is not None:
+        runner_dollars = dollars_from_percent(fill, float(runner_pct))
+        runner_px = round_tick(fill + runner_dollars if is_buy else fill - runner_dollars, tick)
+    if stop <= 0:
+        return None
+    if is_buy:
+        geometry_ok = stop < fill < off_px and (runner_px == off_px or off_px < runner_px)
+    elif runner_pct is not None:
+        geometry_ok = runner_px < off_px < fill < stop
+    else:
+        geometry_ok = off_px < fill < stop
+    if not geometry_ok:
+        return None
+    mode = str(spec["mode"])
+    off_qty = int(spec["off_qty"])
+    return {
+        "tick": tick,
+        "tp1": float(off_px),
+        "tp2": float(runner_px),
+        "stop": float(stop),
+        "tp1_qty": off_qty,
+        "tp2_qty": 1 if mode == "fixed" else 0,
+        "runner_qty": 1 if mode == "trail" else 0,
+        "custom_mode": mode,
+        "off_px": float(off_px),
+        "off_qty": off_qty,
+        "runner_px": float(runner_px),
+        "custom_trail_pct": float(spec.get("trail_pct", 0.0)),
     }
 
 
@@ -1526,10 +1636,71 @@ def _close_position(pos: _Position, when: datetime, closed: list[dict]) -> dict:
     return trade
 
 
+def _manage_bar_custom(pos: _Position, bar: Bar, when: datetime, per_contract: float, slippage_ticks: int) -> list[tuple[datetime, float]]:
+    """One bar for a custom exit structure (see EXIT_STRUCTURE_SPECS).
+
+    The stop wins same-bar ties (same convention as the scaled path):
+    the initial stop before the off leg fills, the breakeven runner
+    stop afterwards. Trail exits start the bar after the off leg arms
+    them, at a fixed trail distance (no tighten step, no upper cap).
+    """
+    events: list[tuple[datetime, float]] = []
+    if pos.trailing:
+        if _stop_touched(pos.side, bar, pos.trail_stop):
+            qty = pos.open_qty()
+            if qty > 0:
+                price = _stop_fill_price(pos.side, bar, pos.trail_stop, pos.tick, slippage_ticks)
+                events.append(_book_leg(pos, "RUNNER", price, qty, when, per_contract))
+                pos.custom_filled += qty
+            pos.closed = True
+            return events
+        favorable = bar.high if pos.side == "BUY" else bar.low
+        if pos.side == "BUY":
+            pos.best_price = max(pos.best_price, favorable)
+        else:
+            pos.best_price = min(pos.best_price, favorable)
+        amount = trailing_amount(pos.entry_price, pos.trail_pct, pos.tick)
+        pos.trail_stop = next_trailing_stop(pos.side, pos.trail_stop, pos.best_price, amount, pos.tick)
+        return events
+    stop_px = pos.stop
+    if pos.off_done and pos.custom_mode == "fixed":
+        stop_px = breakeven_price(pos.entry_price, pos.tick)
+    if _stop_touched(pos.side, bar, stop_px):
+        qty = pos.open_qty()
+        if qty > 0:
+            price = _stop_fill_price(pos.side, bar, stop_px, pos.tick, slippage_ticks)
+            events.append(_book_leg(pos, "STOP", price, qty, when, per_contract))
+            pos.custom_filled += qty
+        pos.closed = True
+        return events
+    if not pos.off_done and _target_touched(pos.side, bar, pos.off_px):
+        kind = "TP" if pos.custom_mode == "all_out" else "TP1"
+        events.append(_book_leg(pos, kind, pos.off_px, int(pos.off_qty), when, per_contract))
+        pos.custom_filled += int(pos.off_qty)
+        pos.off_done = True
+        if pos.custom_mode == "all_out":
+            pos.closed = True
+            return events
+        if pos.custom_mode == "trail":
+            pos.trailing = True
+            pos.trail_stop = breakeven_price(pos.entry_price, pos.tick)
+            pos.best_price = pos.entry_price
+            return events
+    if pos.custom_mode == "fixed" and pos.off_done and _target_touched(pos.side, bar, pos.runner_px):
+        qty = pos.open_qty()
+        if qty > 0:
+            events.append(_book_leg(pos, "TP2", pos.runner_px, qty, when, per_contract))
+            pos.custom_filled += qty
+        pos.closed = True
+    return events
+
+
 def _manage_bar(pos: _Position, bar: Bar, when: datetime, per_contract: float, slippage_ticks: int) -> list[tuple[datetime, float]]:
     """Apply one completed bar to an open position. Returns cashflow events."""
     if pos.closed:
         return []
+    if pos.custom_mode != "scaled":
+        return _manage_bar_custom(pos, bar, when, per_contract, slippage_ticks)
     events: list[tuple[datetime, float]] = []
     if not pos.trailing:
         stop_hit = _stop_touched(pos.side, bar, pos.stop)
@@ -1633,6 +1804,7 @@ def simulate(
     adx_max: float | None = None,
     vwap_band: float | None = None,
     entry_windows: tuple[tuple[int, int], ...] | None = None,
+    exit_structure: str = "scaled",
 ) -> RunResult:
     """Execute ``steps`` under one guard mode. Pure: no sockets, no files.
 
@@ -1644,11 +1816,17 @@ def simulate(
     minimum 1m EMA9 stretch (see :func:`ema9_stretch_pct`) before entry.
     ``adx_max`` / ``vwap_band`` / ``entry_windows`` arm the regime gate
     (see :func:`regime_block_reason`); all default off.
+    ``exit_structure`` selects a custom exit bracket
+    (:data:`EXIT_STRUCTURE_SPECS`) instead of the scaled TP1/TP2/runner
+    bracket; ``"scaled"`` (default) is unchanged live behaviour.
     """
     active = coerce_settings(settings)
     eff_stop_pct = float(active["STOP_LOSS_PCT"]) if stop_pct is None else float(stop_pct)
     eff_target_pct = float(active["TAKE_PROFIT_PCT"]) if target_pct is None else float(target_pct)
     eff_trail_pct = float(active["TRAIL_PCT"]) if trail_pct is None else float(trail_pct)
+    if exit_structure != "scaled" and exit_structure not in EXIT_STRUCTURE_SPECS:
+        raise ValueError(f"unknown exit structure: {exit_structure}")
+    exit_spec = EXIT_STRUCTURE_SPECS.get(exit_structure) if exit_structure != "scaled" else None
     blocks = {token: 0 for token in (*GUARD_TOKENS, *REGIME_BLOCK_TOKENS)}
     positions: dict[str, _Position] = {}
     pending: dict[str, _Pending] = {}
@@ -1702,15 +1880,19 @@ def simulate(
             root = SYMBOLS.get(symbol, symbol)
             tick = float(FUTURE_TICK.get(root, 0.01))
             fill = slip_price(order.side, bar.open, tick, slippage_ticks)
-            bracket = anchor_bracket(
-                symbol,
-                order.side,
-                order.reference,
-                fill,
-                order.ema50,
-                eff_stop_pct,
-                eff_target_pct,
-                dynamic_tp2=dynamic_tp2,
+            bracket = (
+                anchor_bracket(
+                    symbol,
+                    order.side,
+                    order.reference,
+                    fill,
+                    order.ema50,
+                    eff_stop_pct,
+                    eff_target_pct,
+                    dynamic_tp2=dynamic_tp2,
+                )
+                if exit_spec is None
+                else custom_exit_bracket(symbol, order.side, fill, eff_stop_pct, exit_spec)
             )
             pending.pop(symbol, None)
             entry_fee = commission_cost(REQUIRED_ORDER_QTY, commission)
@@ -1752,8 +1934,12 @@ def simulate(
                 tp2_qty=bracket["tp2_qty"],
                 runner_qty=bracket["runner_qty"],
                 stop_pct=eff_stop_pct,
-                trail_pct=eff_trail_pct,
+                trail_pct=float(bracket["custom_trail_pct"]) if "custom_trail_pct" in bracket else eff_trail_pct,
                 realized=-entry_fee,
+                custom_mode=str(bracket.get("custom_mode", "scaled")),
+                off_px=float(bracket.get("off_px", 0.0)),
+                off_qty=int(bracket.get("off_qty", 0)),
+                runner_px=float(bracket.get("runner_px", 0.0)),
             )
 
         for symbol, pos in list(positions.items()):
@@ -1767,7 +1953,7 @@ def simulate(
                 positions.pop(symbol, None)
                 continue
             ema = step.ema50.get(symbol)
-            if dynamic_tp2 and ema and not pos.tp2_done and not pos.trailing:
+            if pos.custom_mode == "scaled" and dynamic_tp2 and ema and not pos.tp2_done and not pos.trailing:
                 updated = dynamic_tp2_price(
                     pos.side,
                     pos.entry_price,
@@ -3008,6 +3194,350 @@ def format_regime_sweep(
     return "\n".join(lines)
 
 
+def _regime_combo_variant_specs() -> list[tuple[str, dict]]:
+    """Combo variants: the two winning standalones and M+A paired with ADX."""
+    specs: list[tuple[str, dict]] = [
+        ("Standalone ADX15 < 20", {"adx_max": 20.0}),
+        ("Standalone Morning+Afternoon", {"entry_windows": REGIME_MORNING_AFTERNOON_WINDOWS}),
+    ]
+    for threshold in REGIME_ADX_THRESHOLDS:
+        specs.append(
+            (
+                f"Morning+Afternoon + ADX15 < {float(threshold):g}",
+                {
+                    "entry_windows": REGIME_MORNING_AFTERNOON_WINDOWS,
+                    "adx_max": float(threshold),
+                },
+            )
+        )
+    return specs
+
+
+def _regime_combo_guard_specs(active: dict) -> list[tuple[str, GuardMode]]:
+    """WITHOUT = unguarded baseline (cap 3); WITH = 2-strike lockout + cap 1.
+
+    The WITH arm enables exactly the two named safety guards; the
+    opening blackout and EMA-slope guard stay off in both arms (the
+    blackout cannot bind inside the 08:50-start windows, and the slope
+    guard is known to veto these counter-trend cells).
+    """
+    baseline_mode, _protected_mode = comparison_modes(active)
+    safety_mode = GuardMode(
+        "Safety guards",
+        blackout=False,
+        strike_lockout=True,
+        ema_slope=False,
+        max_same_side=1,
+        blackout_start=str(active.get("OPEN_BLACKOUT_START_CT") or "08:30"),
+        blackout_end=str(active.get("OPEN_BLACKOUT_END_CT") or "08:50"),
+        slope_multiplier=float(active["EMA_SLOPE_ATR_MULTIPLIER"]),
+    )
+    return [
+        ("Without safety guards", baseline_mode),
+        ("With safety guards (2STRIKE + cap 1)", safety_mode),
+    ]
+
+
+def run_regime_combo(
+    steps_by_delta: dict,
+    settings: dict,
+    *,
+    commission: float = DEFAULT_COMMISSION_PER_CONTRACT,
+    slippage_ticks: int = DEFAULT_SLIPPAGE_TICKS,
+) -> tuple[list[RegimeRow], dict]:
+    """Standalone winners and M+A+ADX combos, with/without safety guards.
+
+    Same candidate cells, baseline bracket handling (unguarded geometry,
+    static TP2), and Full/IS/OOS slicing as :func:`run_regime_sweep`;
+    ``filter_name`` carries the guard arm so the formatter can reuse
+    :class:`RegimeRow`.
+    """
+    bracket_map = {name: (stop, target, trail) for name, stop, target, trail in SWEEP_BRACKETS}
+    rows: list[RegimeRow] = []
+    info: dict = {
+        "all_sessions": [],
+        "is_sessions": [],
+        "oos_sessions": [],
+        "boundary": REGIME_WF_BOUNDARY,
+    }
+    for cell_label, bracket_name, delta, stretch in REGIME_CELLS:
+        steps_all = steps_by_delta.get(float(delta)) or steps_by_delta.get(delta) or []
+        delta_settings = sweep_settings(settings, float(delta))
+        stop_pct, target_pct, trail_pct = bracket_map[bracket_name]
+        is_steps, oos_steps, is_dates, oos_dates = split_steps_at(
+            steps_all, REGIME_WF_BOUNDARY
+        )
+        if not info["all_sessions"]:
+            info["all_sessions"] = is_dates + oos_dates
+            info["is_sessions"] = is_dates
+            info["oos_sessions"] = oos_dates
+        detail = (
+            f"{bracket_name} {float(stop_pct):g}/{float(target_pct):g}/"
+            f"{float(trail_pct):g}% \u00b7 RSI {float(delta_settings['RSI_OVERSOLD']):g}/"
+            f"{float(delta_settings['RSI_OVERBOUGHT']):g} \u00b7 stretch {float(stretch):.2f}%"
+        )
+        period_steps = (("Full", steps_all), ("IS", is_steps), ("OOS", oos_steps))
+        for guard_name, guard_mode in _regime_combo_guard_specs(delta_settings):
+            for variant, extra in _regime_combo_variant_specs():
+                sim_kwargs = dict(
+                    commission=commission,
+                    slippage_ticks=slippage_ticks,
+                    stop_pct=float(stop_pct),
+                    target_pct=float(target_pct),
+                    trail_pct=float(trail_pct),
+                    dynamic_tp2=False,
+                    min_ema9_stretch_pct=float(stretch),
+                    **extra,
+                )
+                for period_key, period_steps_list in period_steps:
+                    result = simulate(period_steps_list, delta_settings, guard_mode, **sim_kwargs)
+                    result.label = f"{cell_label} | {variant} | {guard_name} | {period_key}"
+                    rows.append(
+                        RegimeRow(
+                            cell=cell_label,
+                            detail=detail,
+                            filter_name=guard_name,
+                            variant=variant,
+                            period_key=period_key,
+                            result=result,
+                            worst_day=_regime_worst_day(result),
+                        )
+                    )
+    return rows, info
+
+
+def format_regime_combo(
+    rows: list[RegimeRow],
+    meta: dict | None = None,
+    info: dict | None = None,
+) -> str:
+    """Combo tables per candidate x guard arm (Full/IS/OOS) + both-halves check."""
+    lines = ["Regime combo sweep (offline)  |  live settings.json untouched", ""]
+    if meta:
+        lines.append(f"Source: {meta.get('source', 'n/a')}")
+        if meta.get("bars_cache"):
+            lines.append(f"Bars cache: {meta['bars_cache']} (24h Globex + RTH, useRTH=False)")
+        lines.append(
+            f"Sessions: {meta.get('sessions', 'n/a')}    "
+            "Bars: " + ", ".join(f"{s} {meta.get('bars', {}).get(s, 0)}" for s in TRADE_SYMBOLS)
+        )
+        lines.append(
+            f"Commission: ${meta.get('commission', DEFAULT_COMMISSION_PER_CONTRACT):.2f}/contract/side"
+            f"    Slippage: {meta.get('slippage_ticks', DEFAULT_SLIPPAGE_TICKS)} tick adverse"
+        )
+    lines.append(
+        "Base arm: static TP2, stretch as listed. WITHOUT safety guards = unguarded "
+        "baseline (cap 3). WITH safety guards = SKIP_2STRIKE_LOCKOUT + "
+        "MAX_CONCURRENT_SAME_SIDE=1 only (blackout and EMA-slope off in both arms). "
+        "Morning+Afternoon = 08:50-11:30 & 13:30-14:45 CT entry signals; ADX15 = last "
+        "completed 15m ADX(14), entries only strictly below threshold."
+    )
+    if info:
+        boundary = (info.get("boundary") or REGIME_WF_BOUNDARY).isoformat()
+        lines.append(
+            f"Walk-forward boundary {boundary}: {_regime_period_label('IS', info)} "
+            f"vs {_regime_period_label('OOS', info)}. Latch carries across "
+            "the split; sim state resets per slice."
+        )
+    headers = ("Variant", "Period", "Trades", "Win%", "Net PnL", "PF", "Worst Day")
+    guard_order = (
+        "Without safety guards",
+        "With safety guards (2STRIKE + cap 1)",
+    )
+    cell_order: list[str] = []
+    for row in rows:
+        if row.cell not in cell_order:
+            cell_order.append(row.cell)
+    for cell in cell_order:
+        cell_rows = [row for row in rows if row.cell == cell]
+        lines.append("")
+        lines.append(f"{cell}  \u2014  {cell_rows[0].detail}")
+        for guard_name in guard_order:
+            section = [row for row in cell_rows if row.filter_name == guard_name]
+            if not section:
+                continue
+            lines.append("")
+            lines.append(f"{guard_name}:")
+            body = []
+            for row in section:
+                result = row.result
+                pf = "n/a" if len(result.trades) == 0 else _fmt_ratio(result.profit_factor)
+                body.append(
+                    (
+                        row.variant,
+                        _regime_period_label(row.period_key, info),
+                        str(len(result.trades)),
+                        f"{result.win_rate * 100:.1f}",
+                        _fmt_money(result.net_pnl),
+                        pf,
+                        _fmt_money(row.worst_day),
+                    )
+                )
+            lines.extend(_validation_table(headers, body))
+    lines.append("")
+    lines.append("Both halves profitable (IS Net PnL > 0 and OOS Net PnL > 0):")
+    by_key: dict[tuple, dict[str, RegimeRow]] = {}
+    for row in rows:
+        by_key.setdefault((row.cell, row.filter_name, row.variant), {})[row.period_key] = row
+    both: list[str] = []
+    for (cell, guard_name, variant), periods in by_key.items():
+        is_row = periods.get("IS")
+        oos_row = periods.get("OOS")
+        if is_row is None or oos_row is None:
+            continue
+        if is_row.result.net_pnl > 0 and oos_row.result.net_pnl > 0:
+            both.append(
+                f"  {cell} | {guard_name} | {variant}: "
+                f"IS {_fmt_money(is_row.result.net_pnl)} ({len(is_row.result.trades)} trades), "
+                f"OOS {_fmt_money(oos_row.result.net_pnl)} ({len(oos_row.result.trades)} trades)"
+            )
+    lines.extend(both if both else ["  none"])
+    lines.append("PF is n/a at zero trades; treat cells under ~10 trades as noise.")
+    return "\n".join(lines)
+
+
+@dataclass
+class ExitRow:
+    """One exit-structure cell: structure x period on the regime winner."""
+
+    structure: str
+    period_key: str
+    result: RunResult
+    worst_day: float
+
+
+def run_exit_structures(
+    steps: list[Step],
+    settings: dict,
+    *,
+    commission: float = DEFAULT_COMMISSION_PER_CONTRACT,
+    slippage_ticks: int = DEFAULT_SLIPPAGE_TICKS,
+) -> tuple[list[ExitRow], dict]:
+    """Five exit structures on the winning regime candidate.
+
+    Candidate: Symmetric 30/70 (delta 0, stretch 0) with Morning+Afternoon
+    entry windows, ADX15 < 25, and the safety guards on (2-strike lockout
+    + same-side cap 1), 0.30% initial stop, static geometry. Each
+    structure runs Full/IS/OOS at :data:`REGIME_WF_BOUNDARY`.
+    """
+    active = coerce_settings(settings)
+    _without, safety_mode = _regime_combo_guard_specs(active)[1]
+    is_steps, oos_steps, is_dates, oos_dates = split_steps_at(steps, REGIME_WF_BOUNDARY)
+    info = {
+        "all_sessions": is_dates + oos_dates,
+        "is_sessions": is_dates,
+        "oos_sessions": oos_dates,
+        "boundary": REGIME_WF_BOUNDARY,
+    }
+    period_steps = (("Full", steps), ("IS", is_steps), ("OOS", oos_steps))
+    rows: list[ExitRow] = []
+    sim_kwargs = dict(
+        commission=commission,
+        slippage_ticks=slippage_ticks,
+        stop_pct=0.30,
+        target_pct=0.30,
+        trail_pct=0.0,
+        dynamic_tp2=False,
+        min_ema9_stretch_pct=0.0,
+        adx_max=25.0,
+        entry_windows=REGIME_MORNING_AFTERNOON_WINDOWS,
+    )
+    for structure_key, label in EXIT_STRUCTURE_LABELS.items():
+        for period_key, period_steps_list in period_steps:
+            result = simulate(
+                period_steps_list,
+                active,
+                safety_mode,
+                exit_structure=structure_key,
+                **sim_kwargs,
+            )
+            result.label = f"{label} | {period_key}"
+            rows.append(
+                ExitRow(
+                    structure=label,
+                    period_key=period_key,
+                    result=result,
+                    worst_day=_regime_worst_day(result),
+                )
+            )
+    return rows, info
+
+
+def format_exit_structures(
+    rows: list[ExitRow],
+    meta: dict | None = None,
+    info: dict | None = None,
+) -> str:
+    """Exit-structure table (Full/IS/OOS) for the regime winner."""
+    lines = ["Regime exit structures (offline)  |  live settings.json untouched", ""]
+    if meta:
+        lines.append(f"Source: {meta.get('source', 'n/a')}")
+        if meta.get("bars_cache"):
+            lines.append(f"Bars cache: {meta['bars_cache']} (24h Globex + RTH, useRTH=False)")
+        lines.append(
+            f"Sessions: {meta.get('sessions', 'n/a')}    "
+            "Bars: " + ", ".join(f"{s} {meta.get('bars', {}).get(s, 0)}" for s in TRADE_SYMBOLS)
+        )
+        lines.append(
+            f"Commission: ${meta.get('commission', DEFAULT_COMMISSION_PER_CONTRACT):.2f}/contract/side"
+            f"    Slippage: {meta.get('slippage_ticks', DEFAULT_SLIPPAGE_TICKS)} tick adverse"
+        )
+    lines.append(
+        "Candidate: Symmetric 30/70, 0.30% initial SL, Morning+Afternoon entry "
+        "windows (08:50-11:30 & 13:30-14:45 CT), ADX15 < 25, safety guards ON "
+        "(2STRIKE_LOCKOUT + MAX_CONCURRENT_SAME_SIDE=1), static TP2 geometry. "
+        "All distances anchor off the actual fill. 2-off structures move the "
+        "runner stop to breakeven after the off leg; trails are fixed-distance "
+        "(no tighten step, no upper cap). The scaled sweep bracket this "
+        "replaces was TP1 1 @ +0.15%, TP2 1 @ +0.30%, runner to the fixed stop."
+    )
+    if info:
+        boundary = (info.get("boundary") or REGIME_WF_BOUNDARY).isoformat()
+        lines.append(
+            f"Walk-forward boundary {boundary}: {_regime_period_label('IS', info)} "
+            f"vs {_regime_period_label('OOS', info)}. Latch carries across "
+            "the split; sim state resets per slice."
+        )
+    headers = ("Structure", "Period", "Trades", "Win%", "Net PnL", "PF", "Max DD", "Worst Day")
+    body = []
+    for row in rows:
+        result = row.result
+        pf = "n/a" if len(result.trades) == 0 else _fmt_ratio(result.profit_factor)
+        body.append(
+            (
+                row.structure,
+                _regime_period_label(row.period_key, info),
+                str(len(result.trades)),
+                f"{result.win_rate * 100:.1f}",
+                _fmt_money(result.net_pnl),
+                pf,
+                _fmt_money(-result.max_drawdown),
+                _fmt_money(row.worst_day),
+            )
+        )
+    lines.extend(_validation_table(headers, body))
+    lines.append("")
+    lines.append("Both halves profitable (IS Net PnL > 0 and OOS Net PnL > 0):")
+    by_structure: dict[str, dict[str, ExitRow]] = {}
+    for row in rows:
+        by_structure.setdefault(row.structure, {})[row.period_key] = row
+    both: list[str] = []
+    for structure, periods in by_structure.items():
+        is_row = periods.get("IS")
+        oos_row = periods.get("OOS")
+        if is_row is None or oos_row is None:
+            continue
+        if is_row.result.net_pnl > 0 and oos_row.result.net_pnl > 0:
+            both.append(
+                f"  {structure}: IS {_fmt_money(is_row.result.net_pnl)} "
+                f"({len(is_row.result.trades)} trades), OOS {_fmt_money(oos_row.result.net_pnl)} "
+                f"({len(oos_row.result.trades)} trades)"
+            )
+    lines.extend(both if both else ["  none"])
+    lines.append("PF is n/a at zero trades; treat cells under ~10 trades as noise.")
+    return "\n".join(lines)
+
+
 def _usable(grouped: dict) -> bool:
     return sum(len(rows or []) for rows in grouped.values()) >= 50
 
@@ -3757,6 +4287,26 @@ def main(argv: list[str] | None = None) -> int:
         ),
     )
     parser.add_argument(
+        "--sweep-regime-combo",
+        action="store_true",
+        help=(
+            "Offline combo check on the symmetric 30/70 and 25/75 cells: standalone "
+            "ADX15<20 and standalone Morning+Afternoon (08:50-11:30 & 13:30-14:45 CT), "
+            "plus Morning+Afternoon paired with ADX15<20/25/30, each WITH and WITHOUT "
+            "the safety guards (2-strike lockout + same-side cap 1), Full/IS/OOS"
+        ),
+    )
+    parser.add_argument(
+        "--sweep-regime-exits",
+        action="store_true",
+        help=(
+            "Offline exit-structure comparison on the regime winner (Symmetric 30/70, "
+            "0.30% SL, Morning+Afternoon windows, ADX15<25, safety guards ON): "
+            "all-out 0.30%, 2-off + fixed runner +0.60%/+0.90%, 2-off + runner trail "
+            "0.25%/0.35%; Full/IS/OOS Net PnL, PF, Max DD, worst day"
+        ),
+    )
+    parser.add_argument(
         "--bars-cache",
         default=None,
         help="Override the backtest bar cache path (default: backtest_bars_cache.json in the repo root)",
@@ -3825,6 +4375,10 @@ def main(argv: list[str] | None = None) -> int:
             return 1
         if args.sweep_regime:
             return 1
+        if args.sweep_regime_combo:
+            return 1
+        if args.sweep_regime_exits:
+            return 1
         if args.sweep_core:
             print(format_sweep_core([], meta, total_combos=len(SWEEP_BRACKETS) * len(SWEEP_RSI_DELTAS) * len(SWEEP_MIN_STRETCHES), eligible_combos=0))
             return 1
@@ -3834,6 +4388,35 @@ def main(argv: list[str] | None = None) -> int:
             meta,
         ))
         return 1
+
+    if args.sweep_regime_exits:
+        steps_by_delta = build_sweep_steps(frames, settings, deltas=(0.0,))
+        exit_steps = steps_by_delta.get(0.0) or []
+        print(f"replay minutes: {len(exit_steps)}", flush=True)
+        exit_rows, exit_info = run_exit_structures(
+            exit_steps,
+            settings,
+            commission=args.commission,
+            slippage_ticks=args.slippage_ticks,
+        )
+        print()
+        print(format_exit_structures(exit_rows, meta, exit_info))
+        return 0
+
+    if args.sweep_regime_combo:
+        combo_deltas = sorted({float(cell[2]) for cell in REGIME_CELLS})
+        steps_by_delta = build_sweep_steps(frames, settings, deltas=combo_deltas)
+        first_steps = next(iter(steps_by_delta.values()), [])
+        print(f"replay minutes: {len(first_steps)}", flush=True)
+        combo_rows, combo_info = run_regime_combo(
+            steps_by_delta,
+            settings,
+            commission=args.commission,
+            slippage_ticks=args.slippage_ticks,
+        )
+        print()
+        print(format_regime_combo(combo_rows, meta, combo_info))
+        return 0
 
     if args.sweep_regime:
         regime_deltas = sorted({float(cell[2]) for cell in REGIME_CELLS})
