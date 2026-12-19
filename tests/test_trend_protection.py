@@ -18,10 +18,14 @@ from settings_store import coerce_settings, validate_settings
 from signals import evaluate_frame
 from trader import (
     PaperTrader,
+    adx_regime_reason,
     directional_strike_state,
     guardrail_decision,
     in_open_blackout,
+    in_session_windows,
     open_blackout_reason,
+    session_window_reason,
+    session_windows_from,
     strike_lockout_reason,
     trend_slope_reason,
 )
@@ -335,6 +339,67 @@ class EvaluateFrameTrendTests(unittest.TestCase):
         self.assertIsNone(reading["ema20_5m"])
 
 
+class RegimeGateTests(unittest.TestCase):
+    WINDOWS = [("08:50", "11:30"), ("13:30", "14:45")]
+
+    def test_morning_afternoon_boundaries_inclusive(self):
+        for hour, minute, expected in [
+            (8, 49, False),
+            (8, 50, True),
+            (11, 30, True),
+            (11, 31, False),
+            (12, 0, False),
+            (13, 29, False),
+            (13, 30, True),
+            (14, 45, True),
+            (14, 46, False),
+        ]:
+            self.assertEqual(
+                in_session_windows(at(hour, minute), self.WINDOWS), expected, (hour, minute)
+            )
+        reason = session_window_reason(at(12, 0), self.WINDOWS)
+        self.assertIsNotNone(reason)
+        self.assertIn("SKIP_SESSION_WINDOW", reason)
+        self.assertIsNone(session_window_reason(at(10, 0), self.WINDOWS))
+        self.assertIsNone(session_window_reason(at(12, 0), []))
+
+    def test_session_windows_from_settings(self):
+        self.assertEqual(
+            session_windows_from(
+                {"SESSION_WINDOWS": [["08:50", "11:30"], ["13:30", "14:45"]]}
+            ),
+            self.WINDOWS,
+        )
+        self.assertEqual(session_windows_from({}), [])
+        self.assertEqual(session_windows_from(None), [])
+
+    def test_adx_gate_boundaries(self):
+        self.assertIsNone(adx_regime_reason(24.9, 25.0))
+        blocked = adx_regime_reason(25.0, 25.0)
+        self.assertIsNotNone(blocked)
+        self.assertIn("SKIP_ADX_REGIME", blocked)
+        unavailable = adx_regime_reason(None, 25.0)
+        self.assertIn("SKIP_ADX_REGIME", unavailable)
+        self.assertIn("unavailable", unavailable)
+        self.assertIsNone(adx_regime_reason(None, 0))  # threshold 0 disables
+        self.assertIsNone(adx_regime_reason(40.0, 0))
+        self.assertIsNone(adx_regime_reason(40.0, None))
+
+    def test_guardrail_tokens_and_precedence(self):
+        allowed, reason = _decision(
+            session_window_reason="SKIP_SESSION_WINDOW: outside session windows",
+            strike_lockout_reason="SKIP_2STRIKE_LOCKOUT: LONG locked",
+        )
+        self.assertFalse(allowed)
+        self.assertIn("SKIP_SESSION_WINDOW", reason)
+        allowed, reason = _decision(
+            adx_regime_reason="SKIP_ADX_REGIME: ADX15 30.0 >= 25 chop gate",
+            strike_lockout_reason="SKIP_2STRIKE_LOCKOUT: LONG locked",
+        )
+        self.assertFalse(allowed)
+        self.assertIn("SKIP_ADX_REGIME", reason)
+
+
 class TraderIntegrationTests(unittest.TestCase):
     """_consider wiring: each filter blocks with its SKIP_* token."""
 
@@ -420,6 +485,67 @@ class TraderIntegrationTests(unittest.TestCase):
                 0.0,
             )
             self.assertIn("SKIP_EMA_SLOPE", line)
+            self.assertEqual(trader.ib.trades, [])
+
+    def _regime_trader(self, directory):
+        trader = self._trader(directory)
+        trader._session_windows = [("08:50", "11:30"), ("13:30", "14:45")]
+        trader._adx15_max_threshold = 25.0
+        # Quantity sentinel: once both regime gates pass, the decision
+        # stops at the max-shares check instead of reaching placeOrder.
+        trader._max_shares = 1
+        return trader
+
+    def test_session_window_blocks_midday(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            trader = self._regime_trader(tmp)
+            trader._adx15_hints = {"SPY": 10.0}
+            moment = at(12, 0)
+            line = trader._consider("SPY", "BUY", self._alert(moment), moment, 0.0)
+            self.assertIn("SKIP_SESSION_WINDOW", line)
+            self.assertEqual(trader.ib.trades, [])
+
+    def test_adx_gate_blocks_hot_and_unavailable(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            trader = self._regime_trader(tmp)
+            moment = at(10, 0)
+            trader._adx15_hints = {"SPY": 30.0}
+            line = trader._consider("SPY", "BUY", self._alert(moment), moment, 0.0)
+            self.assertIn("SKIP_ADX_REGIME", line)
+            self.assertEqual(trader.ib.trades, [])
+            trader._adx15_hints = {}
+            line = trader._consider("SPY", "BUY", self._alert(moment), moment, 0.0)
+            self.assertIn("SKIP_ADX_REGIME", line)
+            self.assertIn("unavailable", line)
+            self.assertEqual(trader.ib.trades, [])
+
+    def test_regime_pass_reaches_quantity_check(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            trader = self._regime_trader(tmp)
+            trader._adx15_hints = {"SPY": 24.9}
+            moment = at(10, 0)
+            line = trader._consider("SPY", "BUY", self._alert(moment), moment, 0.0)
+            self.assertNotIn("SKIP_SESSION_WINDOW", line)
+            self.assertNotIn("SKIP_ADX_REGIME", line)
+            self.assertIn("exactly 3", line)
+            self.assertEqual(trader.ib.trades, [])
+
+    def test_ema_slope_toggle_off_skips_slope_guard(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            trader = self._regime_trader(tmp)
+            trader.trend5_provider = {
+                "SPY": {"ema20": 6000.0, "slope": 3.0, "atr14": 10.0}
+            }
+            trader._adx15_hints = {"SPY": 10.0}
+            moment = at(10, 0)
+            alert = self._alert(moment, direction="SHORT", reference=6010.0)
+            trader._enable_ema_slope_filter = True
+            blocked = trader._consider("SPY", "SELL", alert, moment, 0.0)
+            self.assertIn("SKIP_EMA_SLOPE", blocked)
+            trader._enable_ema_slope_filter = False
+            passed = trader._consider("SPY", "SELL", alert, moment, 0.0)
+            self.assertNotIn("SKIP_EMA_SLOPE", passed)
+            self.assertIn("exactly 3", passed)
             self.assertEqual(trader.ib.trades, [])
 
     def test_live_trend5_fail_open_without_data(self):

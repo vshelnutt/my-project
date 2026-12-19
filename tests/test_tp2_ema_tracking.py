@@ -281,6 +281,17 @@ class DynamicTp2TraderTests(unittest.TestCase):
         self.assertEqual(state["tp2_price"], 6012.00)
         self.assertIsNone(state["ema50"])
 
+    def test_static_tp2_when_dynamic_disabled(self):
+        trader, fake, contract = _fake_trader({"SPY": 6020.13})
+        trader._enable_dynamic_tp2 = False
+        now = datetime(2026, 12, 16, 10, 0, tzinfo=ET)
+        state = self._submit_long(trader, fake, contract, now)
+        # Static full target from the submitted prices, labelled FIXED
+        # even though an EMA50 hint is available.
+        self.assertEqual(state["tp2_price"], 6012.00)
+        self.assertEqual(state["tp2_trade"].order.lmtPrice, 6012.00)
+        self.assertEqual(state["tp2_label"], "TP2 (FIXED)")
+
     def test_initial_tp2_short_clamped_to_floor(self):
         trader, fake, contract = _fake_trader({"SPY": 5995.0})
         now = datetime(2026, 12, 16, 10, 0, tzinfo=ET)

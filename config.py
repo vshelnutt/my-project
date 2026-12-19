@@ -126,6 +126,20 @@ DIRECTION_LOSS_STRIKE_LIMIT = 2
 # last 3 completed bars exceeds this multiple of the 5m 14-ATR and price is
 # above the EMA20 (LONG mirrors below). Tunable for backtests.
 EMA_SLOPE_ATR_MULTIPLIER = 0.20
+# Regime gates promoted 2026-12-19 from the offline sweep winner
+# (Symmetric 30/70 + Morning+Afternoon + ADX<25, guards on, scaled exits):
+# entries only inside SESSION_WINDOWS (CT, inclusive ends; empty list
+# falls back to the single RTH_START_CT/RTH_END_CT window) and only when
+# the last completed 15m ADX(14) is strictly below ADX15_MAX_THRESHOLD
+# (0 disables the chop gate). The code default is 0 (gate off) so
+# behavior is unchanged until settings.json opts in (Monday paper test
+# carries 25.0 there). ENABLE_EMA_SLOPE_FILTER=False turns the slope
+# guard above off entirely; ENABLE_DYNAMIC_TP2=False holds TP2 at its
+# static full target instead of tracking the 1m 50-EMA.
+ADX15_MAX_THRESHOLD = 0.0
+SESSION_WINDOWS = []
+ENABLE_EMA_SLOPE_FILTER = True
+ENABLE_DYNAMIC_TP2 = True
 
 # --- Paper trading. Disabled by default. ---
 # settings.json is the live switch. This constant is only the default.

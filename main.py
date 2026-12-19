@@ -74,6 +74,7 @@ def _plain_rows(rows: list[dict]) -> list[dict]:
                 "ema20_5m": (None if row.get("ema20_5m") is None else round(float(row["ema20_5m"]), 2)),
                 "ema20_slope_5m": (None if row.get("ema20_slope_5m") is None else round(float(row["ema20_slope_5m"]), 4)),
                 "atr14_5m": (None if row.get("atr14_5m") is None else round(float(row["atr14_5m"]), 4)),
+                "adx15": (None if row.get("adx15") is None else round(float(row["adx15"]), 2)),
                 "avg_range": row.get("avg_range"),
                 "trigger_range": row.get("trigger_range"),
                 "trigger_move": row.get("trigger_move"),
@@ -398,6 +399,19 @@ def _cycle(book: MasterBook, trader: PaperTrader) -> int:
         }
     except Exception:
         logging.getLogger("scanner").debug("Trend5 hint seeding failed", exc_info=True)
+    # Seed the trader's 15m ADX hints from this cycle's scan rows so the
+    # SKIP_ADX_REGIME chop gate sees the last completed 15m ADX(14) even
+    # on symbols whose fresh alert does not carry it.
+    try:
+        trader._adx15_hints = {
+            row["symbol"]: float(row["adx15"])
+            for row in rows
+            if isinstance(row, dict)
+            and row.get("symbol")
+            and row.get("adx15") is not None
+        }
+    except Exception:
+        logging.getLogger("scanner").debug("ADX15 hint seeding failed", exc_info=True)
     actions = trader.process(ranked, settings=settings)
     for line in actions:
         print(line, flush=True)

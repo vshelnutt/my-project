@@ -40,23 +40,25 @@ app = FastAPI(title="HAL RSI-3000", docs_url=None, redoc_url=None, openapi_url=N
 TP2_LABEL = "TP2 (1M 50 EMA)"
 
 
-def tiered_bracket_description(order_qty) -> str:
+def tiered_bracket_description(order_qty, dynamic_tp2: bool = True) -> str:
     """Strict 3-leg exit label, mirroring trader.split_take_profit_quantities.
 
-    TP2 tracks the live 1m 50-EMA, so its leg is labelled by source
-    (``TP2 (1M 50 EMA)``, qty 1) instead of a static target multiple.
+    TP2 tracks the live 1m 50-EMA when dynamic TP2 is enabled, so its
+    leg is labelled by source (``TP2 (1M 50 EMA)``, qty 1); with dynamic
+    TP2 off it is labelled ``TP2 (FIXED)`` at the static full target.
     """
+    label = TP2_LABEL if dynamic_tp2 else "TP2 (FIXED)"
     try:
         qty = int(order_qty)
     except (TypeError, ValueError):
         qty = 3
     if qty >= 3:
-        return f"TP1 (1) -> {TP2_LABEL} -> Runner Trail ({qty - 2})"
+        return f"TP1 (1) -> {label} -> Runner Trail ({qty - 2})"
     if qty == 2:
-        return f"TP1 (1) -> {TP2_LABEL} -> Runner Trail (0)"
+        return f"TP1 (1) -> {label} -> Runner Trail (0)"
     if qty == 1:
         return "TP1 (1) -> Runner Trail (0)"
-    return f"TP1 (1) -> {TP2_LABEL} -> Runner Trail (1)"
+    return f"TP1 (1) -> {label} -> Runner Trail (1)"
 
 
 def _round_tick(price: float, tick: float) -> float:
@@ -342,7 +344,14 @@ def api_state() -> dict:
     # a URL there overrides .env (settings win in resolve_discord_webhook).
     state["settings"] = settings
     state["bracket_description"] = tiered_bracket_description(
-        settings.get("MAX_SHARES_PER_TRADE", settings.get("order_qty", 3))
+        settings.get("MAX_SHARES_PER_TRADE", settings.get("order_qty", 3)),
+        dynamic_tp2=all(
+            str(settings.get(key, "")).strip().lower() not in {"false", "0", "no", "off"}
+            for key in ("ENABLE_DYNAMIC_TP2", "enable_dynamic_tp2")
+            if key in settings
+        )
+        if any(key in settings for key in ("ENABLE_DYNAMIC_TP2", "enable_dynamic_tp2"))
+        else True,
     )
     state["eod"] = _eod_status()
     state["active_positions"] = build_active_positions(state)

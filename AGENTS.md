@@ -73,13 +73,17 @@ never here.
   `eod_state.json`, `cooldown_state.json`, `runtime_state.json` churn,
   `__pycache__/`.
 
-Live `settings.json` snapshot (2026-12-19): `ENABLE_AUTO_TRADE=true`,
-`RSI_OVERSOLD=30`, `RSI_OVERBOUGHT=70`, `STOP_LOSS_PCT=0.12`,
-`TAKE_PROFIT_PCT=0.24`, `TRAIL_PCT=0.12`, `MAX_SHARES_PER_TRADE/order_qty=3`,
-`MAX_CONCURRENT_POSITIONS=2` (config default 3; **1 = global lock**),
-`MAX_CONCURRENT_SAME_SIDE=1`, `RTH_START_CT=08:45`, `RTH_END_CT=14:55`,
-blackout `08:30–08:50`, `COOLDOWN_LOSS_MINUTES=20`,
-`COOLDOWN_WIN_MINUTES=5`, `MAX_DAILY_LOSS=500`.
+Live `settings.json` snapshot (2026-12-19, Monday paper-forward promotion):
+`ENABLE_AUTO_TRADE=true`, `RSI_OVERSOLD=30`, `RSI_OVERBOUGHT=70`,
+`STOP_LOSS_PCT=0.30`, `TAKE_PROFIT_PCT=0.30` (TP1 1 @ +0.15%, TP2 1 @
++0.30%), `TRAIL_PCT=0.0` (runner trail disabled — fixed stop held),
+`MAX_SHARES_PER_TRADE/order_qty=3`, `MAX_CONCURRENT_POSITIONS=2` (config
+default 3; **1 = global lock**), `MAX_CONCURRENT_SAME_SIDE=1`,
+`RTH_START_CT=08:45`, `RTH_END_CT=14:55` (legacy fallback),
+`SESSION_WINDOWS=[08:50–11:30, 13:30–14:45]`, `ADX15_MAX_THRESHOLD=25`
+(code default 0 = gate off; settings opts in), `ENABLE_EMA_SLOPE_FILTER=false`,
+`ENABLE_DYNAMIC_TP2=false` (static TP2), blackout `08:30–08:50`,
+`COOLDOWN_LOSS_MINUTES=20`, `COOLDOWN_WIN_MINUTES=5`, `MAX_DAILY_LOSS=500`.
 
 Symbols/ticks/multipliers: MES tick 0.25 × $5/pt, MNQ tick 0.25 × $2/pt,
 M2K tick 0.10 × $5/pt. Front month rolls when expiry is within
@@ -111,8 +115,9 @@ M2K tick 0.10 × $5/pt. Front month rolls when expiry is within
 ## Protection Filters & Guardrail Order
 
 `guardrail_decision` denies in this order (tokens appear in scanner/paper
-logs): opening blackout → RTH window → 2-strike lockout → EMA slope →
-exit cooldown → flat-before-entry → basket rank (selection, upstream).
+logs): opening blackout → session window/RTH window → ADX chop gate →
+exit cooldown → flat-before-entry → 2-strike lockout → EMA slope →
+same-side cap → basket rank (selection, upstream).
 
 - `SKIP_OPEN_BLACKOUT` (`OPEN_BLACKOUT_START_CT=08:30` to
   `OPEN_BLACKOUT_END_CT=08:50`, half-open CT): no new entries in the first
@@ -130,6 +135,19 @@ exit cooldown → flat-before-entry → basket rank (selection, upstream).
   completed bars only; fails **open** on missing data. Known tension: deep
   mean-reversion entries occur against steep 5m slopes by construction, so
   this guard vetoes most strict-RSI setups (see Backtester findings).
+  `ENABLE_EMA_SLOPE_FILTER=false` in settings turns the guard off entirely
+  (Monday paper config).
+- `SKIP_SESSION_WINDOW`: when `SESSION_WINDOWS` is configured (list of
+  `["HH:MM","HH:MM"]` CT pairs; dashboard text form `08:50-11:30,13:30-14:45`),
+  entries only inside those windows, inclusive ends; empty list falls back
+  to the legacy single RTH window. Exits unaffected.
+- `SKIP_ADX_REGIME`: last completed 15m ADX(14) (`indicators.adx_series` on
+  `resample_ohlc` 15m buckets from the 1m frame; scanner seeds trader hints
+  and dashboard rows each cycle) must be strictly below
+  `ADX15_MAX_THRESHOLD` (0 = gate off; code default 0, settings opts in).
+  Missing ADX fails **closed**. The live gate sits in `_consider` after
+  basket selection (unlike the pre-basket research gate), so a blocked top
+  pick waits for the next cycle.
 - `SKIP_BASKET_RANK` + `MAX_CONCURRENT_SAME_SIDE=1`: at most 1 open position
   per direction across all indices (live IBKR qty sign, fail-closed).
   Higher-ranked candidates selected this cycle count against the cap.
@@ -159,11 +177,16 @@ exit cooldown → flat-before-entry → basket rank (selection, upstream).
   cancels every leg.
 - TP2 is dynamic: it tracks the live 1m 50-EMA, tick-rounded, clamped to a
   profit floor of `max(stop_pct×1.25, 0.15%)` and kept strictly beyond TP1
-  by ≥1 tick (static fallback when no EMA is available). Updates modify the
+  by ≥1 tick (static fallback when no EMA is available).
+  `ENABLE_DYNAMIC_TP2=false` holds TP2 static at the 1.0× target and labels
+  it `TP2 (FIXED)` (Monday paper config; dashboard strip + bracket
+  description mirror the toggle). Updates modify the
   same orderId in place; if live price crosses the target, the TP2 leg
   market-closes x1. TP1/STOP stay fill-anchored at entry.
 - No trailing before TP2. The fixed stop protects all remaining contracts
-  (resized 3→2 on TP1 using **live** qty). Only after **both** TP1 and TP2
+  (resized 3→2 on TP1 using **live** qty). `TRAIL_PCT=0` disables the trail
+  entirely: the resized fixed stop is held for the runner and never
+  cancelled (Monday paper config). Only after **both** TP1 and TP2
   fill is the fixed stop cancelled and a `TRAIL` placed on the runner at
   `TRAIL_PCT=0.12%`, tightening to 0.06% once runner profit exceeds
   +0.40% (`RUNNER_TRAIL_TIGHTEN_*`).
@@ -256,7 +279,16 @@ session-VWAP bands never clear both halves (2.0–2.5σ flips IS+/OOS−).
 **Do not retune live `settings.json` from these sweeps.** Next step:
 paper-forward-validate the ADX<20 gate and/or Morning+Afternoon window as
 candidates (separately; untested in combination) before touching live
-values. Caveats: single H7 contract series (no Z6→H7 splice), 1,500-bar
+values. Combo check (`--sweep-regime-combo`, same day): Morning+Afternoon
++ ADX<25 is both-halves positive on both symmetric cells with safety
+guards on — cleanest guarded candidate is 30/70 (IS +$1,003/19 PF1.50,
+Full +$5,268/43 PF2.33, worst −$534) — while guards break standalone
+Morning+Afternoon (IS negative both cells) and M+A+ADX<30 fails 30/70 IS.
+Exit check (`--sweep-regime-exits`, same day): all five all-out/2-off
+structures lose to the scaled bracket on the winner — best is Fixed
+Runner +0.90% (Full +$2,276 PF1.39 but IS-negative), All-Out is IS ≈ $0 —
+because the +0.15% TP1 partial carries the edge; keep scaled exits.
+Caveats: single H7 contract series (no Z6→H7 splice), 1,500-bar
 warmup vs live ~2,760, in-sample window, ADX<20 IS samples of 11 and 3
 trades.
 
@@ -289,7 +321,7 @@ concurrency toggle offers 1 Global / per-index caps.
 
 ## Tests & Restart Checklist
 
-- Full suite: `./venv/bin/python -m pytest -q` — 307 passed at the last full
+- Full suite: `./venv/bin/python -m pytest -q` — 327 passed at the last full
   run (2026-12-19). Focused files: `tests/test_backtest.py` (offline loader,
   cache roundtrip, sweep/validate/regime grids, settings-hash checks),
   `tests/test_guardrails.py` (bracket/watchdog/flat-lock), `test_trend_protection.py`
@@ -324,24 +356,24 @@ concurrency toggle offers 1 Global / per-index caps.
 
 ## Current Status & Next Steps (2026-12-19)
 
-- Backtester diagnostics (`--sweep-core`/`--validate-core` from `9c858c3`,
-  `--sweep-regime` added 2026-12-19) and the `trader.py` `_subscribe_pnl(now)`
-  PnL-day fix are committed and pushed on `feature/backtester` (tests 307
-  passed). Live `settings.json` untouched by all backtest work (sha256
-  `23830de7…`). Regime findings: ADX<20 and Morning+Afternoon clear both
-  walk-forward halves on both symmetric cells (thin IS samples); VWAP
-  bands do not — see the 2026-12-19 archive entry.
+- Regime winner PROMOTED to live paper config and merged to `main`
+  (2026-12-19, tests 327 passed): Sym 30/70, SL/TP 0.30% (TP1 +0.15%),
+  trail 0% (disabled), Morning+Afternoon session windows, ADX15<25 chop
+  gate, 2-strike + same-side cap 1 on, EMA-slope filter off, static TP2.
+  Backtester diagnostics (sweep/validate/regime/combo/exits) and the
+  `trader.py` `_subscribe_pnl(now)` fix ride the same merge. See the
+  2026-12-19 archive entries for sweep numbers and promotion details.
 - Full dated history (2026-12-14..19: front-month pin, scaled exits, EOD,
   flat-lock, standalone-exit root cause, watchdog, trend protection, basket
   ranking, backtester builds/runs): [docs/AGENTS_ARCHIVE.md](docs/AGENTS_ARCHIVE.md).
-- Exact next steps: (1) restart scanner + dashboard and confirm live
-  subscriptions/`/api/state` after the cleanup; (2) in the next RTH session
-  confirm the still-unverified live trend-protection tokens —
+- Exact next steps: (1) Monday morning restart dashboard + scanner
+  (`./venv/bin/python web_dashboard.py`, then `./venv/bin/python main.py`,
+  unsandboxed) and confirm front-month subscriptions, `/api/state`
+  advancing with ADX/session regime badge, flat `positions: []`;
+  (2) during Monday RTH confirm the live tokens — `SKIP_SESSION_WINDOW`
+  in the 11:30–13:30 gap, `SKIP_ADX_REGIME` when ADX15 ≥ 25,
   `SKIP_OPEN_BLACKOUT` 08:30–08:50, `SKIP_2STRIKE_LOCKOUT` after a second
-  same-direction loss, `SKIP_EMA_SLOPE` on steep-slope counter-trend
-  signals, `SKIP_BASKET_RANK` on simultaneous same-direction setups;
-  (3) paper-forward-validate the regime candidates (ADX<20 chop gate
-  and/or Morning+Afternoon window, separately) and decide the EMA-slope
-  guard's fate for mean-reversion entries (exempt strict-RSI cells, raise
-  multiplier toward 0.60, or drop slope) from forward evidence — no live
-  `settings.json` change yet.
+  same-direction loss, `SKIP_BASKET_RANK` on simultaneous same-direction
+  setups (slope token stays dark while the filter is off);
+  (3) judge the promoted config on forward paper evidence only — no
+  further retune from the in-sample window.

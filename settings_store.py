@@ -16,10 +16,13 @@ from pathlib import Path
 from zoneinfo import ZoneInfo
 
 from config import (
+    ADX15_MAX_THRESHOLD,
     COOLDOWN_LOSS_MINUTES,
     COOLDOWN_WIN_MINUTES,
     EMA_SLOPE_ATR_MULTIPLIER,
     ENABLE_AUTO_TRADE,
+    ENABLE_DYNAMIC_TP2,
+    ENABLE_EMA_SLOPE_FILTER,
     IB_DATA_PORT,
     IB_HOST,
     IB_PAPER_PORT,
@@ -34,6 +37,7 @@ from config import (
     RSI_OVERSOLD,
     RTH_END_CT,
     RTH_START_CT,
+    SESSION_WINDOWS,
     STOP_LOSS_PCT,
     TAKE_PROFIT_PCT,
     TRAIL_PCT,
@@ -67,6 +71,10 @@ DEFAULTS = {
     "OPEN_BLACKOUT_START_CT": OPEN_BLACKOUT_START_CT,
     "OPEN_BLACKOUT_END_CT": OPEN_BLACKOUT_END_CT,
     "EMA_SLOPE_ATR_MULTIPLIER": float(EMA_SLOPE_ATR_MULTIPLIER),
+    "ADX15_MAX_THRESHOLD": float(ADX15_MAX_THRESHOLD),
+    "SESSION_WINDOWS": [list(pair) for pair in SESSION_WINDOWS],
+    "ENABLE_EMA_SLOPE_FILTER": bool(ENABLE_EMA_SLOPE_FILTER),
+    "ENABLE_DYNAMIC_TP2": bool(ENABLE_DYNAMIC_TP2),
     "DISCORD_WEBHOOK_URL": "",
 }
 
@@ -90,6 +98,10 @@ _ALIASES = {
         "ema_slope_multiplier",
         "slope_atr_multiplier",
     ),
+    "ADX15_MAX_THRESHOLD": ("adx15_max_threshold", "adx15_max", "adx_max_threshold"),
+    "SESSION_WINDOWS": ("session_windows", "entry_session_windows"),
+    "ENABLE_EMA_SLOPE_FILTER": ("enable_ema_slope_filter",),
+    "ENABLE_DYNAMIC_TP2": ("enable_dynamic_tp2", "dynamic_tp2"),
     "DISCORD_WEBHOOK_URL": ("discord_webhook_url", "discord_webhook"),
 }
 _HHMM_RE = re.compile(r"^([01]\d|2[0-3]):[0-5]\d$")
@@ -194,6 +206,61 @@ def _bool(raw: dict, key: str, default: bool, strict: bool) -> bool:
     if isinstance(value, str) and value.strip().lower() in _TRUE | _FALSE:
         return value.strip().lower() in _TRUE
     return _fail(strict, f"{key} must be true or false", default)
+
+
+def _bool_pick(source: dict, canonical: str, aliases: tuple, default: bool, strict: bool) -> bool:
+    raw_value, present = _pick(source, canonical, *aliases)
+    if not present:
+        return _fail(strict, f"{canonical} is required", default)
+    return _bool({canonical: raw_value}, canonical, default, strict)
+
+
+def _session_windows_value(raw_value, strict: bool) -> list:
+    """Normalize SESSION_WINDOWS to [[start, end], ...] HH:MM CT pairs.
+
+    Accepts a list of [start, end] pairs (or {start, end} dicts) and the
+    dashboard text form "08:50-11:30,13:30-14:45". Empty means no session
+    windows are configured and the legacy single RTH window applies.
+    """
+    if raw_value is None:
+        return []
+    pairs: list[tuple] = []
+    if isinstance(raw_value, str):
+        text = raw_value.strip()
+        if not text:
+            return []
+        for chunk in text.split(","):
+            chunk = chunk.strip()
+            if not chunk:
+                continue
+            parts = chunk.split("-")
+            if len(parts) != 2:
+                return _fail(strict, "SESSION_WINDOWS must be HH:MM-HH:MM pairs", [])
+            pairs.append((parts[0].strip(), parts[1].strip()))
+    elif isinstance(raw_value, (list, tuple)):
+        for item in raw_value:
+            if isinstance(item, dict):
+                start = item.get("start") or item.get("from")
+                end = item.get("end") or item.get("to")
+            elif isinstance(item, (list, tuple)) and len(item) == 2:
+                start, end = item
+            else:
+                return _fail(strict, "SESSION_WINDOWS entries must be [start, end] pairs", [])
+            pairs.append((start, end))
+    else:
+        return _fail(strict, "SESSION_WINDOWS must be a list of HH:MM pairs", [])
+    cleaned = []
+    for start, end in pairs:
+        start_min = hhmm_minutes(start)
+        end_min = hhmm_minutes(end)
+        if start_min is None or end_min is None or start_min >= end_min:
+            return _fail(
+                strict,
+                "SESSION_WINDOWS entries must be HH:MM-HH:MM with start before end",
+                [],
+            )
+        cleaned.append([str(start).strip(), str(end).strip()])
+    return cleaned
 
 
 def _number(raw: dict, key: str, lo: float, hi: float, default: float, strict: bool) -> float:
@@ -326,15 +393,46 @@ def interpret_settings(raw: dict | None, *, strict: bool) -> dict:
         else _fail(strict, "EMA_SLOPE_ATR_MULTIPLIER is required", DEFAULTS["EMA_SLOPE_ATR_MULTIPLIER"])
     )
 
-    def _pct_setting(canonical: str) -> float:
+    def _pct_setting(canonical: str, lo: float = 0.01) -> float:
         raw_value, present = _pick(source, canonical, *_ALIASES[canonical])
         if not present:
             return _fail(strict, f"{canonical} is required", DEFAULTS[canonical])
-        return _validated_number(raw_value, 0.01, 20, DEFAULTS[canonical], strict, canonical)
+        return _validated_number(raw_value, lo, 20, DEFAULTS[canonical], strict, canonical)
 
     stop_pct = _pct_setting("STOP_LOSS_PCT")
     target_pct = _pct_setting("TAKE_PROFIT_PCT")
-    trail_pct = _pct_setting("TRAIL_PCT")
+    # TRAIL_PCT=0 is a real value (runner rides the fixed stop, no trail),
+    # so its floor is 0 rather than the generic percent floor.
+    trail_pct = _pct_setting("TRAIL_PCT", lo=0.0)
+
+    raw_adx_max, adx_max_present = _pick(
+        source, "ADX15_MAX_THRESHOLD", *_ALIASES["ADX15_MAX_THRESHOLD"]
+    )
+    adx15_max = (
+        _validated_number(
+            raw_adx_max, 0, 100, DEFAULTS["ADX15_MAX_THRESHOLD"], strict, "ADX15_MAX_THRESHOLD"
+        )
+        if adx_max_present
+        else _fail(strict, "ADX15_MAX_THRESHOLD is required", DEFAULTS["ADX15_MAX_THRESHOLD"])
+    )
+    raw_session_windows, _session_present = _pick(
+        source, "SESSION_WINDOWS", *_ALIASES["SESSION_WINDOWS"]
+    )
+    session_windows = _session_windows_value(raw_session_windows, strict)
+    enable_ema_slope = _bool_pick(
+        source,
+        "ENABLE_EMA_SLOPE_FILTER",
+        _ALIASES["ENABLE_EMA_SLOPE_FILTER"],
+        DEFAULTS["ENABLE_EMA_SLOPE_FILTER"],
+        strict,
+    )
+    enable_dynamic_tp2 = _bool_pick(
+        source,
+        "ENABLE_DYNAMIC_TP2",
+        _ALIASES["ENABLE_DYNAMIC_TP2"],
+        DEFAULTS["ENABLE_DYNAMIC_TP2"],
+        strict,
+    )
 
     raw_webhook, _ = _pick(source, "DISCORD_WEBHOOK_URL", *_ALIASES["DISCORD_WEBHOOK_URL"])
     webhook = _webhook_value(raw_webhook, strict)
@@ -359,6 +457,10 @@ def interpret_settings(raw: dict | None, *, strict: bool) -> dict:
         "OPEN_BLACKOUT_START_CT": blackout_start,
         "OPEN_BLACKOUT_END_CT": blackout_end,
         "EMA_SLOPE_ATR_MULTIPLIER": round(float(slope_multiplier), 4),
+        "ADX15_MAX_THRESHOLD": round(float(adx15_max), 4),
+        "SESSION_WINDOWS": session_windows,
+        "ENABLE_EMA_SLOPE_FILTER": bool(enable_ema_slope),
+        "ENABLE_DYNAMIC_TP2": bool(enable_dynamic_tp2),
         "DISCORD_WEBHOOK_URL": webhook,
     }
     for canonical, aliases in _ALIASES.items():
@@ -408,6 +510,10 @@ _CANONICAL_KEYS = {
     "OPEN_BLACKOUT_START_CT",
     "OPEN_BLACKOUT_END_CT",
     "EMA_SLOPE_ATR_MULTIPLIER",
+    "ADX15_MAX_THRESHOLD",
+    "SESSION_WINDOWS",
+    "ENABLE_EMA_SLOPE_FILTER",
+    "ENABLE_DYNAMIC_TP2",
     "DISCORD_WEBHOOK_URL",
 }
 

@@ -20,8 +20,8 @@ from config import (
     TIMEFRAMES,
     TRADE_SYMBOLS,
 )
-from data_fetcher import ET, fetch_bars, fetch_summary, front_contract_labels
-from indicators import average_range, calculate_rsi_on_ha, detect_rsi_divergence, ema_last, trend5_metrics
+from data_fetcher import ET, fetch_bars, fetch_summary, front_contract_labels, resample_ohlc
+from indicators import adx_series, average_range, calculate_rsi_on_ha, detect_rsi_divergence, ema_last, trend5_metrics
 from settings_store import coerce_settings, load_settings
 
 log = logging.getLogger("scanner.signals")
@@ -206,6 +206,37 @@ def _alert(symbol: str, kind: str, timeframe, note: str, direction: str, data: d
     return payload
 
 
+def _adx15_value(frame, now=None) -> float | None:
+    """Last completed 15m ADX(14) from 1m bars, or None when unavailable.
+
+    Buckets are the shared clock-aligned ``resample_ohlc`` 15m bars; only
+    buckets closed at or before ``now`` (default: the last 1m close in
+    the frame) count, so a still-forming 15m bar never reaches the
+    SKIP_ADX_REGIME gate. Wilder seeding needs 27 buckets.
+    """
+    if frame is None or getattr(frame, "empty", True):
+        return None
+    try:
+        buckets = resample_ohlc(frame, 15)
+        if buckets is None or buckets.empty:
+            return None
+        closes = pd.to_datetime(buckets["date"], utc=True) + pd.Timedelta(minutes=15)
+        if now is not None:
+            as_of = pd.Timestamp(now)
+            as_of = as_of.tz_localize("UTC") if as_of.tzinfo is None else as_of.tz_convert("UTC")
+        else:
+            as_of = pd.to_datetime(frame["date"], utc=True).max() + pd.Timedelta(minutes=1)
+        buckets = buckets.loc[closes <= as_of]
+        if buckets.empty:
+            return None
+        for value in reversed(adx_series(buckets["high"], buckets["low"], buckets["close"], 14)):
+            if math.isfinite(value):
+                return float(value)
+    except Exception:
+        log.debug("ADX15 computation failed", exc_info=True)
+    return None
+
+
 def scan(now=None, settings: dict | None = None) -> tuple[list[dict], list[dict]]:
     """Return (status rows, alerts). Rows cover every configured symbol.
 
@@ -216,6 +247,7 @@ def scan(now=None, settings: dict | None = None) -> tuple[list[dict], list[dict]
     overbought_level = float(active["RSI_OVERBOUGHT"])
 
     data: dict[str, dict] = {symbol: {} for symbol in SYMBOLS}
+    frames_1m: dict[str, object] = {}
     for minutes in TIMEFRAMES:
         for symbol in SYMBOLS:
             try:
@@ -224,6 +256,8 @@ def scan(now=None, settings: dict | None = None) -> tuple[list[dict], list[dict]
                 log.exception("Failed to load %s %sm", symbol, minutes)
                 frame = None
             data[symbol][minutes] = evaluate_frame(frame, minutes, now=now)
+            if minutes == 1:
+                frames_1m[symbol] = frame
 
     alerts: list[dict] = []
     rows: list[dict] = []
@@ -303,6 +337,7 @@ def scan(now=None, settings: dict | None = None) -> tuple[list[dict], list[dict]
                 "ema20_5m": None if readings[5] is None else readings[5].get("ema20_5m"),
                 "ema20_slope_5m": None if readings[5] is None else readings[5].get("ema20_slope_5m"),
                 "atr14_5m": None if readings[5] is None else readings[5].get("atr14_5m"),
+                "adx15": _adx15_value(frames_1m.get(symbol), now=now),
                 "avg_range": {minutes: None if readings[minutes] is None else readings[minutes].get("avg_range") for minutes in TIMEFRAMES},
                 "trigger_range": {minutes: None if readings[minutes] is None else readings[minutes].get("trigger_range") for minutes in TIMEFRAMES},
                 "trigger_move": {minutes: None if readings[minutes] is None else readings[minutes].get("trigger_move") for minutes in TIMEFRAMES},

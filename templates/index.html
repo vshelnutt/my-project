@@ -182,6 +182,7 @@ td.wrap{white-space:normal}
       <span id="netLiqBadge" class="badge" title="IBKR NetLiquidation">NET LIQ —</span>
       <span id="pnlBadge" class="badge" title="IBKR daily P&L (reqPnL)">DAILY PNL —</span>
       <span id="killBadge" class="badge">LOSS GUARD OK</span>
+      <span id="regimeBadge" class="badge" title="Session windows (CT) + 15m ADX chop gate">REGIME —</span>
       <label class="badge qty-ctl" title="Order quantity (contracts)">QTY
         <input id="orderQtyTop" type="number" min="1" max="500" step="1" aria-label="Order quantity in contracts">
       </label>
@@ -224,6 +225,11 @@ td.wrap{white-space:normal}
         <label>Daily max loss $<input id="loss" type="number" min="1" step="1" required></label>
         <label>Stop %<input id="stop" type="number" min="0.01" max="20" step="0.01" required></label>
         <label>Target %<input id="take" type="number" min="0.01" max="20" step="0.01" required></label>
+        <label>Trailing stop % (0 = off)<input id="trail" type="number" min="0" max="20" step="0.01" required></label>
+        <label>ADX15 chop gate max (0 = off)<input id="adxMax" type="number" min="0" max="100" step="0.5" required></label>
+        <label>EMA slope filter<select id="slopeFilter"><option value="on">On</option><option value="off">Off</option></select></label>
+        <label>Dynamic TP2 (1M 50 EMA)<select id="dynTp2"><option value="on">On</option><option value="off">Off</option></select></label>
+        <label class="wide">Session windows CT (blank = RTH window below)<input id="sessionWindows" type="text" placeholder="08:50-11:30,13:30-14:45" autocomplete="off"></label>
         <label>Max concurrent positions<select id="concurrent" required>
           <option value="0">0 — Block all</option>
           <option value="1">1 Global</option>
@@ -241,7 +247,7 @@ td.wrap{white-space:normal}
           <button class="btn" id="flat" type="button">Emergency Flatten</button>
         </div>
       </form>
-      <p class="hint">Each tile is a CME micro future shown under the equity name: SPY is MES, QQQ is MNQ, and IWM is M2K. The header shows the active front-month contract. Auto-trade, when enabled, orders the front-month of that same CME micro contract on paper port 4002. Stop and target are a percent of the futures price and drive the bracket strip above. Tile colors mark RSI at or beyond the saved thresholds. When several symbols qualify in one cycle only the strongest HA-RSI extreme is traded that cycle (single best per cycle). With Max concurrent set to 1 Per Index (3 Max), MES, MNQ, and M2K can then each hold one active trade at a time; 1 Global instead locks every symbol behind a single open trade. After an exit that symbol rests for the loss or win cooldown. Entries are accepted only inside the RTH window above (America/Chicago), which skips the noisy open. Leaving the Discord webhook blank keeps the .env value; a URL typed here is saved to settings.json and takes precedence.</p>
+      <p class="hint">Each tile is a CME micro future shown under the equity name: SPY is MES, QQQ is MNQ, and IWM is M2K. The header shows the active front-month contract. Auto-trade, when enabled, orders the front-month of that same CME micro contract on paper port 4002. Stop and target are a percent of the futures price and drive the bracket strip above. Tile colors mark RSI at or beyond the saved thresholds. When several symbols qualify in one cycle only the strongest HA-RSI extreme is traded that cycle (single best per cycle). With Max concurrent set to 1 Per Index (3 Max), MES, MNQ, and M2K can then each hold one active trade at a time; 1 Global instead locks every symbol behind a single open trade. After an exit that symbol rests for the loss or win cooldown. Entries are accepted only inside the session windows above (America/Chicago; blank falls back to the single RTH window) and, with the ADX chop gate on, only when the last completed 15m ADX(14) is below its threshold — SKIP_SESSION_WINDOW / SKIP_ADX_REGIME in the scanner log. Leaving the Discord webhook blank keeps the .env value; a URL typed here is saved to settings.json and takes precedence.</p>
       <p id="formMsg" class="msg"></p>
     </section>
     <section class="card">
@@ -383,10 +389,11 @@ function splitLegs(orderQty) {
   if (qty === 2) return { tp1: 1, tp2: 1, runner: 0 };
   return { tp1: 1, tp2: 1, runner: qty - 2 };
 }
-function tierDescription(orderQty) {
+function tierDescription(orderQty, dynTp2) {
   const legs = splitLegs(orderQty);
-  if (legs.runner > 0) return "TP1 (" + legs.tp1 + ") -> TP2 (1M 50 EMA) -> Runner Trail (" + legs.runner + ")";
-  if (legs.tp2 > 0) return "TP1 (" + legs.tp1 + ") -> TP2 (1M 50 EMA) -> Runner Trail (0)";
+  const tp2lab = dynTp2 === false ? "TP2 (FIXED)" : "TP2 (1M 50 EMA)";
+  if (legs.runner > 0) return "TP1 (" + legs.tp1 + ") -> " + tp2lab + " -> Runner Trail (" + legs.runner + ")";
+  if (legs.tp2 > 0) return "TP1 (" + legs.tp1 + ") -> " + tp2lab + " -> Runner Trail (0)";
   return "TP1 (" + legs.tp1 + ") -> Runner Trail (0)";
 }
 function bracketFor(side, reference, stopPct, targetPct, tick, trailPct, ema50) {
@@ -413,14 +420,30 @@ function bracketFor(side, reference, stopPct, targetPct, tick, trailPct, ema50) 
     tp1: tp1,
     tp2: tp2,
     stop: roundTick(ref - dir * stopDist, tick),
-    trail: Math.max(roundTick(ref * (Number.isFinite(Number(trailPct)) && Number(trailPct) > 0 ? Number(trailPct) : 0.12) / 100, tick), tick),
+    trail: Number(trailPct) === 0 ? 0 : Math.max(roundTick(ref * (Number.isFinite(Number(trailPct)) && Number(trailPct) > 0 ? Number(trailPct) : 0.12) / 100, tick), tick),
+    trailPct: Number.isFinite(Number(trailPct)) ? Number(trailPct) : 0.12,
     tick: tick
   };
 }
 function checkRow(done, label) {
   return "<li class='check-row" + (done ? " done" : "") + "'><span class='mark' aria-hidden='true'>" + (done ? "✓" : "✕") + "</span><span>" + esc(label) + "</span></li>";
 }
-function checklistCard(rsi, entry, th) {
+function regimeLine(row, settings) {
+  const st = settings || {};
+  const thrRaw = st.ADX15_MAX_THRESHOLD != null ? st.ADX15_MAX_THRESHOLD : st.adx15_max_threshold;
+  const thr = thrRaw == null ? null : Number(thrRaw);
+  const windows = st.SESSION_WINDOWS != null ? st.SESSION_WINDOWS : st.session_windows;
+  const winText = Array.isArray(windows) && windows.length
+    ? windows.map((w) => esc(w[0]) + "–" + esc(w[1])).join(" & ")
+    : "RTH " + esc(st.RTH_START_CT || st.rth_start_ct || "08:45") + "–" + esc(st.RTH_END_CT || st.rth_end_ct || "14:55");
+  const adx = row && row.adx15 != null ? Number(row.adx15) : null;
+  let adxText;
+  if (thr === null || !Number.isFinite(thr) || thr <= 0) adxText = "ADX15 gate OFF";
+  else if (adx === null || !Number.isFinite(adx)) adxText = "ADX15 — (gate <" + num(thr) + " BLOCKED)";
+  else adxText = "ADX15 " + num(adx) + (adx < thr ? " <" : " ≥") + num(thr) + (adx < thr ? " ✓" : " ✕");
+  return "<p class='px'>" + esc(adxText) + " · Sessions " + winText + " CT</p>";
+}
+function checklistCard(rsi, entry, th, regimeHtml) {
   const safe = entry || {};
   const score = safe.score == null || Number.isNaN(Number(safe.score)) ? 0 : Number(safe.score);
   const ready = !!safe.trade_ready || score >= 2;
@@ -438,16 +461,20 @@ function checklistCard(rsi, entry, th) {
     + checkRow(!safe.extension_blocked, "Not Extended (≤0.15% vs EMA9, no exhausted candle)")
     + "</ul>"
     + (safe.label ? "<p class='px'>" + esc(safe.label) + "</p>" : "")
+    + (regimeHtml || "")
     + "</div>";
 }
-function bracketCells(b, orderQty) {
+function bracketCells(b, orderQty, dynTp2) {
   const val = (v) => (b && v != null ? num(v) : "—");
   const legs = splitLegs(orderQty == null ? 3 : orderQty);
-  const runnerSub = legs.runner > 0 ? "TRAIL AFTER TP1+TP2" : "NO TRAIL (NO RUNNER)";
+  const trailOff = !!(b && Number(b.trailPct) === 0);
+  const runnerSub = trailOff ? "FIXED STOP (TRAIL OFF)" : (legs.runner > 0 ? "TRAIL AFTER TP1+TP2" : "NO TRAIL (NO RUNNER)");
+  const tp2Lab = dynTp2 === false ? "TP2 (FIXED)" : "TP2 (1M 50 EMA)";
+  const tp2Sub = dynTp2 === false ? "1.0× TARGET · SCALE-OUT" : "1M 50 EMA · SCALE-OUT";
   return "<div class='cells'>"
     + "<div class='bcell tp'><div class='lab'>TP1 (" + legs.tp1 + ")</div><div class='val'>" + val(b && b.tp1) + "</div><div class='sub'>0.5× · SCALE-OUT</div></div>"
-    + "<div class='bcell tp'><div class='lab'>TP2 (1M 50 EMA)</div><div class='val'>" + val(b && b.tp2) + "</div><div class='sub'>1M 50 EMA · SCALE-OUT</div></div>"
-    + "<div class='bcell runner'><div class='lab'>RUNNER TRAIL (" + legs.runner + ")</div><div class='val'>" + (b && legs.runner > 0 ? num(b.trail) + " PTS" : "—") + "</div><div class='sub'>" + runnerSub + "</div></div>"
+    + "<div class='bcell tp'><div class='lab'>" + tp2Lab + "</div><div class='val'>" + val(b && b.tp2) + "</div><div class='sub'>" + tp2Sub + "</div></div>"
+    + "<div class='bcell runner'><div class='lab'>RUNNER TRAIL (" + legs.runner + ")</div><div class='val'>" + (b && legs.runner > 0 && !trailOff ? num(b.trail) + " PTS" : "—") + "</div><div class='sub'>" + runnerSub + "</div></div>"
     + "<div class='bcell stop'><div class='lab'>STOP</div><div class='val'>" + val(b && b.stop) + "</div><div class='sub'>FIXED UNTIL TP1+TP2</div></div>"
     + "</div>";
 }
@@ -503,32 +530,33 @@ function bracketSection(state, symbol, row, pos) {
   const stopPct = Number(settings.STOP_LOSS_PCT != null ? settings.STOP_LOSS_PCT : settings.stop_pct);
   const targetPct = Number(settings.TAKE_PROFIT_PCT != null ? settings.TAKE_PROFIT_PCT : settings.target_pct);
   const trailPct = Number(settings.TRAIL_PCT != null ? settings.TRAIL_PCT : (settings.trail_pct != null ? settings.trail_pct : 0.12));
+  const dynTp2 = !(settings.ENABLE_DYNAMIC_TP2 === false || settings.enable_dynamic_tp2 === false);
   const orderQty = settings.MAX_SHARES_PER_TRADE != null ? settings.MAX_SHARES_PER_TRADE : settings.order_qty;
   const tick = TICKS[ROOTS[symbol]] || 0.25;
   const live = (row.price || {})["1"];
   const rowEma50 = row.ema50_1m != null ? row.ema50_1m : ((row.ema50 || {})["1"]);
-  const tierDesc = state.bracket_description || tierDescription(orderQty == null ? 3 : orderQty);
+  const tierDesc = state.bracket_description || tierDescription(orderQty == null ? 3 : orderQty, dynTp2);
   const meta = tierDesc + " · STOP " + num(stopPct) + "% · TARGET " + num(targetPct) + "% · TRAIL " + num(trailPct) + "% · QTY " + (orderQty == null ? "—" : esc(orderQty)) + " · TICK " + tick;
   if (pos) {
     const side = Number(pos.qty) > 0 ? "LONG" : "SHORT";
     const anchor = Number(pos.avg_cost) > 0 ? Number(pos.avg_cost) : Number(live);
     const act = activeFor(state, symbol);
-    const synth = bracketFor(side, anchor, stopPct, targetPct, tick, trailPct, (act && act.ema50 != null ? act.ema50 : rowEma50));
+    const synth = bracketFor(side, anchor, stopPct, targetPct, tick, trailPct, dynTp2 ? (act && act.ema50 != null ? act.ema50 : rowEma50) : null);
     const b = act && act.tp1 != null && act.tp2 != null && act.stop_price != null
-      ? { side: side, entry: Number(act.entry_price) || anchor, tp1: Number(act.tp1), tp2: Number(act.tp2), stop: Number(act.stop_price), trail: synth ? synth.trail : tick, tick: tick }
+      ? { side: side, entry: Number(act.entry_price) || anchor, tp1: Number(act.tp1), tp2: Number(act.tp2), stop: Number(act.stop_price), trail: synth ? synth.trail : tick, trailPct: trailPct, tick: tick }
       : synth;
     return "<div class='bracket'><div class='bracket-head'><span class='bracket-title'>ACTIVE FUTURES BRACKET</span>"
       + "<span class='bracket-meta'>" + side + " · ENTRY " + num(anchor) + " · " + meta + "</span></div>"
-      + "<div class='bracket-cols single'><div><div class='side-label " + side.toLowerCase() + "'>" + side + " · IN POSITION</div>" + bracketCells(b, orderQty) + "</div></div>"
+      + "<div class='bracket-cols single'><div><div class='side-label " + side.toLowerCase() + "'>" + side + " · IN POSITION</div>" + bracketCells(b, orderQty, dynTp2) + "</div></div>"
       + progressBar(b, live) + "</div>";
   }
-  const longB = bracketFor("LONG", live, stopPct, targetPct, tick, trailPct, rowEma50);
-  const shortB = bracketFor("SHORT", live, stopPct, targetPct, tick, trailPct, rowEma50);
+  const longB = bracketFor("LONG", live, stopPct, targetPct, tick, trailPct, dynTp2 ? rowEma50 : null);
+  const shortB = bracketFor("SHORT", live, stopPct, targetPct, tick, trailPct, dynTp2 ? rowEma50 : null);
   return "<div class='bracket'><div class='bracket-head'><span class='bracket-title'>PROJECTED FUTURES BRACKET</span>"
     + "<span class='bracket-meta'>" + meta + " · FROM LIVE PRICE " + num(live) + "</span></div>"
     + "<div class='bracket-cols'>"
-    + "<div><div class='side-label long'>LONG PREVIEW</div>" + bracketCells(longB, orderQty) + "</div>"
-    + "<div><div class='side-label short'>SHORT PREVIEW</div>" + bracketCells(shortB, orderQty) + "</div>"
+    + "<div><div class='side-label long'>LONG PREVIEW</div>" + bracketCells(longB, orderQty, dynTp2) + "</div>"
+    + "<div><div class='side-label short'>SHORT PREVIEW</div>" + bracketCells(shortB, orderQty, dynTp2) + "</div>"
     + "</div></div>";
 }
 function renderDetail(state, th) {
@@ -553,7 +581,7 @@ function renderDetail(state, th) {
     + positionBanner(state, symbol)
     + "<div class='detail-grid'><div><h3 class='sec-title'>HA RSI TELEMETRY</h3><div class='rsi-strip'>" + cells + "</div>"
     + trendChart(row.trendline) + signal + "</div>"
-    + checklistCard(rsi, row.entry, th) + "</div>"
+    + checklistCard(rsi, row.entry, th, regimeLine(row, state.settings || {})) + "</div>"
     + bracketSection(state, symbol, row, pos);
 }
 function renderSelector(state, th) {
@@ -618,6 +646,16 @@ function renderHeader(state) {
   const concVal = state.settings && (state.settings.MAX_CONCURRENT_POSITIONS != null ? state.settings.MAX_CONCURRENT_POSITIONS : state.settings.max_concurrent_positions);
   const concTop = $("concurrentTop");
   if (concTop && concVal != null && document.activeElement !== concTop) concTop.value = String(concVal);
+  const regimeEl = $("regimeBadge");
+  if (regimeEl) {
+    const st2 = state.settings || {};
+    const windows = st2.SESSION_WINDOWS != null ? st2.SESSION_WINDOWS : st2.session_windows;
+    const adxMax = st2.ADX15_MAX_THRESHOLD != null ? st2.ADX15_MAX_THRESHOLD : st2.adx15_max_threshold;
+    const winText = Array.isArray(windows) && windows.length
+      ? windows.map((w) => esc(w[0]) + "–" + esc(w[1])).join(" & ")
+      : "RTH " + esc(st2.RTH_START_CT || "08:45") + "–" + esc(st2.RTH_END_CT || "14:55");
+    regimeEl.textContent = "REGIME " + winText + " CT · ADX15<" + (adxMax == null ? "—" : num(adxMax));
+  }
   const on = !!state.auto_trade;
   $("autoTop").checked = on;
   $("auto").checked = on;
@@ -635,6 +673,12 @@ function fillForm(settings) {
   $("loss").value = settings.MAX_DAILY_LOSS;
   $("stop").value = settings.STOP_LOSS_PCT;
   $("take").value = settings.TAKE_PROFIT_PCT;
+  $("trail").value = settings.TRAIL_PCT != null ? settings.TRAIL_PCT : (settings.trail_pct != null ? settings.trail_pct : "");
+  $("adxMax").value = settings.ADX15_MAX_THRESHOLD != null ? settings.ADX15_MAX_THRESHOLD : (settings.adx15_max_threshold != null ? settings.adx15_max_threshold : "");
+  const regimeWins = settings.SESSION_WINDOWS != null ? settings.SESSION_WINDOWS : settings.session_windows;
+  $("sessionWindows").value = Array.isArray(regimeWins) ? regimeWins.map((w) => w[0] + "-" + w[1]).join(",") : "";
+  $("slopeFilter").value = (settings.ENABLE_EMA_SLOPE_FILTER === false || settings.enable_ema_slope_filter === false) ? "off" : "on";
+  $("dynTp2").value = (settings.ENABLE_DYNAMIC_TP2 === false || settings.enable_dynamic_tp2 === false) ? "off" : "on";
   $("concurrent").value = settings.MAX_CONCURRENT_POSITIONS != null ? settings.MAX_CONCURRENT_POSITIONS : settings.max_concurrent_positions;
   $("cdLoss").value = settings.COOLDOWN_LOSS_MINUTES != null ? settings.COOLDOWN_LOSS_MINUTES : settings.cooldown_loss_minutes;
   $("cdWin").value = settings.COOLDOWN_WIN_MINUTES != null ? settings.COOLDOWN_WIN_MINUTES : settings.cooldown_win_minutes;
@@ -764,6 +808,14 @@ $("concurrentTop").addEventListener("change", async (event) => {
   }
   tick();
 });
+function sessionWindowsValue() {
+  const text = $("sessionWindows").value.trim();
+  if (!text) return [];
+  return text.split(",").map((chunk) => chunk.trim()).filter(Boolean).map((chunk) => {
+    const parts = chunk.split("-").map((part) => part.trim());
+    return [parts[0] || "", parts[1] || ""];
+  });
+}
 $("form").addEventListener("submit", async (event) => {
   event.preventDefault();
   const body = {
@@ -773,6 +825,19 @@ $("form").addEventListener("submit", async (event) => {
     MAX_DAILY_LOSS: Number($("loss").value),
     STOP_LOSS_PCT: Number($("stop").value),
     TAKE_PROFIT_PCT: Number($("take").value),
+    TRAIL_PCT: Number($("trail").value),
+    trail_pct: Number($("trail").value),
+    trailing_pct: Number($("trail").value),
+    ADX15_MAX_THRESHOLD: Number($("adxMax").value),
+    adx15_max_threshold: Number($("adxMax").value),
+    adx15_max: Number($("adxMax").value),
+    SESSION_WINDOWS: sessionWindowsValue(),
+    session_windows: sessionWindowsValue(),
+    ENABLE_EMA_SLOPE_FILTER: $("slopeFilter").value === "on",
+    enable_ema_slope_filter: $("slopeFilter").value === "on",
+    ENABLE_DYNAMIC_TP2: $("dynTp2").value === "on",
+    enable_dynamic_tp2: $("dynTp2").value === "on",
+    dynamic_tp2: $("dynTp2").value === "on",
     MAX_CONCURRENT_POSITIONS: Number($("concurrent").value),
     max_concurrent_positions: Number($("concurrent").value),
     COOLDOWN_LOSS_MINUTES: Number($("cdLoss").value),

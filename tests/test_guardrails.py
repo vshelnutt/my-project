@@ -476,6 +476,32 @@ class ScaledExitTests(unittest.TestCase):
         self.assertEqual(trader._scaled_positions, {})
         self.assertIn(trail, fake.cancelled)
 
+    def test_trail_zero_holds_fixed_stop_for_runner(self):
+        # TRAIL_PCT=0 disables the runner trail: after TP1+TP2 the fixed
+        # stop is resized to the runner and never cancelled for a trail.
+        trader, fake, contract, patch = self._fake_trader()
+        trader._trail_pct = 0.0
+        now = datetime(2026, 12, 10, 10, 0, tzinfo=ET)
+        with patch("trader.front_contract", return_value=contract):
+            trader._submit_bracket("SPY", "BUY", (6000.50, 6006.00, 6012.00, 5994.00), now)
+        state = trader._scaled_positions["SPY"]
+        self.assertEqual(state["trail_pct"], 0.0)
+        state["tp1_trade"].orderStatus.status = "Filled"
+        state["tp1_trade"].orderStatus.filled = 1.0
+        state["tp2_trade"].orderStatus.status = "Filled"
+        state["tp2_trade"].orderStatus.filled = 1.0
+        fake.qty = 1.0
+        actions = trader._manage_scaled_exits()
+        self.assertTrue(any("trail disabled" in a for a in actions))
+        self.assertFalse(state["trailing_active"])
+        self.assertIsNone(state["trailing_order"])
+        self.assertNotIn(state["stop_order"], fake.cancelled)
+        self.assertEqual(state["stop_order"].totalQuantity, 1)
+        self.assertEqual(state["stop_order"].auxPrice, 5994.00)
+        self.assertFalse(
+            any(getattr(t.order, "orderType", "") == "TRAIL" for t in fake.trades)
+        )
+
     def test_market_entry_anchors_exits_off_avg_fill_price(self):
         # Entries are MARKET orders (no resting limit, no tick offset);
         # TP1/TP2/STOP anchor off the actual avgFillPrice, shifted by

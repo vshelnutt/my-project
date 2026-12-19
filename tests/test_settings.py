@@ -73,6 +73,18 @@ class SettingsTests(unittest.TestCase):
                 "ema_slope_atr_multiplier",
                 "ema_slope_multiplier",
                 "slope_atr_multiplier",
+                "ADX15_MAX_THRESHOLD",
+                "adx15_max_threshold",
+                "adx15_max",
+                "adx_max_threshold",
+                "SESSION_WINDOWS",
+                "session_windows",
+                "entry_session_windows",
+                "ENABLE_EMA_SLOPE_FILTER",
+                "enable_ema_slope_filter",
+                "ENABLE_DYNAMIC_TP2",
+                "enable_dynamic_tp2",
+                "dynamic_tp2",
                 "DISCORD_WEBHOOK_URL",
                 "discord_webhook_url",
                 "discord_webhook",
@@ -100,6 +112,10 @@ class SettingsTests(unittest.TestCase):
         self.assertEqual(loaded["OPEN_BLACKOUT_START_CT"], "08:30")
         self.assertEqual(loaded["OPEN_BLACKOUT_END_CT"], "08:50")
         self.assertEqual(loaded["open_blackout_start_ct"], "08:30")
+        self.assertEqual(loaded["ADX15_MAX_THRESHOLD"], 0.0)
+        self.assertEqual(loaded["SESSION_WINDOWS"], [])
+        self.assertTrue(loaded["ENABLE_EMA_SLOPE_FILTER"])
+        self.assertTrue(loaded["ENABLE_DYNAMIC_TP2"])
         self.assertEqual(loaded["EMA_SLOPE_ATR_MULTIPLIER"], 0.2)
         self.assertEqual(loaded["ema_slope_atr_multiplier"], 0.2)
         self.assertEqual(loaded["slope_atr_multiplier"], 0.2)
@@ -110,6 +126,33 @@ class SettingsTests(unittest.TestCase):
         self.path.write_text('{"ENABLE_AUTO_TRADE": "yes-please"}', encoding="utf-8")
         self.assertFalse(load_settings(self.path)["ENABLE_AUTO_TRADE"])
         self.assertFalse(coerce_settings({"ENABLE_AUTO_TRADE": "nope"})["ENABLE_AUTO_TRADE"])
+
+    def test_regime_defaults_aliases_and_trail_zero(self):
+        loaded = coerce_settings(
+            {
+                "adx15_max": 20,
+                "session_windows": "08:50-11:30,13:30-14:45",
+                "enable_ema_slope_filter": False,
+                "dynamic_tp2": False,
+                "TRAIL_PCT": 0,
+            }
+        )
+        self.assertEqual(loaded["ADX15_MAX_THRESHOLD"], 20.0)
+        self.assertEqual(loaded["adx_max_threshold"], 20.0)
+        self.assertEqual(
+            loaded["SESSION_WINDOWS"], [["08:50", "11:30"], ["13:30", "14:45"]]
+        )
+        self.assertFalse(loaded["ENABLE_EMA_SLOPE_FILTER"])
+        self.assertFalse(loaded["ENABLE_DYNAMIC_TP2"])
+        self.assertEqual(loaded["TRAIL_PCT"], 0.0)
+        self.assertEqual(loaded["trail_pct"], 0.0)
+        base = coerce_settings({})
+        cleaned = validate_settings({**base, "TRAIL_PCT": 0.0})
+        self.assertEqual(cleaned["TRAIL_PCT"], 0.0)
+        with self.assertRaises(ValueError):
+            validate_settings({**base, "SESSION_WINDOWS": [["11:30", "08:50"]]})
+        with self.assertRaises(ValueError):
+            validate_settings({**base, "SESSION_WINDOWS": "not-a-window"})
 
     def test_save_roundtrip_and_reject_crossed_thresholds(self):
         saved = save_settings(

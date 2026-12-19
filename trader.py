@@ -89,11 +89,14 @@ import pandas as pd
 from ib_insync import IB, LimitOrder, MarketOrder, Order, StopOrder
 
 from config import (
+    ADX15_MAX_THRESHOLD,
     ALLOW_LIVE_ORDERS,
     CME_EXCHANGE,
     CONFLUENCE_MIN_SCORE,
     DIRECTION_LOSS_STRIKE_LIMIT,
     EMA_SLOPE_ATR_MULTIPLIER,
+    ENABLE_DYNAMIC_TP2,
+    ENABLE_EMA_SLOPE_FILTER,
     ENTRY_OFFSET_DOLLARS,
     ENTRY_OFFSET_TICKS,
     FLATTEN_OFFSET_DOLLARS,
@@ -600,14 +603,19 @@ def guardrail_decision(
     open_blackout_reason: str | None = None,
     strike_lockout_reason: str | None = None,
     ema_slope_reason: str | None = None,
+    session_window_reason: str | None = None,
+    adx_regime_reason: str | None = None,
 ) -> tuple[bool, str]:
     """Deterministic allow/deny. The reason is stable and safe to log.
 
-    The three trend-protection reasons (opening blackout, cross-symbol
-    2-strike directional lockout, 5m EMA slope) are precomputed by the
-    caller and carried verbatim so the SKIP_* tokens land in the log
-    exactly as built. The blackout check runs before the RTH window so
-    the whole 08:30-08:50 CT opening flush reports SKIP_OPEN_BLACKOUT.
+    The trend-protection reasons (opening blackout, cross-symbol
+    2-strike directional lockout, 5m EMA slope, session windows, 15m
+    ADX chop gate) are precomputed by the caller and carried verbatim
+    so the SKIP_* tokens land in the log exactly as built. The blackout
+    check runs before the RTH/session window so the whole 08:30-08:50
+    CT opening flush reports SKIP_OPEN_BLACKOUT. A configured
+    session-window reason takes the RTH slot (SKIP_SESSION_WINDOW);
+    with none configured the legacy ``rth_open`` check applies.
     """
     if symbol not in TRADE_SYMBOLS:
         return False, "symbol is not tradable"
@@ -621,8 +629,12 @@ def guardrail_decision(
         return False, "quote is stale"
     if open_blackout_reason:
         return False, open_blackout_reason
+    if session_window_reason:
+        return False, session_window_reason
     if not rth_open:
         return False, "outside RTH entry window"
+    if adx_regime_reason:
+        return False, adx_regime_reason
     if exit_cooldown_active:
         kind = exit_cooldown_kind or "exit"
         return False, f"cooldown active after {kind}"
@@ -718,6 +730,77 @@ def in_entry_window(now: datetime, start: str | None = "08:45", end: str | None 
 is_in_rth_window = in_entry_window
 within_entry_window = in_entry_window
 entry_window_open = in_entry_window
+
+
+def session_windows_from(settings: dict | None) -> list[tuple[str, str]]:
+    """Configured SESSION_WINDOWS as (start, end) HH:MM pairs, or []."""
+    raw = (settings or {}).get("SESSION_WINDOWS") or []
+    windows: list[tuple[str, str]] = []
+    if isinstance(raw, (list, tuple)):
+        for item in raw:
+            start = end = None
+            if isinstance(item, (list, tuple)) and len(item) == 2:
+                start, end = item
+            elif isinstance(item, dict):
+                start = item.get("start") or item.get("from")
+                end = item.get("end") or item.get("to")
+            if start is None or end is None:
+                continue
+            start_text, end_text = str(start).strip(), str(end).strip()
+            if hhmm_minutes(start_text) is not None and hhmm_minutes(end_text) is not None:
+                windows.append((start_text, end_text))
+    return windows
+
+
+def in_session_windows(now: datetime, windows: list[tuple[str, str]], tz=None) -> bool:
+    """True inside any configured session window (CT, inclusive ends)."""
+    if not windows:
+        return True
+    zone = tz or CT
+    current = now.astimezone(zone) if now.tzinfo else now.replace(tzinfo=zone)
+    minute = current.hour * 60 + current.minute
+    valid = False
+    for start, end in windows:
+        start_min = hhmm_minutes(start)
+        end_min = hhmm_minutes(end)
+        if start_min is None or end_min is None:
+            continue
+        valid = True
+        if start_min <= minute <= end_min:
+            return True
+    return not valid
+
+
+def session_window_reason(now: datetime, windows: list[tuple[str, str]], tz=None) -> str | None:
+    """SKIP_SESSION_WINDOW reason text, or None inside a session window."""
+    if not windows or in_session_windows(now, windows, tz=tz):
+        return None
+    labels = ", ".join(f"{start}-{end}" for start, end in windows)
+    return f"SKIP_SESSION_WINDOW: outside session windows ({labels} CT)"
+
+
+def adx_regime_reason(adx15, threshold) -> str | None:
+    """SKIP_ADX_REGIME reason text, or None when the chop gate allows.
+
+    The gate allows entries only strictly below ``threshold`` on the
+    last completed 15m ADX(14). A missing/non-finite ADX fails closed.
+    A threshold of 0 (or None) disables the gate.
+    """
+    try:
+        thr = float(threshold) if threshold is not None else None
+    except (TypeError, ValueError):
+        return None
+    if thr is None or thr <= 0 or not math.isfinite(thr):
+        return None
+    try:
+        value = float(adx15) if adx15 is not None else None
+    except (TypeError, ValueError):
+        value = None
+    if value is None or not math.isfinite(value):
+        return f"SKIP_ADX_REGIME: 15m ADX unavailable (gate < {thr:g})"
+    if value >= thr:
+        return f"SKIP_ADX_REGIME: ADX15 {value:.1f} >= {thr:g} chop gate"
+    return None
 
 
 def in_open_blackout(
@@ -1365,6 +1448,10 @@ class PaperTrader:
         self._open_blackout_start = OPEN_BLACKOUT_START_CT
         self._open_blackout_end = OPEN_BLACKOUT_END_CT
         self._ema_slope_multiplier = float(EMA_SLOPE_ATR_MULTIPLIER)
+        self._enable_ema_slope_filter = bool(ENABLE_EMA_SLOPE_FILTER)
+        self._enable_dynamic_tp2 = bool(ENABLE_DYNAMIC_TP2)
+        self._adx15_max_threshold = float(ADX15_MAX_THRESHOLD)
+        self._session_windows: list[tuple[str, str]] = []
         self._journal_path = Path(journal_path) if journal_path is not None else TRADE_JOURNAL_PATH
         self._cooldown_path = Path(cooldown_path) if cooldown_path is not None else COOLDOWN_STATE_PATH
         self._trades: list[dict] = _read_json_list(self._journal_path)
@@ -1394,6 +1481,10 @@ class PaperTrader:
         # connected (never opens a socket), else the filter fails open.
         self._trend5_hints: dict[str, dict] = {}
         self.trend5_provider = None
+        # Last completed 15m ADX(14) hints keyed by equity label (fed by
+        # main.py from the scan rows and by process() from alerts) for
+        # the SKIP_ADX_REGIME chop gate.
+        self._adx15_hints: dict[str, float] = {}
 
     def process(self, alerts: list[dict], now: datetime | None = None, settings: dict | None = None) -> list[str]:
         """Apply guardrails and, when enabled, submit brackets. Returns log lines.
@@ -1429,7 +1520,10 @@ class PaperTrader:
             self._trail_pct = float(active.get("TRAIL_PCT", active.get("trail_pct", DEFAULT_TRAIL_PCT)))
         except (TypeError, ValueError):
             self._trail_pct = DEFAULT_TRAIL_PCT
-        if self._trail_pct <= 0:
+        # TRAIL_PCT=0 is a real setting (runner rides the fixed stop with
+        # no trailing stop); only a missing/non-finite/negative value
+        # falls back to the default.
+        if not math.isfinite(self._trail_pct) or self._trail_pct < 0:
             self._trail_pct = DEFAULT_TRAIL_PCT
         try:
             self._max_concurrent = int(
@@ -1456,6 +1550,19 @@ class PaperTrader:
             self._ema_slope_multiplier = float(EMA_SLOPE_ATR_MULTIPLIER)
         if not math.isfinite(self._ema_slope_multiplier) or self._ema_slope_multiplier < 0:
             self._ema_slope_multiplier = float(EMA_SLOPE_ATR_MULTIPLIER)
+        self._enable_ema_slope_filter = bool(
+            active.get("ENABLE_EMA_SLOPE_FILTER", ENABLE_EMA_SLOPE_FILTER)
+        )
+        self._enable_dynamic_tp2 = bool(active.get("ENABLE_DYNAMIC_TP2", ENABLE_DYNAMIC_TP2))
+        try:
+            self._adx15_max_threshold = float(
+                active.get("ADX15_MAX_THRESHOLD", ADX15_MAX_THRESHOLD)
+            )
+        except (TypeError, ValueError):
+            self._adx15_max_threshold = float(ADX15_MAX_THRESHOLD)
+        if not math.isfinite(self._adx15_max_threshold) or self._adx15_max_threshold < 0:
+            self._adx15_max_threshold = float(ADX15_MAX_THRESHOLD)
+        self._session_windows = session_windows_from(active)
 
         current = now or datetime.now(ET)
         self._roll_halt_day(current)
@@ -1542,6 +1649,19 @@ class PaperTrader:
                 if not hasattr(self, "_trend5_hints") or self._trend5_hints is None:
                     self._trend5_hints = {}
                 self._trend5_hints[str(alert["symbol"])] = trend_hint
+        # Alert-carried 15m ADX values refresh the SKIP_ADX_REGIME hints
+        # (main.py also seeds hints from the scan rows each cycle).
+        for alert in alerts:
+            if not isinstance(alert, dict) or not alert.get("symbol"):
+                continue
+            try:
+                adx_value = float(alert.get("adx15")) if alert.get("adx15") is not None else None
+            except (TypeError, ValueError):
+                adx_value = None
+            if adx_value is not None and math.isfinite(adx_value):
+                if not hasattr(self, "_adx15_hints") or self._adx15_hints is None:
+                    self._adx15_hints = {}
+                self._adx15_hints[str(alert["symbol"])] = adx_value
         actions.extend(self._manage_scaled_exits(current, price_hints=price_hints))
         # Start any deferred post-exit cooldown whose trade is now verified
         # flat at IBKR (e.g. a flatten that filled between cycles).
@@ -1689,6 +1809,18 @@ class PaperTrader:
             "ema_slope_atr_multiplier": getattr(
                 self, "_ema_slope_multiplier", float(EMA_SLOPE_ATR_MULTIPLIER)
             ),
+            "ema_slope_filter_enabled": bool(
+                getattr(self, "_enable_ema_slope_filter", ENABLE_EMA_SLOPE_FILTER)
+            ),
+            "dynamic_tp2_enabled": bool(
+                getattr(self, "_enable_dynamic_tp2", ENABLE_DYNAMIC_TP2)
+            ),
+            "adx15_max_threshold": float(
+                getattr(self, "_adx15_max_threshold", float(ADX15_MAX_THRESHOLD))
+            ),
+            "session_windows": [
+                [start, end] for start, end in getattr(self, "_session_windows", [])
+            ],
         }
 
     def _active_positions_snapshot(self, live_positions: list[dict] | None = None) -> dict:
@@ -1757,7 +1889,7 @@ class PaperTrader:
                     "stage": stage,
                     "tp1": round(float(state.get("tp1_price") or 0), 2) or None,
                     "tp2": round(float(state.get("tp2_price") or 0), 2) or None,
-                    "tp2_label": state.get("tp2_label") or TP2_LABEL,
+                    "tp2_label": state.get("tp2_label") or self._tp2_label(),
                     "ema50": state.get("ema50"),
                     "stop_price": round(float(stop_price or 0), 2) or None,
                 }
@@ -1782,7 +1914,7 @@ class PaperTrader:
             if prices is not None:
                 _limit, tp1, tp2, stop = prices
             synth_ema50 = self._live_ema50(symbol)
-            if synth_ema50 and entry > 0:
+            if synth_ema50 and entry > 0 and self._dynamic_tp2_enabled():
                 dynamic_tp2 = dynamic_tp2_price(
                     "BUY" if qty > 0 else "SELL",
                     entry,
@@ -1802,7 +1934,7 @@ class PaperTrader:
                 "stage": "INITIAL",
                 "tp1": tp1,
                 "tp2": tp2,
-                "tp2_label": TP2_LABEL,
+                "tp2_label": self._tp2_label(),
                 "ema50": synth_ema50,
                 "stop_price": stop,
             }
@@ -2739,13 +2871,19 @@ class PaperTrader:
             directional_strike_state(self._trades, now=now), direction
         )
         slope_reason = None
-        if reference:
+        if reference and getattr(self, "_enable_ema_slope_filter", ENABLE_EMA_SLOPE_FILTER):
             slope_reason = trend_slope_reason(
                 direction,
                 float(reference),
                 self._live_trend5(symbol),
                 getattr(self, "_ema_slope_multiplier", float(EMA_SLOPE_ATR_MULTIPLIER)),
             )
+        session_windows = list(getattr(self, "_session_windows", []) or [])
+        session_reason = session_window_reason(now, session_windows) if session_windows else None
+        adx_reason = adx_regime_reason(
+            self._live_adx15(symbol, alert),
+            getattr(self, "_adx15_max_threshold", float(ADX15_MAX_THRESHOLD)),
+        )
         allowed, reason = guardrail_decision(
             symbol=symbol,
             side=side,
@@ -2764,13 +2902,19 @@ class PaperTrader:
             score=score,
             max_concurrent_positions=self._max_concurrent,
             concurrent_positions=self._concurrent_open_count(),
-            rth_open=in_entry_window(now, self._rth_start or None, self._rth_end or None),
+            rth_open=(
+                True
+                if session_windows
+                else in_entry_window(now, self._rth_start or None, self._rth_end or None)
+            ),
             exit_cooldown_active=exit_remaining > 0,
             exit_cooldown_kind=self.cooldown_kind(symbol),
             flat_block_reason=flat_block,
             open_blackout_reason=blackout_reason,
             strike_lockout_reason=strike_reason,
             ema_slope_reason=slope_reason,
+            session_window_reason=session_reason,
+            adx_regime_reason=adx_reason,
         )
         if not allowed and exit_remaining > 0 and reason.startswith("cooldown active after"):
             reason = f"cooldown active after {self.cooldown_kind(symbol) or 'exit'} ({exit_remaining / 60:.1f} min left)"
@@ -2871,7 +3015,7 @@ class PaperTrader:
         # per-cycle reconciliation re-anchors deferred (unfilled-entry)
         # exits the same way once the position appears.
         tp2_ema50 = self._live_ema50(symbol)
-        if entry_filled and len(prices) == 4 and tp2_qty and tp2_ema50:
+        if entry_filled and len(prices) == 4 and tp2_qty and tp2_ema50 and self._dynamic_tp2_enabled():
             dynamic_tp2 = dynamic_tp2_price(
                 side,
                 float(fill_price),
@@ -2919,7 +3063,7 @@ class PaperTrader:
             exchange, side, symbol, contract_label(contract), quantity, fill_price, limit, tp1, tp2, stop,
             parent_trade.orderStatus.status, tp1_qty, tp2_qty, runner_qty,
             "armed" if entry_filled else "deferred-until-fill",
-            TP2_LABEL if tp2_ema50 else "static-fallback",
+            (TP2_LABEL if tp2_ema50 and self._dynamic_tp2_enabled() else "static"),
             tp2_ema50,
         )
         # Any dead protective exit right after a fill flattens the symbol.
@@ -2938,7 +3082,7 @@ class PaperTrader:
             "entry_time": self._as_wall(now).isoformat(),
             "tp1_price": float(tp1),
             "tp2_price": float(tp2),
-            "tp2_label": TP2_LABEL,
+            "tp2_label": self._tp2_label(),
             "ema50": float(tp2_ema50) if tp2_ema50 else None,
             "tp2_ema50": float(tp2_ema50) if tp2_ema50 else None,
             "stop_pct": float(getattr(self, "_stop_pct", 0.12) or 0.12),
@@ -2960,8 +3104,8 @@ class PaperTrader:
             "trailing_trade": None,
             "trailing_order": None,
             "trailing_qty": 0,
-            "trail_pct": float(getattr(self, "_trail_pct", DEFAULT_TRAIL_PCT) or DEFAULT_TRAIL_PCT),
-            "trail_pct_effective": float(getattr(self, "_trail_pct", DEFAULT_TRAIL_PCT) or DEFAULT_TRAIL_PCT),
+            "trail_pct": self._trail_pct_for(),
+            "trail_pct_effective": self._trail_pct_for(),
             "runner_trail_tightened": False,
             "last_price": None,
             "tp1_done": False,
@@ -3177,6 +3321,49 @@ class PaperTrader:
             return None
         return metrics
 
+    def _dynamic_tp2_enabled(self) -> bool:
+        """True when TP2 tracks the 1m 50-EMA (off holds the static target)."""
+        return bool(getattr(self, "_enable_dynamic_tp2", ENABLE_DYNAMIC_TP2))
+
+    def _tp2_label(self) -> str:
+        return TP2_LABEL if self._dynamic_tp2_enabled() else "TP2 (FIXED)"
+
+    def _trail_pct_for(self, state: dict | None = None) -> float:
+        """Resolved runner trail percent; an explicit 0.0 means disabled."""
+        if state is not None and state.get("trail_pct") is not None:
+            try:
+                return float(state["trail_pct"])
+            except (TypeError, ValueError):
+                pass
+        value = getattr(self, "_trail_pct", None)
+        if value is None:
+            return float(DEFAULT_TRAIL_PCT)
+        try:
+            return float(value)
+        except (TypeError, ValueError):
+            return float(DEFAULT_TRAIL_PCT)
+
+    def _live_adx15(self, symbol: str, alert: dict | None = None) -> float | None:
+        """Last completed 15m ADX(14) for ``symbol``, or None.
+
+        The alert-carried value wins, then the scanner-seeded hints;
+        anything non-finite is unavailable (the chop gate fails closed).
+        """
+        candidates = []
+        if isinstance(alert, dict):
+            candidates.append(alert.get("adx15"))
+        candidates.append((getattr(self, "_adx15_hints", None) or {}).get(symbol))
+        for raw in candidates:
+            if raw is None:
+                continue
+            try:
+                value = float(raw)
+            except (TypeError, ValueError):
+                continue
+            if math.isfinite(value):
+                return value
+        return None
+
     def _live_trend5(self, symbol: str) -> dict | None:
         """Completed-bar 5m EMA20/slope/ATR14 for ``symbol``, or None.
 
@@ -3352,7 +3539,7 @@ class PaperTrader:
             "entry_time": (journal or {}).get("entry_time"),
             "tp1_price": float(tp1 or 0),
             "tp2_price": float(tp2 or 0),
-            "tp2_label": TP2_LABEL,
+            "tp2_label": self._tp2_label(),
             "ema50": None,
             "tp2_ema50": None,
             "stop_pct": float(getattr(self, "_stop_pct", 0.12) or 0.12),
@@ -3374,8 +3561,8 @@ class PaperTrader:
             "trailing_trade": None,
             "trailing_order": None,
             "trailing_qty": 0,
-            "trail_pct": float(getattr(self, "_trail_pct", DEFAULT_TRAIL_PCT) or DEFAULT_TRAIL_PCT),
-            "trail_pct_effective": float(getattr(self, "_trail_pct", DEFAULT_TRAIL_PCT) or DEFAULT_TRAIL_PCT),
+            "trail_pct": self._trail_pct_for(),
+            "trail_pct_effective": self._trail_pct_for(),
             "runner_trail_tightened": False,
             "last_price": None,
             "tp1_done": tp1_done,
@@ -3432,7 +3619,7 @@ class PaperTrader:
             return []
         entry = float(state.get("entry_price") or 0)
         base_pct = float(
-            state.get("trail_pct") or getattr(self, "_trail_pct", DEFAULT_TRAIL_PCT) or DEFAULT_TRAIL_PCT
+            self._trail_pct_for(state)
         )
         effective = effective_runner_trail_pct(entry, float(price), str(state.get("side") or ""), base_pct)
         if effective >= base_pct:
@@ -3620,7 +3807,12 @@ class PaperTrader:
         # when the target moved by at least one tick. With no EMA
         # available the static target stands and the legacy missed-TP2
         # handling below applies unchanged.
-        if not tp2_done and tp2_qty > 0 and not state.get("trailing_active"):
+        if (
+            not tp2_done
+            and tp2_qty > 0
+            and not state.get("trailing_active")
+            and self._dynamic_tp2_enabled()
+        ):
             entry_for_tp2 = float(state.get("entry_price") or 0)
             tick_for_tp2 = float(
                 state.get("tick") or FUTURE_TICK.get(SYMBOLS.get(symbol, ""), 0.01)
@@ -4078,7 +4270,7 @@ class PaperTrader:
                     actions.extend(self._maybe_tighten_runner(symbol, state, float(hint)))
                     trail = trailing_amount(
                         state["entry_price"],
-                        float(state.get("trail_pct_effective") or state.get("trail_pct") or getattr(self, "_trail_pct", DEFAULT_TRAIL_PCT) or DEFAULT_TRAIL_PCT),
+                        float(state.get("trail_pct_effective") or self._trail_pct_for(state)),
                         state["tick"],
                     )
                     state["current_trailing_stop"] = next_trailing_stop(
@@ -4119,8 +4311,17 @@ class PaperTrader:
         tick = float(state["tick"])
         be = breakeven_price(entry, tick)
         base_trail_pct = float(
-            state.get("trail_pct") or getattr(self, "_trail_pct", DEFAULT_TRAIL_PCT) or DEFAULT_TRAIL_PCT
+            self._trail_pct_for(state)
         )
+        if base_trail_pct <= 0:
+            # TRAIL_PCT=0 disables the runner trail: resize the fixed
+            # stop to the runner and leave it there (never cancel it
+            # for a zero-distance trail).
+            self._resize_fixed_stop(symbol, state, remaining)
+            return [
+                f"TP1+TP2 filled {symbol}: trail disabled (TRAIL_PCT=0), "
+                f"fixed stop held x{remaining}"
+            ]
         # If the runner is already past +0.40% when the trail arms (e.g.
         # TP2 was market-closed after blowing through it), arm directly
         # at the tightened 0.06% distance.
