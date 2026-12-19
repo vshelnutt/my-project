@@ -237,9 +237,19 @@ or `--fetch-ibkr` is passed, so a down gateway can never hang a run.
 ```
 
 - `--fetch-ibkr` pulls `--days` calendar days of `useRTH=False` 1m bars on
-  read-only client 99 (7-day chunks, one front contract per root) into
-  gitignored `backtest_bars_cache.json` (~17 MB for 60 days). The full Globex
-  session matters: indicators warm up overnight like the live bot.
+  read-only client 99 (7-day chunks) into gitignored
+  `backtest_bars_cache.json` (~17 MB for 60 days; 67 MB for the 365-day
+  pull). Long fetches splice quarterly H/M/U/Z front-month windows
+  (rolling 7 days before the third-Friday expiry, 17:00 CT) and save
+  the cache atomically after every chunk with per-chunk
+  `fetch_progress`, so a rerun resumes instead of losing bars. IBKR
+  purges expired contract definitions (Error 200), so purged front
+  months substitute the earliest still-defined contract (recorded as
+  `fetched_local_symbol` per segment; pre-Sep-2026 segments fetched
+  via Z6, Dec–Mar Z6 data is sparse/thin, M2KZ6 starts 2026-03-23).
+  The full Globex session matters: indicators warm up overnight like
+  the live bot. `--validate-promoted` runs the pinned promoted config
+  with Full/IS/OOS + monthly/quarterly buckets (below).
 - `--synthetic-days N` (default `--days`) pads a short cache with deterministic
   offline sessions on weekdays before the earliest cached bar; `--synthetic-days 0`
   replays real cached prints only. Synthetic PnL is **not** live evidence.
@@ -363,6 +373,14 @@ concurrency toggle offers 1 Global / per-index caps.
   Backtester diagnostics (sweep/validate/regime/combo/exits) and the
   `trader.py` `_subscribe_pnl(now)` fix ride the same merge. See the
   2026-12-19 archive entries for sweep numbers and promotion details.
+- 365-day spliced validation (2026-12-19, `--validate-promoted`, 241
+  sessions 2025-12-19..2026-12-18, tests 336 passed): Full +$2,040/143
+  PF 1.11 MaxDD −$6,186 worst day −$736; IS (120 sess) −$1,170/21 PF 0.71
+  vs OOS (121) +$3,210/122 PF 1.23. Monthly: May −$852, Jun −$14, Jul
+  −$431, Aug −$1,046, Sep −$2,881, Oct +$952, Nov +$4,256, Dec +$2,056 —
+  all profit is Q4 (Q3 −$4,358/62 PF 0.55); no trades before May (sparse
+  substitute-contract data Dec–Apr). Verdict: forward paper evidence
+  remains the judge; do not retune live values from this either.
 - Full dated history (2026-12-14..19: front-month pin, scaled exits, EOD,
   flat-lock, standalone-exit root cause, watchdog, trend protection, basket
   ranking, backtester builds/runs): [docs/AGENTS_ARCHIVE.md](docs/AGENTS_ARCHIVE.md).

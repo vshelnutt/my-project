@@ -50,6 +50,11 @@ basket ranking, so a filtered setup never consumes the per-direction
 slot. ``--sweep-regime-combo`` re-runs the standalone ADX<20 and
 Morning+Afternoon winners plus their pairings at ADX<20/25/30, each with
 and without the 2-strike lockout + same-side-cap-1 safety guards.
+``--validate-promoted`` replays the pinned promoted live configuration
+(Symmetric 30/70, 0.30% SL/TP, trail off, Morning+Afternoon windows,
+ADX15 < 25, 2-strike + same-side cap 1, slope filter off, static TP2)
+over the cached history with Full / IS / OOS, monthly, and quarterly
+breakdowns; it never writes ``settings.json``.
 
 Data stays on disk. ``auto`` reads ``backtest_bars_cache.json`` (real
 24-hour Globex + RTH 1m bars, ``useRTH=False``) when present, else
@@ -148,6 +153,17 @@ IBKR_BAR_SIZE = "1 min"
 # so a long fetch tiles 7-day chunks anchored 7 calendar days apart and
 # merges by bar time; overlaps deduplicate, gaps cannot form.
 IBKR_CHUNK_DAYS = 7
+# Quarterly splicing for long fetches: CME equity-index futures list
+# Mar/Jun/Sep/Dec (H/M/U/Z) expiring on the third Friday. A long
+# single-contract fetch would stitch stale calendar spreads into the
+# series, so the spliced fetcher walks one explicit quarterly contract
+# per front-month window and switches IBKR_ROLLOVER_DAYS_BEFORE_EXPIRY
+# days before expiry (one week), at that day's 17:00 CT Globex open.
+# Bars are the raw traded prices of whichever contract was front;
+# no roll adjustment is applied.
+IBKR_ROLLOVER_DAYS_BEFORE_EXPIRY = 7
+IBKR_QUARTER_MONTHS = (3, 6, 9, 12)
+IBKR_QUARTER_CODES = {3: "H", 6: "M", 9: "U", 12: "Z"}
 
 # Replay clock: decisions from the blackout open through the last RTH minute
 # we still manage exits on. Entries themselves still have to pass the live
@@ -3538,6 +3554,329 @@ def format_exit_structures(
     return "\n".join(lines)
 
 
+# --- Promoted-configuration validation (--validate-promoted). ---
+# The pinned live paper configuration promoted 2026-12-19. Validation
+# always replays exactly these values (in-memory copy only) so a drifted
+# settings.json cannot silently change what was measured; any drift is
+# reported and the file itself is never written.
+PROMOTED_OVERRIDES = {
+    "RSI_OVERSOLD": 30.0,
+    "RSI_OVERBOUGHT": 70.0,
+    "STOP_LOSS_PCT": 0.30,
+    "TAKE_PROFIT_PCT": 0.30,
+    "TRAIL_PCT": 0.0,
+    "MAX_CONCURRENT_POSITIONS": 2,
+    "MAX_CONCURRENT_SAME_SIDE": 1,
+    "MAX_SHARES_PER_TRADE": REQUIRED_ORDER_QTY,
+    "ENABLE_AUTO_TRADE": True,
+    "ADX15_MAX_THRESHOLD": 25.0,
+    "SESSION_WINDOWS": [["08:50", "11:30"], ["13:30", "14:45"]],
+    "ENABLE_EMA_SLOPE_FILTER": False,
+    "ENABLE_DYNAMIC_TP2": False,
+    "OPEN_BLACKOUT_START_CT": "08:30",
+    "OPEN_BLACKOUT_END_CT": "08:50",
+    "COOLDOWN_LOSS_MINUTES": 20,
+    "COOLDOWN_WIN_MINUTES": 5,
+    "MAX_DAILY_LOSS": 500.0,
+    "RTH_START_CT": "08:45",
+    "RTH_END_CT": "14:55",
+}
+
+
+def promoted_settings(settings: dict) -> dict:
+    """In-memory copy of ``settings`` pinned to the promoted configuration."""
+    active = coerce_settings(settings)
+    pinned = dict(active)
+    pinned.update(PROMOTED_OVERRIDES)
+    return coerce_settings(pinned)
+
+
+def promoted_guard_mode(settings: dict) -> GuardMode:
+    """GuardMode mirroring the promoted live guards.
+
+    Blackout and 2-strike lockout on, EMA-slope filter off (the live
+    ``ENABLE_EMA_SLOPE_FILTER=false``), same-side cap 1. The ADX chop
+    gate and Morning+Afternoon windows are regime arguments to
+    ``simulate`` (pre-basket in the backtester), matching how the
+    promoted candidate was selected in the regime sweeps.
+    """
+    active = coerce_settings(settings)
+    return GuardMode(
+        "Promoted (live)",
+        blackout=True,
+        strike_lockout=True,
+        ema_slope=False,
+        max_same_side=1,
+        blackout_start=str(active.get("OPEN_BLACKOUT_START_CT") or "08:30"),
+        blackout_end=str(active.get("OPEN_BLACKOUT_END_CT") or "08:50"),
+        slope_multiplier=float(active["EMA_SLOPE_ATR_MULTIPLIER"]),
+    )
+
+
+def _trade_closed_day(trade: dict) -> date | None:
+    raw = trade.get("closed_at") if isinstance(trade, dict) else None
+    if not raw:
+        return None
+    try:
+        closed = datetime.fromisoformat(str(raw))
+    except ValueError:
+        return None
+    return closed.astimezone(CT).date() if closed.tzinfo else closed.date()
+
+
+def _trade_bucket_stats(trades: list) -> dict:
+    """Net/PF/win-rate plus closed-trade-equity drawdown and worst day."""
+    rows = [trade for trade in (trades or []) if isinstance(trade, dict)]
+    net = sum(float(trade.get("pnl") or 0.0) for trade in rows)
+    wins = sum(1 for trade in rows if float(trade.get("pnl") or 0.0) > 0)
+    gross_win = sum(float(trade["pnl"]) for trade in rows if float(trade.get("pnl") or 0) > 0)
+    gross_loss = sum(float(trade["pnl"]) for trade in rows if float(trade.get("pnl") or 0) < 0)
+    if gross_loss < 0:
+        profit_factor = gross_win / abs(gross_loss)
+    elif gross_win > 0:
+        profit_factor = math.inf
+    else:
+        profit_factor = 0.0
+    equity = peak = max_dd = 0.0
+    ordered = sorted(rows, key=lambda trade: str(trade.get("closed_at") or ""))
+    for trade in ordered:
+        equity += float(trade.get("pnl") or 0.0)
+        peak = max(peak, equity)
+        max_dd = max(max_dd, peak - equity)
+    daily = _daily_pnl_by_day(rows)
+    return {
+        "trades": len(rows),
+        "win_rate": (wins / len(rows)) if rows else 0.0,
+        "net_pnl": net,
+        "profit_factor": profit_factor,
+        "max_drawdown": max_dd,
+        "worst_day": float(min(0.0, min(daily.values()))) if daily else 0.0,
+    }
+
+
+def _promoted_bucket_key(day: date, kind: str) -> str:
+    if kind == "quarter":
+        return f"{day.year:04d}-Q{(day.month - 1) // 3 + 1}"
+    return f"{day.year:04d}-{day.month:02d}"
+
+
+def run_promoted_validation(
+    steps: list[Step],
+    settings: dict,
+    *,
+    commission: float = DEFAULT_COMMISSION_PER_CONTRACT,
+    slippage_ticks: int = DEFAULT_SLIPPAGE_TICKS,
+) -> tuple[RunResult, dict]:
+    """Replay the promoted configuration once; slice its trades for reporting.
+
+    One continuous simulation (latch, cooldowns, and lockouts carry
+    across the IS/OOS boundary exactly as live), then the closed
+    trades are sliced by Chicago close date: chronological half-split
+    IS/OOS plus monthly and quarterly buckets. Full-period Max DD and
+    worst-day loss come from the simulation cashflows (entry fees
+    included); bucket drawdowns use the closed-trade equity curve.
+    """
+    live = coerce_settings(settings)
+    active = promoted_settings(settings)
+    mode = promoted_guard_mode(active)
+    result = simulate(
+        steps,
+        active,
+        mode,
+        commission=commission,
+        slippage_ticks=slippage_ticks,
+        stop_pct=0.30,
+        target_pct=0.30,
+        trail_pct=0.0,
+        dynamic_tp2=False,
+        min_ema9_stretch_pct=0.0,
+        adx_max=25.0,
+        entry_windows=REGIME_MORNING_AFTERNOON_WINDOWS,
+    )
+    result.label = "Promoted (live)"
+    sessions = sorted({step.time.astimezone(CT).date() for step in steps or []})
+    half = len(sessions) // 2
+    is_sessions = sessions[:half]
+    oos_sessions = sessions[half:]
+    is_set = set(is_sessions)
+    is_trades = [
+        trade for trade in result.trades if (_trade_closed_day(trade) in is_set)
+    ]
+    oos_trades = [
+        trade for trade in result.trades if (_trade_closed_day(trade) not in is_set)
+    ]
+
+    def _buckets(kind: str) -> list[tuple[str, dict]]:
+        grouped: dict[str, list] = {}
+        for trade in result.trades:
+            day = _trade_closed_day(trade)
+            if day is None:
+                continue
+            grouped.setdefault(_promoted_bucket_key(day, kind), []).append(trade)
+        return [(key, _trade_bucket_stats(grouped[key])) for key in sorted(grouped)]
+
+    differ = sorted(
+        key
+        for key, value in PROMOTED_OVERRIDES.items()
+        if live.get(key) != coerce_settings(active).get(key)
+    )
+    info = {
+        "sessions": sessions,
+        "is_sessions": is_sessions,
+        "oos_sessions": oos_sessions,
+        "boundary": oos_sessions[0] if oos_sessions else None,
+        "full": _trade_bucket_stats(result.trades),
+        "is": _trade_bucket_stats(is_trades),
+        "oos": _trade_bucket_stats(oos_trades),
+        "monthly": _buckets("month"),
+        "quarterly": _buckets("quarter"),
+        "max_drawdown_cashflow": float(result.max_drawdown),
+        "worst_day_loss_cashflow": float(result.worst_day_loss),
+        "consec_losing_days": _max_consecutive_losing_days(result.trades, sessions),
+        "blocks": dict(result.blocks),
+        "live_settings_differ": differ,
+    }
+    return result, info
+
+
+def _promoted_period_label(key: str, info: dict | None) -> str:
+    info = info or {}
+    if key == "IS":
+        dates = info.get("is_sessions") or []
+        suffix = f"{dates[0].isoformat()}..{dates[-1].isoformat()} ({len(dates)})" if dates else "none"
+        return f"IS {suffix}"
+    if key == "OOS":
+        dates = info.get("oos_sessions") or []
+        suffix = f"{dates[0].isoformat()}..{dates[-1].isoformat()} ({len(dates)})" if dates else "none"
+        return f"OOS {suffix}"
+    dates = info.get("sessions") or []
+    return f"Full ({len(dates)})" if dates else "Full"
+
+
+def format_promoted_validation(
+    result: RunResult,
+    info: dict | None = None,
+    meta: dict | None = None,
+) -> str:
+    """Promoted-configuration validation report (Full/IS/OOS + monthly/quarterly)."""
+    info = info or {}
+    lines = [
+        "Promoted configuration validation (offline)  |  live settings.json untouched",
+        "",
+    ]
+    if meta:
+        lines.append(f"Source: {meta.get('source', 'n/a')}")
+        if meta.get("bars_cache"):
+            lines.append(f"Bars cache: {meta['bars_cache']} (24h Globex + RTH, useRTH=False)")
+        lines.append(
+            f"Sessions: {meta.get('sessions', 'n/a')}    "
+            "Bars: " + ", ".join(f"{s} {meta.get('bars', {}).get(s, 0)}" for s in TRADE_SYMBOLS)
+        )
+        lines.append(
+            f"Commission: ${meta.get('commission', DEFAULT_COMMISSION_PER_CONTRACT):.2f}/contract/side"
+            f"    Slippage: {meta.get('slippage_ticks', DEFAULT_SLIPPAGE_TICKS)} tick adverse"
+        )
+        spliced = meta.get("spliced_contracts") or {}
+        if spliced:
+            for root in ("MES", "MNQ", "M2K"):
+                rows = spliced.get(root) or []
+                if rows:
+                    parts = []
+                    for row in rows:
+                        front = str(row.get("local_symbol") or "")
+                        fetched = str(row.get("fetched_local_symbol") or front)
+                        parts.append(
+                            f"{fetched} (front {front})" if fetched != front else fetched
+                        )
+                    lines.append(f"Spliced {root}: " + ", ".join(parts))
+        before = str(meta.get("settings_sha256_before") or "")
+        after = str(meta.get("settings_sha256_after") or "")
+        if before or after:
+            lines.append(
+                f"settings.json sha256 before={before[:12] or 'n/a'} "
+                f"after={after[:12] or 'n/a'} identical={before == after and bool(before)}"
+            )
+    lines.append(
+        "Pinned promoted config: Symmetric RSI 30/70, SL 0.30%, TP1 1 @ +0.15%, "
+        "TP2 1 @ +0.30% (static), 1 runner, trail 0%, Morning+Afternoon entry windows "
+        "08:50-11:30 & 13:30-14:45 CT, 15m ADX(14) < 25, 2-strike lockout on, "
+        "MAX_CONCURRENT_SAME_SIDE=1, EMA-slope filter off, blackout 08:30-08:50 CT. "
+        "All distances anchor off the actual fill."
+    )
+    differ = info.get("live_settings_differ") or []
+    if differ:
+        lines.append(
+            "Live settings.json differed from the pinned promoted values on: "
+            + ", ".join(differ)
+            + " (validation used the pinned values; the file was not changed)."
+        )
+    boundary = info.get("boundary")
+    if boundary:
+        lines.append(
+            f"Walk-forward boundary {boundary.isoformat()}: "
+            f"{_promoted_period_label('IS', info)} vs {_promoted_period_label('OOS', info)}. "
+            "One continuous simulation; IS/OOS and calendar buckets slice its closed trades."
+        )
+
+    def _cells(stats: dict, max_dd: float) -> tuple[str, str, str, str, str, str]:
+        pf = "n/a" if stats["trades"] == 0 else _fmt_ratio(float(stats["profit_factor"]))
+        return (
+            str(stats["trades"]),
+            f"{float(stats['win_rate']) * 100:.1f}",
+            _fmt_money(float(stats["net_pnl"])),
+            pf,
+            _fmt_money(-float(max_dd)),
+            _fmt_money(float(stats["worst_day"])),
+        )
+
+    headers = ("Period", "Trades", "Win%", "Net PnL", "PF", "Max DD", "Worst Day")
+    body = []
+    for key, label in (("full", "Full"), ("is", "IS"), ("oos", "OOS")):
+        stats = info.get(key) or {}
+        if not stats:
+            continue
+        max_dd = (
+            float(info.get("max_drawdown_cashflow") or 0.0)
+            if key == "full"
+            else float(stats.get("max_drawdown") or 0.0)
+        )
+        body.append((_promoted_period_label(label, info),) + _cells(stats, max_dd))
+    lines.extend(_validation_table(headers, body))
+    lines.append(
+        f"Full-period cashflow Max DD {_fmt_money(-float(info.get('max_drawdown_cashflow') or 0.0))}; "
+        f"cashflow worst single-day loss {_fmt_money(float(info.get('worst_day_loss_cashflow') or 0.0))}; "
+        f"longest consecutive losing-session run {int(info.get('consec_losing_days') or 0)}."
+    )
+    for title, bucket_key in (("Monthly breakdown", "monthly"), ("Quarterly breakdown", "quarterly")):
+        buckets = info.get(bucket_key) or []
+        lines.append("")
+        lines.append(title + " (by Chicago close date):")
+        if not buckets:
+            lines.append("  no closed trades")
+            continue
+        bucket_headers = (title.split()[0], "Trades", "Win%", "Net PnL", "PF", "Max DD", "Worst Day")
+        bucket_body = [
+            (label,) + _cells(stats, float(stats.get("max_drawdown") or 0.0))
+            for label, stats in buckets
+        ]
+        lines.extend(_validation_table(bucket_headers, bucket_body))
+    blocks = info.get("blocks") or result.blocks or {}
+    if blocks:
+        lines.append("")
+        lines.append(
+            "Entry blocks: "
+            + ", ".join(f"{token}={int(blocks.get(token) or 0)}" for token in blocks)
+        )
+    lines.append(
+        "Notes: backtester regime tokens SKIP_ADX_CHOP / SKIP_RTH_WINDOW correspond to live "
+        "SKIP_ADX_REGIME / SKIP_SESSION_WINDOW; the backtest gate runs pre-basket while the live "
+        "gate runs after basket selection, so counts differ slightly from live logs. Spliced bars "
+        "are raw per-contract traded prices with no roll adjustment. Treat buckets under ~10 "
+        "trades as noise."
+    )
+    return "\n".join(lines)
+
+
 def _usable(grouped: dict) -> bool:
     return sum(len(rows or []) for rows in grouped.values()) >= 50
 
@@ -3735,13 +4074,17 @@ def _save_backtest_cache(
     grouped: dict,
     path: Path | None = None,
     contracts: dict | None = None,
+    extra_meta: dict | None = None,
 ) -> Path:
     """Persist fetched 24h bars to ``backtest_bars_cache.json``.
 
     Rows use the compact ``t/o/h/l/c`` shape ``eod_chart.normalize_bars``
     already reads, keyed by display symbol (SPY/QQQ/IWM), with the exact
     ``useRTH=False`` / bar size / contract labels recorded alongside so a
-    later offline run can prove what it replayed.
+    later offline run can prove what it replayed. ``extra_meta`` merges
+    at the top level (spliced contract detail, fetch progress) for the
+    incremental long-fetch saves. The write is atomic (temp sibling +
+    rename) so a kill mid-save can never corrupt the last good cache.
     """
     import json
 
@@ -3769,7 +4112,11 @@ def _save_backtest_cache(
         "contracts": dict(contracts or {}),
         "bars": bars,
     }
-    target.write_text(json.dumps(payload), encoding="utf-8")
+    if extra_meta:
+        payload.update(extra_meta)
+    tmp = target.parent / (target.name + ".tmp")
+    tmp.write_text(json.dumps(payload), encoding="utf-8")
+    tmp.replace(target)
     return target
 
 
@@ -3807,6 +4154,33 @@ def _load_backtest_cache(path: Path | None = None) -> dict[str, list]:
     for rows in grouped.values():
         rows.sort(key=lambda row: row["time"])
     return grouped
+
+
+def _load_cache_meta(path: Path | None = None) -> dict:
+    """Top-level metadata of ``backtest_bars_cache.json`` ({} if absent).
+
+    Carries the spliced-contract detail and per-chunk fetch progress
+    the incremental fetcher writes, so a resumed run can skip chunks
+    that already landed on disk.
+    """
+    import json
+
+    target = Path(path) if path is not None else BACKTEST_BARS_CACHE_PATH
+    if not target.exists():
+        return {}
+    try:
+        raw = json.loads(target.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return {}
+    return raw if isinstance(raw, dict) else {}
+
+
+def _load_cache_progress(path: Path | None = None) -> set[str]:
+    """Completed chunk keys recorded by an incremental fetch (may be empty)."""
+    progress = _load_cache_meta(path).get("fetch_progress")
+    if not isinstance(progress, list):
+        return set()
+    return {str(key) for key in progress}
 
 
 def flatten_ohlc_download(frame: pd.DataFrame) -> pd.DataFrame:
@@ -3878,19 +4252,28 @@ def _load_yfinance(days: int) -> dict[str, list]:
     return _load_yfinance_network(days)
 
 
-def _ibkr_chunk_anchors(days: int, now=None, chunk_days: int = IBKR_CHUNK_DAYS) -> list[datetime]:
-    """End-of-chunk instants tiling the fetch window ``days`` calendar days back.
+def _ibkr_fetch_window(days: int, now=None) -> tuple[datetime, datetime]:
+    """Fetch (start, end) for a ``days``-back pull; start is 17:00 CT.
 
     The window starts one extra day early at 17:00 CT (the Globex evening
     open) so the earliest replay session still opens with a full overnight
-    warmup. Anchors step ``chunk_days`` apart with ``now`` as the final
-    anchor; each "7 D" request reaches back past the previous anchor, so
-    the merged series has no gaps.
+    warmup.
     """
     end = now if now is not None else datetime.now(CT)
     if end.tzinfo is None:
         end = end.replace(tzinfo=CT)
     start = (end - timedelta(days=int(days) + 1)).replace(hour=17, minute=0, second=0, microsecond=0)
+    return start, end
+
+
+def _ibkr_chunk_anchors(days: int, now=None, chunk_days: int = IBKR_CHUNK_DAYS) -> list[datetime]:
+    """End-of-chunk instants tiling the fetch window ``days`` calendar days back.
+
+    Anchors step ``chunk_days`` apart with ``now`` as the final anchor;
+    each "7 D" request reaches back past the previous anchor, so the
+    merged series has no gaps.
+    """
+    start, end = _ibkr_fetch_window(days, now=now)
     anchors: list[datetime] = []
     cursor = start + timedelta(days=int(chunk_days))
     while cursor < end:
@@ -3898,6 +4281,110 @@ def _ibkr_chunk_anchors(days: int, now=None, chunk_days: int = IBKR_CHUNK_DAYS) 
         cursor += timedelta(days=int(chunk_days))
     anchors.append(end)
     return anchors
+
+
+def quarterly_third_friday(year: int, month: int) -> date:
+    """Third Friday of the month: CME quarterly equity-index expiry day."""
+    first = date(int(year), int(month), 1)
+    offset = (4 - first.weekday()) % 7  # days until the first Friday
+    return date(int(year), int(month), 1 + offset + 14)
+
+
+def contract_roll_instant(
+    year: int, month: int, rollover_days: int = IBKR_ROLLOVER_DAYS_BEFORE_EXPIRY
+) -> datetime:
+    """Splice instant for one quarterly contract: expiry minus the rollover
+    buffer, at that day's 17:00 CT Globex open."""
+    roll_date = quarterly_third_friday(year, month) - timedelta(days=int(rollover_days))
+    return datetime(roll_date.year, roll_date.month, roll_date.day, 17, 0, tzinfo=CT)
+
+
+def _quarter_local_symbol(root: str, year: int, month: int) -> str:
+    """Local symbol for a quarterly contract, e.g. MES + Dec 2026 -> MESZ6."""
+    return f"{root}{IBKR_QUARTER_CODES[int(month)]}{int(year) % 10}"
+
+
+def quarterly_front_windows(
+    start: datetime,
+    end: datetime,
+    rollover_days: int = IBKR_ROLLOVER_DAYS_BEFORE_EXPIRY,
+) -> list[dict]:
+    """Front-month windows tiling ``[start, end]`` by quarterly contract.
+
+    Contract C is front from the previous quarter's roll instant until
+    its own roll instant (expiry minus ``rollover_days`` at 17:00 CT),
+    clipped to the fetch window. Quarters are Mar/Jun/Sep/Dec (H/M/U/Z).
+    Each window records year/month, ``YYYYMM`` contract month, expiry
+    date, roll instant, local-symbol suffix, and the clipped segment.
+    """
+    if start.tzinfo is None:
+        start = start.replace(tzinfo=CT)
+    if end.tzinfo is None:
+        end = end.replace(tzinfo=CT)
+    quarters: list[tuple[int, int]] = []
+    for year in range(start.year - 1, end.year + 2):
+        for month in IBKR_QUARTER_MONTHS:
+            quarters.append((year, month))
+    quarters.sort()
+    windows: list[dict] = []
+    for index, (year, month) in enumerate(quarters):
+        seg_end = contract_roll_instant(year, month, rollover_days)
+        if index == 0:
+            seg_start = datetime(year, month, 1, tzinfo=CT) - timedelta(days=120)
+        else:
+            prev_year, prev_month = quarters[index - 1]
+            seg_start = contract_roll_instant(prev_year, prev_month, rollover_days)
+        clipped_start = max(start, seg_start)
+        clipped_end = min(end, seg_end)
+        if clipped_start >= clipped_end:
+            continue
+        windows.append(
+            {
+                "year": year,
+                "month": month,
+                "contract_month": f"{year:04d}{month:02d}",
+                "month_code": IBKR_QUARTER_CODES[month],
+                "expiry": quarterly_third_friday(year, month),
+                "roll_instant": seg_end,
+                "seg_start": clipped_start,
+                "seg_end": clipped_end,
+            }
+        )
+    windows.sort(key=lambda window: window["seg_start"])
+    return windows
+
+
+def ibkr_segment_chunks(
+    seg_start: datetime, seg_end: datetime, chunk_days: int = IBKR_CHUNK_DAYS
+) -> list[tuple[datetime, datetime]]:
+    """Chronological (chunk_start, chunk_end) tiles covering one segment.
+
+    Tiles backwards from ``seg_end`` in ``chunk_days`` steps so every
+    chunk except possibly the first spans a full IBKR "7 D" request;
+    the first chunk is clipped at ``seg_start``.
+    """
+    chunks: list[tuple[datetime, datetime]] = []
+    cursor_end = seg_end
+    while cursor_end > seg_start:
+        cursor_start = max(seg_start, cursor_end - timedelta(days=int(chunk_days)))
+        chunks.append((cursor_start, cursor_end))
+        cursor_end = cursor_start
+    chunks.reverse()
+    return chunks
+
+
+def _rows_in_window(rows: list[dict], start: datetime, end: datetime) -> list[dict]:
+    """Rows whose bar time falls in ``[start, end)`` (splice clipping)."""
+    lo, hi = _as_utc(start), _as_utc(end)
+    kept: list[dict] = []
+    for row in rows or []:
+        moment = _row_value(row, "time", "t", "date", "timestamp")
+        if moment is None:
+            continue
+        stamp = _as_utc(moment)
+        if lo <= stamp < hi:
+            kept.append(row)
+    return kept
 
 
 def _ibkr_sleep(ib) -> None:
@@ -3938,18 +4425,47 @@ def _ibkr_request_rows(ib, contract, end, duration: str, timeout: float = 30) ->
     return normalize_bars(rows)
 
 
-def _fill_ibkr_gaps(ib, contract, merged: dict[str, dict], root: str) -> dict[str, dict]:
+def _gap_overlaps_rth(start, end) -> bool:
+    """True when ``[start, end]`` intersects a weekday 08:30-15:15 CT window."""
+    first = _as_utc(start).tz_convert(CT).date()
+    last = _as_utc(end).tz_convert(CT).date()
+    cursor = first
+    while cursor <= last:
+        if cursor.weekday() < 5:
+            win_start = datetime(cursor.year, cursor.month, cursor.day, 8, 30, tzinfo=CT)
+            win_end = datetime(cursor.year, cursor.month, cursor.day, 15, 15, tzinfo=CT)
+            if _as_utc(start) < _as_utc(win_end) and _as_utc(end) > _as_utc(win_start):
+                return True
+        cursor += timedelta(days=1)
+    return False
+
+
+def _fill_ibkr_gaps(
+    ib,
+    contract,
+    merged: dict[str, dict],
+    root: str,
+    seg_start: datetime | None = None,
+    seg_end: datetime | None = None,
+) -> dict[str, dict]:
     """Refetch daily windows wherever the merged series holes out.
 
     A hole is a gap over 3 hours between consecutive bars that is not
     the Friday-close to Sunday-open weekend break (the daily 16:00-17:00
     CT halt is only 1 hour and never trips this). Each hole is tiled
     with "1 D" requests anchored at successive 17:00 CT instants plus
-    the hole's end; holiday-shaped holes simply return no bars.
+    the hole's end; holiday-shaped holes simply return no bars. With
+    ``seg_start``/``seg_end`` (one spliced contract segment) only holes
+    inside the segment are considered and refetched rows are clipped
+    to it, so a neighbouring contract's bars are never overwritten with
+    this contract's prices across a roll.
     """
     if len(merged) < 2:
         return merged
     ordered = [merged[key] for key in sorted(merged)]
+    if seg_start is not None and seg_end is not None:
+        lo, hi = _as_utc(seg_start), _as_utc(seg_end)
+        ordered = [row for row in ordered if lo <= _as_utc(row["time"]) < hi]
     gaps: list[tuple] = []
     for previous, current in zip(ordered, ordered[1:]):
         start, end = previous["time"], current["time"]
@@ -3957,8 +4473,14 @@ def _fill_ibkr_gaps(ib, contract, merged: dict[str, dict], root: str) -> dict[st
             continue
         if start.weekday() == 4 and end.weekday() == 6:
             continue
+        # Within one spliced segment, overnight-only holes are usually
+        # structural (a deferred substitute contract simply did not
+        # trade overnight; refetching returns the same "no data").
+        # Only gaps touching the RTH window are refilled there.
+        if seg_start is not None and not _gap_overlaps_rth(start, end):
+            continue
         gaps.append((start, end))
-    for start, end in gaps[:40]:
+    for start, end in gaps[:15 if seg_start is not None else 40]:
         print(
             f"IBKR 24h {root} filling gap {start.isoformat()} -> {end.isoformat()}",
             flush=True,
@@ -3972,10 +4494,119 @@ def _fill_ibkr_gaps(ib, contract, merged: dict[str, dict], root: str) -> dict[st
             cursor += timedelta(days=1)
         anchors.append(end)
         for anchor in anchors:
-            for row in _ibkr_request_rows(ib, contract, anchor, "1 D"):
+            rows = _ibkr_request_rows(ib, contract, anchor, "1 D", timeout=20)
+            if seg_start is not None and seg_end is not None:
+                rows = _rows_in_window(rows, seg_start, seg_end)
+            for row in rows:
                 merged[row["time"].isoformat()] = row
             _ibkr_sleep(ib)
     return merged
+
+
+def _resolve_quarterly_contract(ib, root: str, year: int, month: int):
+    """Qualify one explicit quarterly contract (e.g. MES Dec 2026).
+
+    Returns the qualified contract, or None when IBKR will not qualify
+    it. IBKR purges security definitions for expired contracts
+    (probed live 2026-12-19: M6/U6/H6/Z5 all fail qualify with Error
+    200 "No security definition has been found"), so an expired front
+    month cannot be requested at all; callers fall back to a
+    still-defined substitute (see ``_segment_contract``). A qualify
+    *exception* (transient) keeps the unqualified explicit-month
+    future, matching the live resolver's degrade-don't-drop style.
+    """
+    from ib_insync import Future
+
+    contract = Future(
+        root,
+        lastTradeDateOrContractMonth=f"{int(year):04d}{int(month):02d}",
+        exchange=CME_EXCHANGE,
+        currency="USD",
+    )
+    try:
+        qualified = ib.qualifyContracts(contract)
+    except Exception as exc:
+        print(f"IBKR 24h qualify failed for {root} {year}-{month:02d}: {exc}", flush=True)
+        return contract
+    if qualified:
+        return qualified[0]
+    print(
+        f"IBKR 24h {root} {year}-{month:02d} not defined (expired listing purged)",
+        flush=True,
+    )
+    return None
+
+
+def _defined_contracts_by_expiry(ib, root: str) -> list:
+    """Currently defined contracts for ``root``, earliest expiry first.
+
+    IBKR keeps definitions only for unexpired listings (plus, briefly,
+    one just expired). Contract-details expiries are YYYYMMDD, so plain
+    string order is chronological.
+    """
+    from ib_insync import Future
+
+    try:
+        details = ib.reqContractDetails(Future(root, exchange=CME_EXCHANGE, currency="USD"))
+    except Exception as exc:
+        print(f"IBKR 24h contract details failed for {root}: {exc}", flush=True)
+        return []
+    contracts = []
+    for item in details or []:
+        contract = getattr(item, "contract", item)
+        if contract is not None:
+            contracts.append(contract)
+    contracts.sort(
+        key=lambda contract: str(
+            getattr(contract, "lastTradeDateOrContractMonth", "") or ""
+        )
+    )
+    return contracts
+
+
+def _segment_contract(ib, root: str, window: dict, defined_cache: dict):
+    """Contract to actually fetch for one spliced front-month segment.
+
+    Prefers the exact quarterly front contract. When IBKR has purged
+    its definition (every segment older than the current quarter),
+    substitutes the earliest-expiry still-defined contract that
+    qualifies — the closest available proxy for that window, since
+    still-listed deferred contracts were trading then and IBKR retains
+    their 1m history far back. Returns ``(contract, fetched_label)``
+    or ``(None, "")``. Segment rows are clipped to the front window
+    either way, and the fetched label is recorded in the cache detail
+    so the substitution is never silent.
+    """
+    from data_fetcher import contract_label
+
+    exact = _resolve_quarterly_contract(ib, root, window["year"], window["month"])
+    if exact is not None:
+        label = contract_label(exact)
+        if "(" in label:
+            label = _quarter_local_symbol(root, window["year"], window["month"])
+        return exact, label
+    if root not in defined_cache:
+        defined_cache[root] = _defined_contracts_by_expiry(ib, root)
+    for candidate in defined_cache[root]:
+        try:
+            qualified = ib.qualifyContracts(candidate)
+        except Exception:
+            continue
+        if qualified:
+            chosen = qualified[0]
+            label = contract_label(chosen)
+            if "(" in label:
+                label = str(getattr(chosen, "localSymbol", "") or "") or _quarter_local_symbol(
+                    root, window["year"], window["month"]
+                )
+            print(
+                f"IBKR 24h {root} segment {window['contract_month']} front "
+                f"{_quarter_local_symbol(root, window['year'], window['month'])} purged; "
+                f"substituting {label}",
+                flush=True,
+            )
+            return chosen, label
+    return None, ""
 
 
 def _fetch_ibkr_24h(
@@ -3985,76 +4616,283 @@ def _fetch_ibkr_24h(
     contracts: dict | None = None,
     chunk_days: int = IBKR_CHUNK_DAYS,
     now=None,
+    cache_path: Path | None = None,
+    rollover_days: int = IBKR_ROLLOVER_DAYS_BEFORE_EXPIRY,
+    resume: bool = True,
 ) -> tuple[dict[str, list], dict[str, str]]:
     """Fetch continuous 24-hour 1m bars for MES/MNQ/M2K from IBKR.
 
     One read-only connection on ``client_id`` (99 by default, the same
     dedicated client the EOD downloads use, so it never collides with
-    the live scanner on clientIds 1/11), one front contract per root for
-    the whole window via the shared ``resolve_front_contract``, and
-    ``reqHistoricalData`` with ``useRTH=False`` so overnight Globex ETH
-    and RTH arrive as one continuous series — the same bars the live
-    indicators warm up on. Bars are merged by timestamp across chunks
-    and are NOT filtered to a calendar date (the EOD fetcher's per-date
-    filter would drop the previous evening's Globex session). An
-    injected ``ib`` stays connected (tests); an owned connection is
-    disconnected before returning. Returns ``(grouped, {root: label})``.
+    the live scanner on clientIds 1/11), ``reqHistoricalData`` with
+    ``useRTH=False`` so overnight Globex ETH and RTH arrive as one
+    continuous series — the same bars the live indicators warm up on.
+    Bars are merged by timestamp across chunks and are NOT filtered to
+    a calendar date (the EOD fetcher's per-date filter would drop the
+    previous evening's Globex session). An injected ``ib`` stays
+    connected (tests); an owned connection is disconnected before
+    returning. Returns ``(grouped, {root: label})``.
+
+    Default is quarterly splicing: the window is tiled into front-month
+    segments (:func:`quarterly_front_windows`, H/M/U/Z contracts rolling
+    ``rollover_days`` before the third-Friday expiry) and each segment
+    is fetched from its own explicit contract, clipped to the segment
+    so no contract's prices bleed across a roll. IBKR purges expired
+    contract definitions (Error 200), so segments whose front month is
+    no longer defined substitute the earliest-expiry still-defined
+    contract that qualifies; the fetched contract per segment is
+    recorded in the cache detail (``fetched_local_symbol``) alongside
+    the intended front month. The returned label per root joins every
+    spliced front ``localSymbol`` in window order. Passing
+    ``contracts`` pins one contract per root for the whole window (the
+    legacy single-contract path, kept for tests/callers that already
+    resolved the exact contract).
+
+    With ``cache_path`` set, progress is persisted incrementally: the
+    cache is rewritten (atomically) after every chunk and every
+    segment gap-fill, recording per-chunk keys in ``fetch_progress``
+    plus the spliced-contract detail. Pacing pauses, gateway resets,
+    or a killed process therefore never lose fetched bars, and a
+    resumed run (``resume=True``, the default) seeds from the cache
+    on disk and skips chunks already recorded. A spliced fetch that
+    fails partway returns the bars fetched so far; the pinned path
+    keeps its legacy empty-on-failure return.
     """
     from data_fetcher import contract_label, resolve_front_contract
-    from eod_chart import _bar_row, _connect_eod_ib, _disconnect_quietly, normalize_bars
+    from eod_chart import _connect_eod_ib, _disconnect_quietly, normalize_bars
 
+    target_path = Path(cache_path) if cache_path is not None else None
+    pinned = dict(contracts or {})
+    spliced = not pinned
+    start, end = _ibkr_fetch_window(days, now=now)
+    windows = quarterly_front_windows(start, end, rollover_days) if spliced else []
     grouped: dict[str, list] = {symbol: [] for symbol in TRADE_SYMBOLS}
     labels: dict[str, str] = {}
-    anchors = _ibkr_chunk_anchors(days, now=now, chunk_days=chunk_days)
+    progress: set[str] = set()
+    spliced_detail: dict[str, list] = {}
+    if target_path is not None and resume:
+        progress = _load_cache_progress(target_path)
+        seeded = _load_backtest_cache(target_path)
+        for symbol in TRADE_SYMBOLS:
+            grouped[symbol] = list(seeded.get(symbol) or [])
+    if spliced:
+        for symbol in TRADE_SYMBOLS:
+            root = SYMBOLS.get(symbol, "")
+            detail_rows: list[dict] = []
+            for window in windows:
+                detail_rows.append(
+                    {
+                        "local_symbol": _quarter_local_symbol(
+                            root, window["year"], window["month"]
+                        ),
+                        "contract_month": window["contract_month"],
+                        "expiry": window["expiry"].isoformat(),
+                        "roll_instant": window["roll_instant"].isoformat(),
+                        "seg_start": window["seg_start"].isoformat(),
+                        "seg_end": window["seg_end"].isoformat(),
+                    }
+                )
+            spliced_detail[root] = detail_rows
+            labels[root] = ",".join(row["local_symbol"] for row in detail_rows)
+
+    def _persist() -> None:
+        if target_path is None:
+            return
+        try:
+            _save_backtest_cache(
+                grouped,
+                target_path,
+                contracts=labels,
+                extra_meta={
+                    "spliced_contracts": spliced_detail,
+                    "fetch_progress": sorted(progress),
+                    "fetch_window": {
+                        "start": start.isoformat(),
+                        "end": end.isoformat(),
+                        "days": int(days),
+                        "rollover_days": int(rollover_days),
+                        "use_rth": False,
+                        "bar_size": IBKR_BAR_SIZE,
+                    },
+                },
+            )
+        except (OSError, TypeError, ValueError) as exc:
+            print(f"warning: incremental cache save failed: {exc}", flush=True)
+
+    def _fetch_chunk(ib, contract, anchor, clip=None) -> list[dict]:
+        # One weekly attempt, then straight to daily tiling: HMDS weekly
+        # queries against older dates frequently hang past the client
+        # timeout, so a 60s retry mostly waits twice for the same stall
+        # (probed live 2026-12-19 during the 365-day pull). Daily "1 D"
+        # requests answer or fail fast and tile the same window.
+        chunk = _ibkr_request_rows(ib, contract, anchor, f"{int(chunk_days)} D")
+        if not chunk:
+            cursor = anchor
+            daily: list[dict] = []
+            for _ in range(int(chunk_days)):
+                daily.extend(_ibkr_request_rows(ib, contract, cursor, "1 D", timeout=20))
+                cursor -= timedelta(days=1)
+                _ibkr_sleep(ib)
+            chunk = daily
+        rows = normalize_bars(chunk)
+        if clip is not None:
+            rows = _rows_in_window(rows, clip[0], clip[1])
+        return rows
+
     owned = ib is None
     try:
         if owned:
             ib = _connect_eod_ib(int(client_id))
-        pinned = dict(contracts or {})
-        for symbol in TRADE_SYMBOLS:
-            root = SYMBOLS.get(symbol, "")
-            contract = pinned.get(root)
-            if contract is None:
-                contract = resolve_front_contract(ib, root, CME_EXCHANGE)
-            if contract is None:
-                print(f"IBKR 24h: no front contract for {root}", flush=True)
-                continue
-            labels[root] = contract_label(contract)
-            print(
-                f"IBKR 24h {root} {symbol} localSymbol={labels[root]} "
-                f"chunks={len(anchors)} useRTH=False barSize={IBKR_BAR_SIZE}",
-                flush=True,
-            )
-            merged: dict[str, dict] = {}
-            for anchor in anchors:
-                chunk = _ibkr_request_rows(ib, contract, anchor, f"{int(chunk_days)} D")
-                if not chunk:
-                    chunk = _ibkr_request_rows(
-                        ib, contract, anchor, f"{int(chunk_days)} D", timeout=60
-                    )
-                if not chunk:
-                    # Daily fallback: tile 1-day windows backwards from the
-                    # anchor so a timed-out weekly chunk leaves no gap.
-                    cursor = anchor
-                    daily: list[dict] = []
-                    for _ in range(int(chunk_days)):
-                        daily.extend(_ibkr_request_rows(ib, contract, cursor, "1 D"))
-                        cursor -= timedelta(days=1)
-                        _ibkr_sleep(ib)
-                    chunk = daily
-                for row in normalize_bars(chunk):
-                    merged[row["time"].isoformat()] = row
+        if not spliced:
+            anchors = _ibkr_chunk_anchors(days, now=now, chunk_days=chunk_days)
+            for symbol in TRADE_SYMBOLS:
+                root = SYMBOLS.get(symbol, "")
+                contract = pinned.get(root)
+                if contract is None:
+                    contract = resolve_front_contract(ib, root, CME_EXCHANGE)
+                if contract is None:
+                    print(f"IBKR 24h: no front contract for {root}", flush=True)
+                    continue
+                labels[root] = contract_label(contract)
                 print(
-                    f"IBKR 24h {root} chunk ending {anchor.isoformat()}: "
-                    f"{len(chunk)} bars (merged {len(merged)})",
+                    f"IBKR 24h {root} {symbol} localSymbol={labels[root]} "
+                    f"chunks={len(anchors)} useRTH=False barSize={IBKR_BAR_SIZE}",
                     flush=True,
                 )
-                _ibkr_sleep(ib)
-            merged = _fill_ibkr_gaps(ib, contract, merged, root)
-            grouped[symbol] = [merged[key] for key in sorted(merged)]
-            print(f"IBKR 24h {root}: {len(grouped[symbol])} bars total", flush=True)
+                merged: dict[str, dict] = {}
+                for anchor in anchors:
+                    rows = _fetch_chunk(ib, contract, anchor)
+                    for row in rows:
+                        merged[row["time"].isoformat()] = row
+                    progress_key = f"{root}:pinned:{anchor.isoformat()}"
+                    progress.add(progress_key)
+                    print(
+                        f"IBKR 24h {root} chunk ending {anchor.isoformat()}: "
+                        f"{len(rows)} bars (merged {len(merged)})",
+                        flush=True,
+                    )
+                    _ibkr_sleep(ib)
+                merged = _fill_ibkr_gaps(ib, contract, merged, root)
+                grouped[symbol] = [merged[key] for key in sorted(merged)]
+                print(f"IBKR 24h {root}: {len(grouped[symbol])} bars total", flush=True)
+                _persist()
+        else:
+            total_chunks = sum(
+                len(ibkr_segment_chunks(window["seg_start"], window["seg_end"], chunk_days))
+                for window in windows
+            )
+            resolved: dict[tuple[str, str], tuple] = {}
+            defined_cache: dict[str, list] = {}
+            for symbol in TRADE_SYMBOLS:
+                root = SYMBOLS.get(symbol, "")
+                merged = {
+                    row["time"].isoformat(): row
+                    for row in grouped[symbol]
+                    if isinstance(row, dict) and "time" in row
+                }
+                print(
+                    f"IBKR 24h spliced {root} {symbol} contracts={labels.get(root, '')} "
+                    f"segments={len(windows)} chunks={total_chunks} "
+                    f"useRTH=False barSize={IBKR_BAR_SIZE} rollover_days={int(rollover_days)}",
+                    flush=True,
+                )
+                for window_index, window in enumerate(windows):
+                    cache_key = (root, window["contract_month"])
+                    if cache_key not in resolved:
+                        resolved[cache_key] = _segment_contract(
+                            ib, root, window, defined_cache
+                        )
+                    contract, fetched_label = resolved[cache_key]
+                    local = _quarter_local_symbol(root, window["year"], window["month"])
+                    if root in spliced_detail and window_index < len(
+                        spliced_detail[root]
+                    ):
+                        spliced_detail[root][window_index]["fetched_local_symbol"] = (
+                            fetched_label
+                        )
+                    if contract is None:
+                        print(
+                            f"IBKR 24h {root} {local}: no contract resolved; "
+                            f"segment {window['seg_start'].isoformat()} -> "
+                            f"{window['seg_end'].isoformat()} skipped",
+                            flush=True,
+                        )
+                        continue
+                    print(
+                        f"IBKR 24h {root} {local} localSymbol={fetched_label} "
+                        f"expiry={window['expiry'].isoformat()} "
+                        f"segment {window['seg_start'].isoformat()} -> "
+                        f"{window['seg_end'].isoformat()}",
+                        flush=True,
+                    )
+                    for chunk_start, chunk_end in ibkr_segment_chunks(
+                        window["seg_start"], window["seg_end"], chunk_days
+                    ):
+                        progress_key = (
+                            f"{root}:{window['contract_month']}:"
+                            f"{chunk_start.isoformat()}->{chunk_end.isoformat()}"
+                        )
+                        if progress_key in progress:
+                            print(
+                                f"IBKR 24h {root} {local} chunk "
+                                f"{chunk_start.isoformat()} -> {chunk_end.isoformat()}: "
+                                "already cached (resume skip)",
+                                flush=True,
+                            )
+                            continue
+                        rows = _fetch_chunk(
+                            ib, contract, chunk_end, clip=(chunk_start, chunk_end)
+                        )
+                        for row in rows:
+                            merged[row["time"].isoformat()] = row
+                        if rows:
+                            progress.add(progress_key)
+                        else:
+                            # Not recorded: a resumed run retries this chunk
+                            # instead of skipping a hole forever.
+                            print(
+                                f"IBKR 24h {root} {local} chunk "
+                                f"{chunk_start.isoformat()} -> {chunk_end.isoformat()}: "
+                                "no bars after fallbacks (will retry on resume)",
+                                flush=True,
+                            )
+                        grouped[symbol] = [merged[key] for key in sorted(merged)]
+                        print(
+                            f"IBKR 24h {root} {local} chunk "
+                            f"{chunk_start.isoformat()} -> {chunk_end.isoformat()}: "
+                            f"{len(rows)} bars (merged {len(merged)})",
+                            flush=True,
+                        )
+                        _persist()
+                        _ibkr_sleep(ib)
+                    gap_key = (
+                        f"{root}:{window['contract_month']}:gapfill:"
+                        f"{window['seg_start'].isoformat()}->{window['seg_end'].isoformat()}"
+                    )
+                    if gap_key in progress:
+                        print(
+                            f"IBKR 24h {root} {local} gap-fill: already done (resume skip)",
+                            flush=True,
+                        )
+                    else:
+                        merged = _fill_ibkr_gaps(
+                            ib,
+                            contract,
+                            merged,
+                            root,
+                            window["seg_start"],
+                            window["seg_end"],
+                        )
+                        progress.add(gap_key)
+                        grouped[symbol] = [merged[key] for key in sorted(merged)]
+                        _persist()
+                grouped[symbol] = [merged[key] for key in sorted(merged)]
+                print(f"IBKR 24h {root}: {len(grouped[symbol])} bars total", flush=True)
+                _persist()
     except Exception as exc:
         print(f"IBKR 24h fetch failed: {exc}", flush=True)
+        if spliced:
+            return grouped, labels
         return {symbol: [] for symbol in TRADE_SYMBOLS}, labels
     finally:
         if owned:
@@ -4063,11 +4901,24 @@ def _fetch_ibkr_24h(
 
 
 def _load_ibkr_network(days: int, cache_path: Path | None = None) -> dict[str, list]:
-    """Fetch 24h IBKR bars and persist them to the backtest bar cache."""
-    grouped, contracts = _fetch_ibkr_24h(days)
+    """Fetch spliced 24h IBKR bars, persisting to the backtest bar cache.
+
+    The fetcher saves after every chunk (see ``_fetch_ibkr_24h``); this
+    final save refreshes ``fetched_at`` while preserving the recorded
+    spliced-contract detail and fetch progress.
+    """
+    grouped, contracts = _fetch_ibkr_24h(days, cache_path=cache_path)
     if _usable(grouped):
         try:
-            target = _save_backtest_cache(grouped, cache_path, contracts=contracts)
+            meta = _load_cache_meta(cache_path)
+            extra = {
+                key: meta[key]
+                for key in ("spliced_contracts", "fetch_progress", "fetch_window")
+                if key in meta
+            }
+            target = _save_backtest_cache(
+                grouped, cache_path, contracts=contracts, extra_meta=extra or None
+            )
             print(f"saved IBKR 24h bars to {target}", flush=True)
         except (OSError, TypeError, ValueError) as exc:
             print(f"warning: could not save backtest bar cache: {exc}", flush=True)
@@ -4262,7 +5113,21 @@ def main(argv: list[str] | None = None) -> int:
         help=(
             "Fetch --days calendar days of real 24h (useRTH=False) 1m MES/MNQ/M2K bars from IBKR "
             "on clientId 99 and save them to backtest_bars_cache.json before replaying. "
+            "Long fetches splice quarterly H/M/U/Z front-month contracts (rolling ~1 week "
+            "before the third-Friday expiry) and save the cache after every chunk, resuming "
+            "from recorded progress on a rerun. "
             "Equivalent to --source ibkr with BACKTEST_ALLOW_NETWORK=1 for this run"
+        ),
+    )
+    parser.add_argument(
+        "--validate-promoted",
+        action="store_true",
+        help=(
+            "Validate the pinned promoted live configuration (Symmetric 30/70, 0.30% SL/TP, "
+            "trail off, Morning+Afternoon windows, ADX15<25, 2-strike + same-side cap 1, "
+            "slope filter off, static TP2) over the loaded history: Full/IS/OOS plus monthly "
+            "and quarterly breakdowns with PF, Max DD, and worst-day loss. "
+            "In-memory settings copy only; settings.json is left untouched"
         ),
     )
     parser.add_argument(
@@ -4371,6 +5236,8 @@ def main(argv: list[str] | None = None) -> int:
     )
     if not frames:
         print(meta["error"] or "no bars", flush=True)
+        if args.validate_promoted:
+            return 1
         if args.validate_core:
             return 1
         if args.sweep_regime:
@@ -4388,6 +5255,44 @@ def main(argv: list[str] | None = None) -> int:
             meta,
         ))
         return 1
+
+    if args.validate_promoted:
+        import hashlib
+
+        settings_path = ROOT / "settings.json"
+
+        def _settings_hash() -> str:
+            try:
+                return hashlib.sha256(settings_path.read_bytes()).hexdigest()
+            except OSError:
+                return ""
+
+        promoted = promoted_settings(settings)
+        hash_before = _settings_hash()
+        steps_by_delta = build_sweep_steps(frames, promoted, deltas=(0.0,))
+        promoted_steps = steps_by_delta.get(0.0) or []
+        print(f"replay minutes: {len(promoted_steps)}", flush=True)
+        promoted_result, promoted_info = run_promoted_validation(
+            promoted_steps,
+            settings,
+            commission=args.commission,
+            slippage_ticks=args.slippage_ticks,
+        )
+        meta["settings_sha256_before"] = hash_before
+        meta["settings_sha256_after"] = _settings_hash()
+        cache_meta = _load_cache_meta(
+            Path(args.bars_cache) if args.bars_cache else BACKTEST_BARS_CACHE_PATH
+        )
+        if cache_meta.get("spliced_contracts"):
+            meta["spliced_contracts"] = cache_meta["spliced_contracts"]
+        elif cache_meta.get("contracts"):
+            meta["spliced_contracts"] = {
+                root: [{"local_symbol": label}]
+                for root, label in (cache_meta.get("contracts") or {}).items()
+            }
+        print()
+        print(format_promoted_validation(promoted_result, promoted_info, meta))
+        return 0
 
     if args.sweep_regime_exits:
         steps_by_delta = build_sweep_steps(frames, settings, deltas=(0.0,))

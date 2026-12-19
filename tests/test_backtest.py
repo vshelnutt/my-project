@@ -60,9 +60,22 @@ from backtest import (
     _fetch_ibkr_24h,
     _ibkr_chunk_anchors,
     _load_backtest_cache,
+    _load_cache_meta,
+    _load_cache_progress,
     _load_ibkr,
     _load_yfinance,
     _save_backtest_cache,
+    _gap_overlaps_rth,
+    _segment_contract,
+    _trade_bucket_stats,
+    contract_roll_instant,
+    format_promoted_validation,
+    ibkr_segment_chunks,
+    promoted_guard_mode,
+    promoted_settings,
+    quarterly_front_windows,
+    quarterly_third_friday,
+    run_promoted_validation,
     anchor_bracket,
     completed_frame,
     decide_entry,
@@ -738,8 +751,288 @@ class IbkrCacheTests(unittest.TestCase):
         for symbol in TRADE_SYMBOLS:
             self.assertGreaterEqual(len(grouped[symbol]), 3 * len(anchors))
 
+    def test_quarterly_windows_roll_one_week_before_third_friday(self):
+        # 2026 quarterly expiries are the third Fridays below.
+        self.assertEqual(quarterly_third_friday(2026, 3), date(2026, 3, 20))
+        self.assertEqual(quarterly_third_friday(2026, 6), date(2026, 6, 19))
+        self.assertEqual(quarterly_third_friday(2026, 9), date(2026, 9, 18))
+        self.assertEqual(quarterly_third_friday(2026, 12), date(2026, 12, 18))
+        for month in (3, 6, 9, 12):
+            self.assertEqual(quarterly_third_friday(2026, month).weekday(), 4)
+        roll = contract_roll_instant(2026, 12)
+        self.assertEqual((roll.year, roll.month, roll.day, roll.hour), (2026, 12, 11, 17))
+
+        start = datetime(2026, 9, 1, 17, 0, tzinfo=CT)
+        end = datetime(2026, 12, 19, 12, 0, tzinfo=CT)
+        windows = quarterly_front_windows(start, end)
+        self.assertEqual(
+            [window["contract_month"] for window in windows],
+            ["202609", "202612", "202703"],
+        )
+        self.assertEqual(windows[0]["seg_start"], start)
+        for previous, current in zip(windows, windows[1:]):
+            self.assertEqual(previous["seg_end"], current["seg_start"])
+        for window in windows:
+            chunks = ibkr_segment_chunks(window["seg_start"], window["seg_end"])
+            self.assertEqual(chunks[0][0], window["seg_start"])
+            self.assertEqual(chunks[-1][1], window["seg_end"])
+            for left, right in zip(chunks, chunks[1:]):
+                self.assertEqual(left[1], right[0])
+
+    def test_spliced_fetch_saves_incrementally_and_resumes(self):
+        from types import SimpleNamespace
+
+        class _FakeSpliceIB:
+            def __init__(self):
+                self.calls = []
+                self.qualified = []
+
+            def sleep(self, seconds):
+                return None
+
+            def qualifyContracts(self, contract):
+                self.qualified.append(contract)
+                return [contract]
+
+            def reqHistoricalData(self, contract, **kwargs):
+                self.calls.append((contract, kwargs))
+                end = kwargs["endDateTime"]
+                return [
+                    SimpleNamespace(
+                        date=end - timedelta(minutes=back),
+                        open=100.0,
+                        high=101.0,
+                        low=99.0,
+                        close=100.5,
+                    )
+                    for back in (2, 1, 0)
+                ]
+
+        fixed_now = datetime(2026, 12, 18, 1, 47, tzinfo=CT)
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "backtest_bars_cache.json"
+            fake = _FakeSpliceIB()
+            grouped, labels = _fetch_ibkr_24h(30, ib=fake, now=fixed_now, cache_path=path)
+            # Z6 is front until the Dec 11 roll, then H7 takes over.
+            self.assertEqual(labels["MES"], "MESZ6,MESH7")
+            self.assertEqual(labels["MNQ"], "MNQZ6,MNQH7")
+            self.assertEqual(labels["M2K"], "M2KZ6,M2KH7")
+            months = {
+                str(getattr(contract, "lastTradeDateOrContractMonth", ""))
+                for contract, _kwargs in fake.calls
+            }
+            self.assertEqual(months, {"202612", "202703"})
+            for _contract, kwargs in fake.calls:
+                self.assertFalse(kwargs["useRTH"])
+                self.assertEqual(kwargs["barSizeSetting"], "1 min")
+            # Incremental save landed on disk with progress + splice detail,
+            # atomically (no temp sibling left behind).
+            meta = _load_cache_meta(path)
+            self.assertTrue(meta["fetch_progress"])
+            self.assertEqual(
+                [row["local_symbol"] for row in meta["spliced_contracts"]["MES"]],
+                ["MESZ6", "MESH7"],
+            )
+            self.assertFalse(meta["fetch_window"]["use_rth"])
+            self.assertEqual(list(Path(tmp).iterdir()), [path])
+            counts = {symbol: len(rows) for symbol, rows in grouped.items()}
+            for symbol in TRADE_SYMBOLS:
+                self.assertGreater(counts[symbol], 0)
+
+            # A resumed run against the same cache makes no historical
+            # requests at all: every chunk and gap-fill is recorded.
+            fake2 = _FakeSpliceIB()
+            grouped2, _labels2 = _fetch_ibkr_24h(30, ib=fake2, now=fixed_now, cache_path=path)
+            self.assertEqual(fake2.calls, [])
+            self.assertEqual(
+                {symbol: len(rows) for symbol, rows in grouped2.items()}, counts
+            )
+            self.assertTrue(_load_cache_progress(path))
+
+    def test_save_cache_records_extra_meta_atomically(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "backtest_bars_cache.json"
+            _save_backtest_cache(
+                self._grouped_rows(5),
+                path,
+                contracts={"MES": "MESZ6,MESH7"},
+                extra_meta={"fetch_progress": ["MES:202612:a->b"]},
+            )
+            self.assertEqual(_load_cache_progress(path), {"MES:202612:a->b"})
+            self.assertEqual(list(Path(tmp).iterdir()), [path])
+
+    def test_segment_contract_substitutes_earliest_defined_when_front_purged(self):
+        from types import SimpleNamespace
+
+        z6 = SimpleNamespace(
+            symbol="MES",
+            localSymbol="MESZ6",
+            lastTradeDateOrContractMonth="20261218",
+        )
+        h7 = SimpleNamespace(
+            symbol="MES",
+            localSymbol="MESH7",
+            lastTradeDateOrContractMonth="20270319",
+        )
+
+        class _FakeDefinedIB:
+            def qualifyContracts(self, contract):
+                # The purged Sep-2026 front month never qualifies; the
+                # still-defined listings do.
+                if str(getattr(contract, "lastTradeDateOrContractMonth", "")) == "202609":
+                    return []
+                return [contract]
+
+            def reqContractDetails(self, contract):
+                return [SimpleNamespace(contract=h7), SimpleNamespace(contract=z6)]
+
+        window = quarterly_front_windows(
+            datetime(2026, 6, 20, 17, 0, tzinfo=CT),
+            datetime(2026, 9, 12, 17, 0, tzinfo=CT),
+        )[0]
+        self.assertEqual(window["contract_month"], "202609")
+        chosen, label = _segment_contract(_FakeDefinedIB(), "MES", window, {})
+        self.assertIs(chosen, z6)
+        self.assertEqual(label, "MESZ6")
+
+    def test_gap_overlaps_rth_distinguishes_structural_overnight_holes(self):
+        overnight = (
+            datetime(2026, 12, 15, 16, 0, tzinfo=CT),
+            datetime(2026, 12, 16, 7, 0, tzinfo=CT),
+        )
+        into_rth = (
+            datetime(2026, 12, 15, 15, 59, tzinfo=CT),
+            datetime(2026, 12, 16, 11, 0, tzinfo=CT),
+        )
+        weekend = (
+            datetime(2026, 12, 18, 16, 0, tzinfo=CT),
+            datetime(2026, 12, 20, 17, 0, tzinfo=CT),
+        )
+        self.assertFalse(_gap_overlaps_rth(*overnight))
+        self.assertTrue(_gap_overlaps_rth(*into_rth))
+        self.assertFalse(_gap_overlaps_rth(*weekend))
+
     def test_slope_grid_includes_040(self):
         self.assertIn(0.40, SLOPE_GRID)
+
+
+class PromotedValidationTests(unittest.TestCase):
+    def _promoted_steps(self, *, adx=10.0, hour=10):
+        reference = 6000.0
+        tick = FUTURE_TICK["MES"]
+        fill = slip_price("BUY", reference, tick, 1)
+        bracket = anchor_bracket(
+            "SPY", "BUY", reference, fill, None, 0.30, 0.30, dynamic_tp2=False
+        )
+        self.assertIsNotNone(bracket)
+        adx15 = {"SPY": adx} if adx is not None else {}
+        signal = Step(
+            time=_at(hour, 0),
+            bars={"SPY": Bar(reference, reference, reference, reference)},
+            alerts=[_alert("SPY", "LONG", reference)],
+            rows=[_row("SPY", reference, 20.0)],
+            trend5={},
+            ema50={},
+            adx15=dict(adx15),
+        )
+        fill_bar = Step(
+            time=_at(hour, 1),
+            bars={
+                "SPY": Bar(
+                    reference,
+                    bracket["tp1"],
+                    bracket["stop"] + tick,
+                    reference,
+                )
+            },
+            alerts=[],
+            rows=[],
+            trend5={},
+            ema50={},
+            adx15=dict(adx15),
+        )
+        stop_bar = Step(
+            time=_at(hour, 2),
+            bars={"SPY": Bar(reference, reference, bracket["stop"] - 1.0, reference)},
+            alerts=[],
+            rows=[],
+            trend5={},
+            ema50={},
+            adx15=dict(adx15),
+        )
+        return [signal, fill_bar, stop_bar]
+
+    def test_promoted_settings_pin_values_without_touching_file(self):
+        import hashlib
+
+        settings_path = Path(__file__).resolve().parent.parent / "settings.json"
+        before = hashlib.sha256(settings_path.read_bytes()).hexdigest()
+        base = _settings()
+        promoted = promoted_settings(base)
+        self.assertEqual((promoted["RSI_OVERSOLD"], promoted["RSI_OVERBOUGHT"]), (30.0, 70.0))
+        self.assertEqual((promoted["STOP_LOSS_PCT"], promoted["TAKE_PROFIT_PCT"]), (0.30, 0.30))
+        self.assertEqual(promoted["TRAIL_PCT"], 0.0)
+        self.assertEqual(promoted["MAX_CONCURRENT_POSITIONS"], 2)
+        self.assertEqual(promoted["MAX_CONCURRENT_SAME_SIDE"], 1)
+        self.assertEqual(promoted["ADX15_MAX_THRESHOLD"], 25.0)
+        self.assertEqual(
+            promoted["SESSION_WINDOWS"], [["08:50", "11:30"], ["13:30", "14:45"]]
+        )
+        self.assertFalse(promoted["ENABLE_EMA_SLOPE_FILTER"])
+        self.assertFalse(promoted["ENABLE_DYNAMIC_TP2"])
+        self.assertEqual(base["STOP_LOSS_PCT"], 0.12)  # caller's copy untouched
+        mode = promoted_guard_mode(promoted)
+        self.assertTrue(mode.blackout)
+        self.assertTrue(mode.strike_lockout)
+        self.assertFalse(mode.ema_slope)
+        self.assertEqual(mode.max_same_side, 1)
+        result, _info = run_promoted_validation(self._promoted_steps(), base, commission=COMMISSION)
+        self.assertEqual(len(result.trades), 1)
+        after = hashlib.sha256(settings_path.read_bytes()).hexdigest()
+        self.assertEqual(before, after)
+
+    def test_promoted_validation_buckets_trades_by_month_and_quarter(self):
+        result, info = run_promoted_validation(
+            self._promoted_steps(), _settings(), commission=COMMISSION
+        )
+        self.assertEqual(len(result.trades), 1)
+        self.assertEqual(info["full"]["trades"], 1)
+        self.assertEqual(info["monthly"][0][0], "2026-12")
+        self.assertEqual(info["quarterly"][0][0], "2026-Q4")
+        self.assertEqual(info["oos"]["trades"], 1)  # single session lands in OOS half
+        text = format_promoted_validation(result, info, {"source": "test"})
+        self.assertIn("Monthly breakdown", text)
+        self.assertIn("Quarterly breakdown", text)
+        self.assertIn("2026-12", text)
+        self.assertIn("2026-Q4", text)
+
+    def test_promoted_adx_gate_fails_closed_and_window_blocks_midday(self):
+        no_adx, no_adx_info = run_promoted_validation(
+            self._promoted_steps(adx=None), _settings(), commission=COMMISSION
+        )
+        self.assertEqual(len(no_adx.trades), 0)
+        self.assertGreater(no_adx.blocks["SKIP_ADX_CHOP"], 0)
+        self.assertEqual(no_adx_info["full"]["trades"], 0)
+
+        # 12:00 CT sits in the 11:30-13:30 gap between the promoted windows.
+        midday, _info = run_promoted_validation(
+            self._promoted_steps(hour=12), _settings(), commission=COMMISSION
+        )
+        self.assertEqual(len(midday.trades), 0)
+        self.assertGreater(midday.blocks["SKIP_RTH_WINDOW"], 0)
+
+    def test_trade_bucket_stats_pf_drawdown_and_worst_day(self):
+        trades = [
+            {"closed_at": "2026-12-14T10:00:00-06:00", "pnl": 100.0},
+            {"closed_at": "2026-12-14T11:00:00-06:00", "pnl": -50.0},
+            {"closed_at": "2027-01-04T10:00:00-06:00", "pnl": -200.0},
+        ]
+        stats = _trade_bucket_stats(trades)
+        self.assertEqual(stats["trades"], 3)
+        self.assertAlmostEqual(stats["net_pnl"], -150.0)
+        self.assertAlmostEqual(stats["profit_factor"], 100.0 / 250.0)
+        self.assertAlmostEqual(stats["max_drawdown"], 250.0)
+        self.assertAlmostEqual(stats["worst_day"], -200.0)
 
 
 def _fake_result(label: str, trades: int, net_pnl: float, profit_factor: float) -> RunResult:
