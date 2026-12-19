@@ -55,6 +55,9 @@ and without the 2-strike lockout + same-side-cap-1 safety guards.
 ADX15 < 25, 2-strike + same-side cap 1, slope filter off, static TP2)
 over the cached history with Full / IS / OOS, monthly, and quarterly
 breakdowns; it never writes ``settings.json``.
+``--diagnose-promoted`` slices the cached May-Dec 2026 trades to count
+TP1-then-stop reversals by quarter and tests two offline fixes on the
+same slice: a breakeven stop after TP1 and a 15m ATR% volatility floor.
 
 Data stays on disk. ``auto`` reads ``backtest_bars_cache.json`` (real
 24-hour Globex + RTH 1m bars, ``useRTH=False``) when present, else
@@ -295,6 +298,9 @@ class Step:
     # session sigma); an armed regime gate fails closed on absent values.
     adx15: dict[str, float] = field(default_factory=dict)
     vwap_z: dict[str, float] = field(default_factory=dict)
+    # Last completed 15m ATR(14) as percent of its close, per symbol
+    # (diagnostic volatility floor; absent fails closed when armed).
+    atr15_pct: dict[str, float] = field(default_factory=dict)
 
 
 @dataclass
@@ -925,6 +931,7 @@ def build_steps(frames: dict[str, pd.DataFrame], settings: dict) -> list[Step]:
         bars: dict[str, Bar] = {}
         step_adx15: dict[str, float] = {}
         step_vwap_z: dict[str, float] = {}
+        step_atr15_pct: dict[str, float] = {}
         for row in rows:
             symbol = row.get("symbol")
             if not symbol:
@@ -945,7 +952,7 @@ def build_steps(frames: dict[str, pd.DataFrame], settings: dict) -> list[Step]:
             bar = _closing_bar((sliced.get(symbol) or {}).get(1), as_of)
             if bar is not None:
                 bars[symbol] = bar
-            adx_clock, z_clock = regime_by_symbol.get(symbol, (None, None))
+            adx_clock, z_clock, atr_clock = regime_by_symbol.get(symbol, (None, None, None))
             if adx_clock is not None:
                 adx_value = float(adx_clock[index])
                 if math.isfinite(adx_value):
@@ -953,6 +960,9 @@ def build_steps(frames: dict[str, pd.DataFrame], settings: dict) -> list[Step]:
                 z_value = float(z_clock[index])
                 if math.isfinite(z_value):
                     step_vwap_z[symbol] = z_value
+                atr_value = float(atr_clock[index])
+                if math.isfinite(atr_value):
+                    step_atr15_pct[symbol] = atr_value
         steps.append(
             Step(
                 time=ct,
@@ -963,6 +973,7 @@ def build_steps(frames: dict[str, pd.DataFrame], settings: dict) -> list[Step]:
                 ema50=ema50,
                 adx15=step_adx15,
                 vwap_z=step_vwap_z,
+                atr15_pct=step_atr15_pct,
             )
         )
     return steps
@@ -1065,25 +1076,34 @@ def _session_vwap_z_series(frame_1m: pd.DataFrame) -> np.ndarray:
 
 def _regime_clock_series(
     frame_1m: pd.DataFrame | None, clock_ns: np.ndarray
-) -> tuple[np.ndarray, np.ndarray]:
-    """(ADX15, session-VWAP z) aligned to the replay clock, no lookahead.
+) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """(ADX15, session-VWAP z, ATR15%) aligned to the replay clock, no lookahead.
 
-    ADX comes from the last completed 15m bar at each clock minute
-    (``resample_ohlc`` buckets + Wilder ADX(14)); the z-score comes
+    ADX and ATR% come from the last completed 15m bar at each clock
+    minute (``resample_ohlc`` buckets + Wilder ADX(14)/ATR(14); ATR%
+    is ATR as a percent of that bar's close); the z-score comes
     from the 1m bar closing exactly at the clock minute. Unavailable
     values stay NaN.
     """
     size = len(clock_ns)
     adx_clock = np.full(size, np.nan)
     z_clock = np.full(size, np.nan)
+    atr_clock = np.full(size, np.nan)
     if frame_1m is None or getattr(frame_1m, "empty", True) or size == 0:
-        return adx_clock, z_clock
+        return adx_clock, z_clock, atr_clock
     frame15 = resample_ohlc(frame_1m, REGIME_ADX_MINUTES)
     if frame15 is not None and not frame15.empty:
         adx = np.asarray(
             adx_series(frame15["high"], frame15["low"], frame15["close"], 14),
             dtype=float,
         )
+        atr_values = np.asarray(
+            atr_series(frame15["high"], frame15["low"], frame15["close"], 14),
+            dtype=float,
+        )
+        closes15_values = frame15["close"].to_numpy(dtype=float)
+        with np.errstate(divide="ignore", invalid="ignore"):
+            atr_pct = np.where(closes15_values > 0, atr_values / closes15_values * 100.0, np.nan)
         opens15 = (
             pd.to_datetime(frame15["date"], utc=True)
             .to_numpy(dtype="datetime64[ns]")
@@ -1094,6 +1114,7 @@ def _regime_clock_series(
         ok = idx15 >= 0
         if ok.any():
             adx_clock[ok] = adx[idx15[ok]]
+            atr_clock[ok] = atr_pct[idx15[ok]]
     zscores = _session_vwap_z_series(frame_1m)
     opens1 = (
         pd.to_datetime(frame_1m["date"], utc=True)
@@ -1110,7 +1131,7 @@ def _regime_clock_series(
     found = exact >= 0
     if found.any():
         z_clock[found] = zscores[exact[found]]
-    return adx_clock, z_clock
+    return adx_clock, z_clock, atr_clock
 
 
 def regime_block_reason(
@@ -1122,14 +1143,18 @@ def regime_block_reason(
     adx_max: float | None = None,
     vwap_band: float | None = None,
     entry_windows: tuple[tuple[int, int], ...] | None = None,
+    atr15_pct: float | None = None,
+    atr15_min_pct: float | None = None,
 ) -> str | None:
     """Regime gate for one alert; None allows, else the SKIP token.
 
-    Precedence is window, then ADX, then VWAP (block counts only, the
-    filters are tested independently). Windows are CT minutes-of-day
-    inclusive at both ends. The ADX gate allows only strictly below
-    ``adx_max``. The VWAP band is directional: LONG needs
-    ``z <= -band``, SHORT mirrors. Unavailable ADX/z fails closed.
+    Precedence is window, then ADX, then ATR floor, then VWAP (block
+    counts only, the filters are tested independently). Windows are
+    CT minutes-of-day inclusive at both ends. The ADX gate allows only
+    strictly below ``adx_max``; the volatility floor allows only at or
+    above ``atr15_min_pct`` (15m ATR% of close). The VWAP band is
+    directional: LONG needs ``z <= -band``, SHORT mirrors. Unavailable
+    ADX/z/ATR fails closed.
     """
     if entry_windows is not None:
         minute = int(minute_of_day)
@@ -1138,6 +1163,13 @@ def regime_block_reason(
     if adx_max is not None:
         if adx15 is None or not math.isfinite(float(adx15)) or not float(adx15) < float(adx_max):
             return "SKIP_ADX_CHOP"
+    if atr15_min_pct is not None:
+        if (
+            atr15_pct is None
+            or not math.isfinite(float(atr15_pct))
+            or float(atr15_pct) < float(atr15_min_pct)
+        ):
+            return "SKIP_ATR_LOWVOL"
     if vwap_band is not None:
         if vwap_z is None or not math.isfinite(float(vwap_z)):
             return "SKIP_VWAP_BAND"
@@ -1203,7 +1235,7 @@ class _FastReadings:
                 - 1
                 for minutes in (3, 5)
             }
-            adx15_clock, vwap_z_clock = _regime_clock_series(frame_1m, self.clock_ns)
+            adx15_clock, vwap_z_clock, atr15_clock = _regime_clock_series(frame_1m, self.clock_ns)
             self.symbols[symbol] = {
                 "tf": per_tf,
                 "idx": idx,
@@ -1212,6 +1244,7 @@ class _FastReadings:
                 "frame1": frame_1m,
                 "adx15_clock": adx15_clock,
                 "vwap_z_clock": vwap_z_clock,
+                "atr15_clock": atr15_clock,
             }
 
     @staticmethod
@@ -1520,6 +1553,7 @@ class _FastReadings:
             bars: dict[str, Bar] = {}
             step_adx15: dict[str, float] = {}
             step_vwap_z: dict[str, float] = {}
+            step_atr15_pct: dict[str, float] = {}
             for row in rows:
                 symbol = row.get("symbol")
                 if not symbol:
@@ -1554,6 +1588,9 @@ class _FastReadings:
                     z_value = float(data["vwap_z_clock"][clock_index])
                     if math.isfinite(z_value):
                         step_vwap_z[symbol] = z_value
+                    atr_value = float(data["atr15_clock"][clock_index])
+                    if math.isfinite(atr_value):
+                        step_atr15_pct[symbol] = atr_value
             steps.append(
                 Step(
                     time=ct,
@@ -1564,6 +1601,7 @@ class _FastReadings:
                     ema50=ema50,
                     adx15=step_adx15,
                     vwap_z=step_vwap_z,
+                    atr15_pct=step_atr15_pct,
                 )
             )
         return steps
@@ -1711,8 +1749,21 @@ def _manage_bar_custom(pos: _Position, bar: Bar, when: datetime, per_contract: f
     return events
 
 
-def _manage_bar(pos: _Position, bar: Bar, when: datetime, per_contract: float, slippage_ticks: int) -> list[tuple[datetime, float]]:
-    """Apply one completed bar to an open position. Returns cashflow events."""
+def _manage_bar(
+    pos: _Position,
+    bar: Bar,
+    when: datetime,
+    per_contract: float,
+    slippage_ticks: int,
+    breakeven_after_tp1: bool = False,
+) -> list[tuple[datetime, float]]:
+    """Apply one completed bar to an open position. Returns cashflow events.
+
+    ``breakeven_after_tp1`` (diagnostic Fix A) tightens the fixed stop
+    to entry breakeven once TP1 has filled, effective on the next bar
+    (the stop check for the TP1 bar itself already ran). Only ever
+    tightens; the initial stop is never loosened.
+    """
     if pos.closed:
         return []
     if pos.custom_mode != "scaled":
@@ -1735,6 +1786,12 @@ def _manage_bar(pos: _Position, bar: Bar, when: datetime, per_contract: float, s
         if not pos.tp2_done and pos.tp2_qty and _target_touched(pos.side, bar, pos.tp2):
             events.append(_book_leg(pos, "TP2", pos.tp2, pos.tp2_qty, when, per_contract))
             pos.tp2_done = True
+        if breakeven_after_tp1 and pos.tp1_done:
+            be_price = breakeven_price(pos.entry_price, pos.tick)
+            if pos.side == "BUY":
+                pos.stop = max(float(pos.stop), float(be_price))
+            else:
+                pos.stop = min(float(pos.stop), float(be_price))
         if pos.trail_pct > 0 and trailing_allowed(pos.qty, pos.tp1_done, pos.tp2_done) and pos.open_qty() > 0:
             pos.trailing = True
             pos.trail_stop = breakeven_price(pos.entry_price, pos.tick)
@@ -1821,6 +1878,8 @@ def simulate(
     vwap_band: float | None = None,
     entry_windows: tuple[tuple[int, int], ...] | None = None,
     exit_structure: str = "scaled",
+    breakeven_after_tp1: bool = False,
+    atr15_min_pct: float | None = None,
 ) -> RunResult:
     """Execute ``steps`` under one guard mode. Pure: no sockets, no files.
 
@@ -1835,6 +1894,10 @@ def simulate(
     ``exit_structure`` selects a custom exit bracket
     (:data:`EXIT_STRUCTURE_SPECS`) instead of the scaled TP1/TP2/runner
     bracket; ``"scaled"`` (default) is unchanged live behaviour.
+    ``breakeven_after_tp1`` tightens the fixed stop to entry breakeven
+    once TP1 fills (scaled path only, diagnostic Fix A);
+    ``atr15_min_pct`` arms the 15m ATR% volatility floor in the regime
+    gate (diagnostic Fix B). Both default off.
     """
     active = coerce_settings(settings)
     eff_stop_pct = float(active["STOP_LOSS_PCT"]) if stop_pct is None else float(stop_pct)
@@ -1962,7 +2025,14 @@ def simulate(
             bar = step.bars.get(symbol)
             if bar is None or pos.closed:
                 continue
-            events = _manage_bar(pos, bar, step.time, commission, slippage_ticks)
+            events = _manage_bar(
+                pos,
+                bar,
+                step.time,
+                commission,
+                slippage_ticks,
+                breakeven_after_tp1=breakeven_after_tp1,
+            )
             _remember(events)
             if pos.closed:
                 _finish(pos, step.time)
@@ -2005,6 +2075,7 @@ def simulate(
                 adx_max=adx_max,
                 vwap_band=vwap_band,
                 entry_windows=entry_windows,
+                atr15_min_pct=atr15_min_pct,
             )
 
         nxt = steps[index + 1] if index + 1 < len(steps) else None
@@ -2052,16 +2123,23 @@ def _enter(
     adx_max: float | None = None,
     vwap_band: float | None = None,
     entry_windows: tuple[tuple[int, int], ...] | None = None,
+    atr15_min_pct: float | None = None,
 ) -> None:
     if not step.alerts:
         return
     alerts_for_basket = step.alerts
-    if adx_max is not None or vwap_band is not None or entry_windows is not None:
+    if (
+        adx_max is not None
+        or vwap_band is not None
+        or entry_windows is not None
+        or atr15_min_pct is not None
+    ):
         # Regime gate runs before basket ranking, so a filtered setup
         # never consumes the per-direction slot it would have lost on.
         minute = _minute_of(step.time)
         adx15_by_symbol = getattr(step, "adx15", {}) or {}
         vwap_z_by_symbol = getattr(step, "vwap_z", {}) or {}
+        atr15_by_symbol = getattr(step, "atr15_pct", {}) or {}
         eligible: list[dict] = []
         for alert in step.alerts:
             parsed = intent_from_alert(alert)
@@ -2077,6 +2155,8 @@ def _enter(
                 adx_max=adx_max,
                 vwap_band=vwap_band,
                 entry_windows=entry_windows,
+                atr15_pct=atr15_by_symbol.get(symbol),
+                atr15_min_pct=atr15_min_pct,
             )
             if reason is not None:
                 blocks[reason] = blocks.get(reason, 0) + 1
@@ -3877,6 +3957,266 @@ def format_promoted_validation(
     return "\n".join(lines)
 
 
+# --- Promoted Q3 diagnostic (--diagnose-promoted). ---
+# Why did Jul-Sep 2026 lose at PF 0.55 despite a near-coin-flip win rate?
+# The baseline leg-pattern census counts TP1-first-then-full-stop
+# reversals per quarter; Fix A (breakeven stop after TP1) and Fix B
+# (15m ATR% volatility floor) are then replayed on the same May-Dec
+# slice. Diagnostic only — neither fix is wired into live settings.
+DIAG_START = date(2026, 5, 1)
+DIAG_ATR_FLOORS = (0.10, 0.15, 0.20, 0.25, 0.30)
+DIAG_QUARTERS = ("2026-Q2", "2026-Q3", "2026-Q4")
+DIAG_PATTERN_ORDER = (
+    "TP1 then STOP",
+    "TP1+TP2 then exit",
+    "TP1 then FLATTEN",
+    "STOP (no TP1)",
+    "FLATTEN (no TP1)",
+)
+
+
+def _trade_leg_pattern(trade: dict) -> str:
+    """Coarse exit-shape label for one closed trade's leg sequence."""
+    types = [
+        str(leg.get("type") or "")
+        for leg in (trade.get("legs") or [])
+        if isinstance(leg, dict)
+    ]
+    has_tp1 = "TP1" in types
+    has_tp2 = "TP2" in types
+    has_stop = "STOP" in types
+    if has_tp1 and has_tp2:
+        return "TP1+TP2 then exit"
+    if has_tp1 and has_stop:
+        return "TP1 then STOP"
+    if has_tp1:
+        return "TP1 then FLATTEN"
+    if has_stop:
+        return "STOP (no TP1)"
+    return "FLATTEN (no TP1)"
+
+
+def _pattern_stats(trades: list) -> dict:
+    """Trade count and net PnL per leg pattern (DIAG_PATTERN_ORDER first)."""
+    grouped: dict[str, dict] = {}
+    for trade in trades or []:
+        if not isinstance(trade, dict):
+            continue
+        pattern = _trade_leg_pattern(trade)
+        bucket = grouped.setdefault(pattern, {"trades": 0, "net_pnl": 0.0})
+        bucket["trades"] += 1
+        bucket["net_pnl"] += float(trade.get("pnl") or 0.0)
+    ordered = {}
+    for pattern in DIAG_PATTERN_ORDER:
+        if pattern in grouped:
+            ordered[pattern] = grouped[pattern]
+    for pattern in sorted(grouped):
+        ordered.setdefault(pattern, grouped[pattern])
+    return ordered
+
+
+def _quarter_bucket_stats(trades: list) -> dict:
+    """Closed-trade stats per DIAG_QUARTERS bucket (empty buckets kept)."""
+    buckets: dict[str, list] = {key: [] for key in DIAG_QUARTERS}
+    for trade in trades or []:
+        day = _trade_closed_day(trade)
+        if day is None:
+            continue
+        key = _promoted_bucket_key(day, "quarter")
+        if key in buckets:
+            buckets[key].append(trade)
+    return {key: _trade_bucket_stats(rows) for key, rows in buckets.items()}
+
+
+def _diagnostic_variant_specs(atr_floors=DIAG_ATR_FLOORS) -> list[tuple[str, dict]]:
+    """Baseline, Fix A, Fix B grid, and Fix A+B at the median floor."""
+    specs: list[tuple[str, dict]] = [
+        ("Baseline", {}),
+        ("Fix A BE-stop", {"breakeven_after_tp1": True}),
+    ]
+    floors = [float(floor) for floor in atr_floors]
+    for floor in floors:
+        specs.append((f"Fix B ATR>={floor:g}%", {"atr15_min_pct": float(floor)}))
+    if floors:
+        median_floor = floors[len(floors) // 2]
+        specs.append(
+            (
+                f"Fix A+B ATR>={median_floor:g}%",
+                {"breakeven_after_tp1": True, "atr15_min_pct": float(median_floor)},
+            )
+        )
+    return specs
+
+
+def run_promoted_diagnostic(
+    steps: list[Step],
+    settings: dict,
+    *,
+    commission: float = DEFAULT_COMMISSION_PER_CONTRACT,
+    slippage_ticks: int = DEFAULT_SLIPPAGE_TICKS,
+    atr_floors=DIAG_ATR_FLOORS,
+) -> tuple[list[dict], dict]:
+    """Baseline leg-pattern census plus Fix A / Fix B replays (May-Dec slice).
+
+    ``steps`` is the caller's already-sliced May-Dec step list. Every
+    variant runs the pinned promoted configuration; buckets are
+    Q2/Q3/Q4 by Chicago close date plus the slice Full.
+    """
+    active = promoted_settings(settings)
+    mode = promoted_guard_mode(active)
+    base_kwargs = dict(
+        commission=commission,
+        slippage_ticks=slippage_ticks,
+        stop_pct=0.30,
+        target_pct=0.30,
+        trail_pct=0.0,
+        dynamic_tp2=False,
+        min_ema9_stretch_pct=0.0,
+        adx_max=25.0,
+        entry_windows=REGIME_MORNING_AFTERNOON_WINDOWS,
+    )
+    rows: list[dict] = []
+    for label, extra in _diagnostic_variant_specs(atr_floors):
+        result = simulate(steps, active, mode, **{**base_kwargs, **extra})
+        result.label = label
+        rows.append(
+            {
+                "label": label,
+                "result": result,
+                "buckets": _quarter_bucket_stats(result.trades),
+                "full": _trade_bucket_stats(result.trades),
+                "full_max_drawdown": float(result.max_drawdown),
+            }
+        )
+    baseline = rows[0]["result"] if rows else None
+    patterns: dict[str, dict] = {}
+    for quarter in DIAG_QUARTERS:
+        quarter_trades = [
+            trade
+            for trade in (baseline.trades if baseline else [])
+            if (day := _trade_closed_day(trade)) is not None
+            and _promoted_bucket_key(day, "quarter") == quarter
+        ]
+        patterns[quarter] = _pattern_stats(quarter_trades)
+    sessions = sorted({step.time.astimezone(CT).date() for step in steps or []})
+    info = {
+        "patterns": patterns,
+        "sessions": sessions,
+        "blocks": dict(baseline.blocks) if baseline else {},
+        "atr_floors": [float(floor) for floor in atr_floors],
+    }
+    return rows, info
+
+
+def format_promoted_diagnostic(
+    rows: list[dict],
+    info: dict | None = None,
+    meta: dict | None = None,
+) -> str:
+    """Q3 leg-pattern census + Fix A/Fix B variant table (May-Dec slice)."""
+    info = info or {}
+    lines = [
+        "Promoted Q3 diagnostic (May-Dec slice, offline)  |  live settings.json untouched",
+        "",
+    ]
+    if meta:
+        lines.append(f"Source: {meta.get('source', 'n/a')}")
+        if meta.get("bars_cache"):
+            lines.append(f"Bars cache: {meta['bars_cache']} (24h Globex + RTH, useRTH=False)")
+        lines.append(
+            f"Sessions: {meta.get('sessions', 'n/a')}    "
+            "Bars: " + ", ".join(f"{s} {meta.get('bars', {}).get(s, 0)}" for s in TRADE_SYMBOLS)
+        )
+        spliced = meta.get("spliced_contracts") or {}
+        if spliced:
+            for root in ("MES", "MNQ", "M2K"):
+                parts = []
+                for row in spliced.get(root) or []:
+                    front = str(row.get("local_symbol") or "")
+                    fetched = str(row.get("fetched_local_symbol") or front)
+                    parts.append(f"{fetched} (front {front})" if fetched != front else fetched)
+                if parts:
+                    lines.append(f"Spliced {root}: " + ", ".join(parts))
+        before = str(meta.get("settings_sha256_before") or "")
+        after = str(meta.get("settings_sha256_after") or "")
+        if before or after:
+            lines.append(
+                f"settings.json sha256 before={before[:12] or 'n/a'} "
+                f"after={after[:12] or 'n/a'} identical={before == after and bool(before)}"
+            )
+    sessions = info.get("sessions") or []
+    if sessions:
+        lines.append(
+            f"Diagnostic slice: {sessions[0].isoformat()}..{sessions[-1].isoformat()} "
+            f"({len(sessions)} sessions, from {DIAG_START.isoformat()}); "
+            "Q2 = May-Jun trades only (no Apr trades in the validation run)."
+        )
+    patterns = info.get("patterns") or {}
+    lines.append("")
+    lines.append("Baseline leg patterns by quarter (closed trades):")
+    pattern_body = []
+    for quarter in DIAG_QUARTERS:
+        quarter_patterns = patterns.get(quarter) or {}
+        if not quarter_patterns:
+            pattern_body.append((quarter, "(no trades)", "0", _fmt_money(0.0)))
+            continue
+        for pattern, stats in quarter_patterns.items():
+            pattern_body.append(
+                (quarter, pattern, str(stats["trades"]), _fmt_money(float(stats["net_pnl"])))
+            )
+    lines.extend(
+        _validation_table(("Quarter", "Pattern", "Trades", "Net PnL"), pattern_body)
+    )
+    q3_tp1_stop = (patterns.get("2026-Q3") or {}).get("TP1 then STOP") or {}
+    if q3_tp1_stop:
+        lines.append(
+            f"Q3 TP1-then-STOP reversals: {int(q3_tp1_stop['trades'])} trades, "
+            f"net {_fmt_money(float(q3_tp1_stop['net_pnl']))} — these are the "
+            "trades Fix A (breakeven stop after TP1) is meant to rescue."
+        )
+    lines.append("")
+    lines.append("Variant comparison (promoted config; Full = May-Dec slice):")
+    headers = ("Variant", "Period", "Trades", "Net PnL", "PF", "Max DD")
+    body = []
+    for row in rows or []:
+        for period in (*DIAG_QUARTERS, "Full"):
+            if period == "Full":
+                stats = row["full"]
+                max_dd = float(row["full_max_drawdown"])
+            else:
+                stats = (row["buckets"] or {}).get(period) or {}
+                max_dd = float(stats.get("max_drawdown") or 0.0)
+            if not stats:
+                continue
+            pf = "n/a" if int(stats.get("trades") or 0) == 0 else _fmt_ratio(float(stats["profit_factor"]))
+            body.append(
+                (
+                    str(row["label"]),
+                    period.replace("2026-", ""),
+                    str(int(stats.get("trades") or 0)),
+                    _fmt_money(float(stats.get("net_pnl") or 0.0)),
+                    pf,
+                    _fmt_money(-max_dd),
+                )
+            )
+    lines.extend(_validation_table(headers, body))
+    blocks = info.get("blocks") or {}
+    if blocks:
+        lines.append("")
+        lines.append(
+            "Baseline entry blocks: "
+            + ", ".join(f"{token}={int(blocks.get(token) or 0)}" for token in blocks)
+        )
+    lines.append(
+        "Notes: Fix A tightens the stop to entry breakeven on the bar after TP1 fills "
+        "(same-bar stop already checked first); Fix B blocks entries whose last completed "
+        "15m ATR% is below the floor (missing ATR fails closed) inside the same pre-basket "
+        "regime gate. Both are offline diagnostics on the in-sample May-Dec slice — not "
+        "live evidence. Treat buckets under ~10 trades as noise."
+    )
+    return "\n".join(lines)
+
+
 def _usable(grouped: dict) -> bool:
     return sum(len(rows or []) for rows in grouped.values()) >= 50
 
@@ -5131,6 +5471,16 @@ def main(argv: list[str] | None = None) -> int:
         ),
     )
     parser.add_argument(
+        "--diagnose-promoted",
+        action="store_true",
+        help=(
+            "Offline May-Dec 2026 diagnostic on the pinned promoted configuration: "
+            "baseline TP1-then-stop leg-pattern census by quarter (Q2/Q3/Q4), Fix A "
+            "(breakeven stop after TP1), Fix B grid (15m ATR% volatility floor), and "
+            "Fix A+B at the median floor. In-memory settings copies only"
+        ),
+    )
+    parser.add_argument(
         "--validate-core",
         action="store_true",
         help=(
@@ -5236,6 +5586,8 @@ def main(argv: list[str] | None = None) -> int:
     )
     if not frames:
         print(meta["error"] or "no bars", flush=True)
+        if args.diagnose_promoted:
+            return 1
         if args.validate_promoted:
             return 1
         if args.validate_core:
@@ -5255,6 +5607,52 @@ def main(argv: list[str] | None = None) -> int:
             meta,
         ))
         return 1
+
+    if args.diagnose_promoted:
+        import hashlib
+
+        settings_path = ROOT / "settings.json"
+
+        def _settings_hash() -> str:
+            try:
+                return hashlib.sha256(settings_path.read_bytes()).hexdigest()
+            except OSError:
+                return ""
+
+        promoted = promoted_settings(settings)
+        hash_before = _settings_hash()
+        steps_by_delta = build_sweep_steps(frames, promoted, deltas=(0.0,))
+        all_steps = steps_by_delta.get(0.0) or []
+        diag_steps = [
+            step
+            for step in all_steps
+            if step.time.astimezone(CT).date() >= DIAG_START
+        ]
+        print(
+            f"replay minutes: {len(diag_steps)} (May-Dec slice of {len(all_steps)})",
+            flush=True,
+        )
+        diag_rows, diag_info = run_promoted_diagnostic(
+            diag_steps,
+            settings,
+            commission=args.commission,
+            slippage_ticks=args.slippage_ticks,
+        )
+        meta["settings_sha256_before"] = hash_before
+        meta["settings_sha256_after"] = _settings_hash()
+        cache_meta = _load_cache_meta(
+            Path(args.bars_cache) if args.bars_cache else BACKTEST_BARS_CACHE_PATH
+        )
+        if cache_meta.get("spliced_contracts"):
+            meta["spliced_contracts"] = cache_meta["spliced_contracts"]
+        elif cache_meta.get("contracts"):
+            meta["spliced_contracts"] = {
+                root: [{"local_symbol": label}]
+                for root, label in (cache_meta.get("contracts") or {}).items()
+            }
+        print()
+        print(format_promoted_diagnostic(diag_rows, diag_info, meta))
+        return 0
 
     if args.validate_promoted:
         import hashlib

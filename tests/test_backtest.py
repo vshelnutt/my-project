@@ -23,6 +23,7 @@ from backtest import (
     SWEEP_MIN_STRETCHES,
     SWEEP_RSI_DELTAS,
     REGIME_CELLS,
+    REGIME_MORNING_AFTERNOON_WINDOWS,
     REGIME_WF_BOUNDARY,
     VALIDATE_CELLS,
     _daily_pnl_by_day,
@@ -68,8 +69,12 @@ from backtest import (
     _gap_overlaps_rth,
     _segment_contract,
     _trade_bucket_stats,
+    _pattern_stats,
+    _trade_leg_pattern,
     contract_roll_instant,
+    format_promoted_diagnostic,
     format_promoted_validation,
+    run_promoted_diagnostic,
     ibkr_segment_chunks,
     promoted_guard_mode,
     promoted_settings,
@@ -917,7 +922,7 @@ class IbkrCacheTests(unittest.TestCase):
 
 
 class PromotedValidationTests(unittest.TestCase):
-    def _promoted_steps(self, *, adx=10.0, hour=10):
+    def _promoted_steps(self, *, adx=10.0, hour=10, atr_pct=None):
         reference = 6000.0
         tick = FUTURE_TICK["MES"]
         fill = slip_price("BUY", reference, tick, 1)
@@ -926,6 +931,7 @@ class PromotedValidationTests(unittest.TestCase):
         )
         self.assertIsNotNone(bracket)
         adx15 = {"SPY": adx} if adx is not None else {}
+        atr15_pct = {"SPY": atr_pct} if atr_pct is not None else {}
         signal = Step(
             time=_at(hour, 0),
             bars={"SPY": Bar(reference, reference, reference, reference)},
@@ -934,6 +940,7 @@ class PromotedValidationTests(unittest.TestCase):
             trend5={},
             ema50={},
             adx15=dict(adx15),
+            atr15_pct=dict(atr15_pct),
         )
         fill_bar = Step(
             time=_at(hour, 1),
@@ -950,6 +957,7 @@ class PromotedValidationTests(unittest.TestCase):
             trend5={},
             ema50={},
             adx15=dict(adx15),
+            atr15_pct=dict(atr15_pct),
         )
         stop_bar = Step(
             time=_at(hour, 2),
@@ -959,6 +967,7 @@ class PromotedValidationTests(unittest.TestCase):
             trend5={},
             ema50={},
             adx15=dict(adx15),
+            atr15_pct=dict(atr15_pct),
         )
         return [signal, fill_bar, stop_bar]
 
@@ -1033,6 +1042,98 @@ class PromotedValidationTests(unittest.TestCase):
         self.assertAlmostEqual(stats["profit_factor"], 100.0 / 250.0)
         self.assertAlmostEqual(stats["max_drawdown"], 250.0)
         self.assertAlmostEqual(stats["worst_day"], -200.0)
+
+    def _simulate_promoted(self, steps, **extra):
+        promoted = promoted_settings(_settings())
+        kwargs = dict(
+            commission=COMMISSION,
+            slippage_ticks=1,
+            stop_pct=0.30,
+            target_pct=0.30,
+            trail_pct=0.0,
+            dynamic_tp2=False,
+            adx_max=25.0,
+            entry_windows=REGIME_MORNING_AFTERNOON_WINDOWS,
+        )
+        kwargs.update(extra)
+        return simulate(
+            steps, promoted, promoted_guard_mode(promoted), **kwargs
+        )
+
+    def test_breakeven_after_tp1_rescues_remaining_contracts(self):
+        reference = 6000.0
+        tick = FUTURE_TICK["MES"]
+        steps = self._promoted_steps()
+        # Third bar dips 5 points below entry: above the initial 0.30%
+        # stop (~18 points) but through breakeven.
+        steps[2].bars = {
+            "SPY": Bar(reference, reference, reference - 5.0, reference - 5.0)
+        }
+        baseline = self._simulate_promoted(steps)
+        self.assertEqual([leg["type"] for leg in baseline.trades[0]["legs"]], ["TP1", "FLATTEN"])
+
+        fixed = self._simulate_promoted(steps, breakeven_after_tp1=True)
+        legs = fixed.trades[0]["legs"]
+        self.assertEqual([leg["type"] for leg in legs], ["TP1", "STOP"])
+        self.assertEqual(legs[1]["qty"], 2)
+        # Breakeven stop fills at entry slipped one tick against the SELL.
+        self.assertEqual(legs[1]["price"], reference - tick)
+        self.assertGreater(fixed.trades[0]["pnl"], baseline.trades[0]["pnl"])
+
+    def test_atr_floor_blocks_low_vol_and_fails_closed(self):
+        low = self._simulate_promoted(
+            self._promoted_steps(atr_pct=0.10), atr15_min_pct=0.20
+        )
+        self.assertEqual(len(low.trades), 0)
+        self.assertGreater(low.blocks.get("SKIP_ATR_LOWVOL", 0), 0)
+
+        absent = self._simulate_promoted(
+            self._promoted_steps(atr_pct=None), atr15_min_pct=0.20
+        )
+        self.assertEqual(len(absent.trades), 0)
+        self.assertGreater(absent.blocks.get("SKIP_ATR_LOWVOL", 0), 0)
+
+        lively = self._simulate_promoted(
+            self._promoted_steps(atr_pct=0.30), atr15_min_pct=0.20
+        )
+        self.assertEqual(len(lively.trades), 1)
+
+    def test_leg_pattern_classification_and_pattern_stats(self):
+        def trade(types, pnl):
+            return {
+                "pnl": pnl,
+                "legs": [{"type": kind} for kind in types],
+            }
+
+        self.assertEqual(_trade_leg_pattern(trade(["TP1", "STOP"], 0)), "TP1 then STOP")
+        self.assertEqual(
+            _trade_leg_pattern(trade(["TP1", "TP2", "STOP"], 0)), "TP1+TP2 then exit"
+        )
+        self.assertEqual(_trade_leg_pattern(trade(["STOP"], 0)), "STOP (no TP1)")
+        self.assertEqual(_trade_leg_pattern(trade(["FLATTEN"], 0)), "FLATTEN (no TP1)")
+        stats = _pattern_stats(
+            [trade(["TP1", "STOP"], -10.0), trade(["TP1", "STOP"], 5.0), trade(["STOP"], -99.0)]
+        )
+        self.assertEqual(stats["TP1 then STOP"], {"trades": 2, "net_pnl": -5.0})
+        self.assertEqual(list(stats)[0], "TP1 then STOP")
+
+    def test_diagnostic_runner_variants_and_patterns(self):
+        rows, info = run_promoted_diagnostic(
+            self._promoted_steps(atr_pct=0.30),
+            _settings(),
+            commission=COMMISSION,
+            atr_floors=(0.20,),
+        )
+        self.assertEqual(
+            [row["label"] for row in rows],
+            ["Baseline", "Fix A BE-stop", "Fix B ATR>=0.2%", "Fix A+B ATR>=0.2%"],
+        )
+        self.assertEqual(rows[0]["buckets"]["2026-Q4"]["trades"], 1)
+        self.assertEqual(info["patterns"]["2026-Q4"]["TP1 then STOP"]["trades"], 1)
+        text = format_promoted_diagnostic(rows, info, {"source": "test"})
+        self.assertIn("TP1 then STOP", text)
+        self.assertIn("Fix B ATR>=0.2%", text)
+        self.assertIn("Baseline leg patterns by quarter", text)
 
 
 def _fake_result(label: str, trades: int, net_pnl: float, profit_factor: float) -> RunResult:

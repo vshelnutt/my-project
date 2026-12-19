@@ -381,6 +381,14 @@ concurrency toggle offers 1 Global / per-index caps.
   all profit is Q4 (Q3 −$4,358/62 PF 0.55); no trades before May (sparse
   substitute-contract data Dec–Apr). Verdict: forward paper evidence
   remains the judge; do not retune live values from this either.
+- Q3 diagnostic (2026-12-19, `--diagnose-promoted` on the May–Dec slice,
+  tests 340 passed): Q3 bleed is no-TP1 trades (32/62, −$8,561; STOP-no-TP1
+  18/−$6,820), not TP1 reversals (4/−$888). Fix A breakeven-after-TP1:
+  Q3 −$2,549 PF 0.73 but Q4 +$3,384 PF 1.53 (Full +$465) — rescues Q3,
+  kills Q4. Fix B 15m ATR% floor: ≥0.15% Full +$6,043/91 PF 1.51
+  MaxDD −$2,433 (Q3 −$1,185 PF 0.76, Q4 +$7,345 PF 2.51); ≥0.20% Full
+  +$6,947/59 PF 1.79. In-sample only — forward paper-validate any floor
+  before touching live values.
 - Full dated history (2026-12-14..19: front-month pin, scaled exits, EOD,
   flat-lock, standalone-exit root cause, watchdog, trend protection, basket
   ranking, backtester builds/runs): [docs/AGENTS_ARCHIVE.md](docs/AGENTS_ARCHIVE.md).
