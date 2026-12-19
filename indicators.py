@@ -128,6 +128,90 @@ def atr_last(highs, lows, closes, period: int = 14) -> float | None:
     return None
 
 
+def adx_series(highs, lows, closes, period: int = 14) -> list[float]:
+    """Wilder ADX aligned with the bars; NaN until seeded.
+
+    True range and +/-DM follow the same seed convention as
+    :func:`atr_series`: TR[0] = high-low, the first smoothed value at
+    index ``period - 1`` is the simple average of the first ``period``
+    values, and later values smooth Wilder-style. DX is seeded the same
+    way over its first ``period`` values, so the first finite ADX sits
+    at index ``2 * period - 2``. A non-finite bar inside a seed window
+    leaves the series NaN (callers fail closed on NaN).
+    """
+    high_list = _finite_floats(highs)
+    low_list = _finite_floats(lows)
+    close_list = _finite_floats(closes)
+    count = min(len(high_list), len(low_list), len(close_list))
+    out = [float("nan")] * count
+    if period < 1 or count < 2 * period - 1:
+        return out
+    true_ranges: list[float] = []
+    plus_dm: list[float] = []
+    minus_dm: list[float] = []
+    for i in range(count):
+        high, low = high_list[i], low_list[i]
+        if not (np.isfinite(high) and np.isfinite(low)):
+            true_ranges.append(float("nan"))
+            plus_dm.append(float("nan"))
+            minus_dm.append(float("nan"))
+            continue
+        if i == 0 or not np.isfinite(close_list[i - 1]):
+            true_ranges.append(high - low)
+        else:
+            prev_close = close_list[i - 1]
+            true_ranges.append(
+                max(high - low, abs(high - prev_close), abs(low - prev_close))
+            )
+        if i == 0 or not (
+            np.isfinite(high_list[i - 1]) and np.isfinite(low_list[i - 1])
+        ):
+            plus_dm.append(0.0)
+            minus_dm.append(0.0)
+            continue
+        up = high - high_list[i - 1]
+        down = low_list[i - 1] - low
+        plus_dm.append(up if (up > down and up > 0) else 0.0)
+        minus_dm.append(down if (down > up and down > 0) else 0.0)
+    seed = slice(0, period)
+    if (
+        any(np.isnan(value) for value in true_ranges[seed])
+        or any(np.isnan(value) for value in plus_dm[seed])
+        or any(np.isnan(value) for value in minus_dm[seed])
+    ):
+        return out
+    sm_tr = sum(true_ranges[seed]) / period
+    sm_plus = sum(plus_dm[seed]) / period
+    sm_minus = sum(minus_dm[seed]) / period
+    dx = [float("nan")] * count
+    for i in range(period - 1, count):
+        if i >= period:
+            sm_tr = sm_tr + (true_ranges[i] - sm_tr) / period
+            sm_plus = sm_plus + (plus_dm[i] - sm_plus) / period
+            sm_minus = sm_minus + (minus_dm[i] - sm_minus) / period
+        if np.isfinite(sm_tr) and sm_tr > 0:
+            pdi = 100.0 * sm_plus / sm_tr
+            mdi = 100.0 * sm_minus / sm_tr
+        elif np.isfinite(sm_tr):
+            pdi = 0.0
+            mdi = 0.0
+        else:
+            pdi = float("nan")
+            mdi = float("nan")
+        denom = pdi + mdi
+        if denom > 0:
+            dx[i] = 100.0 * abs(pdi - mdi) / denom
+        elif np.isfinite(denom):
+            dx[i] = 0.0
+    seed_index = 2 * period - 2
+    window = dx[period - 1 : seed_index + 1]
+    if len(window) == period and all(np.isfinite(value) for value in window):
+        out[seed_index] = sum(window) / period
+        for i in range(seed_index + 1, count):
+            out[i] = (out[i - 1] * (period - 1) + dx[i]) / period
+    return out
+
+
 def ema_slope(closes, period: int = 20, lookback: int = 3) -> float | None:
     """Per-bar EMA slope: (EMA[-1] - EMA[-1-lookback]) / lookback.
 

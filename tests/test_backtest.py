@@ -22,8 +22,11 @@ from backtest import (
     SWEEP_BRACKETS,
     SWEEP_MIN_STRETCHES,
     SWEEP_RSI_DELTAS,
+    REGIME_CELLS,
+    REGIME_WF_BOUNDARY,
     VALIDATE_CELLS,
     _daily_pnl_by_day,
+    _session_vwap_z_series,
     _max_consecutive_losing_days,
     _validate_arm_specs,
     build_sweep_steps,
@@ -40,7 +43,11 @@ from backtest import (
     _rank_sweep_entries,
     build_steps_fast,
     ema9_stretch_pct,
+    format_regime_sweep,
     format_sweep_core,
+    regime_block_reason,
+    run_regime_sweep,
+    split_steps_at,
     sweep_settings,
     _fetch_ibkr_24h,
     _ibkr_chunk_anchors,
@@ -988,6 +995,231 @@ class ValidationCoreTests(unittest.TestCase):
         self.assertIn("Worst Day", text)
 
 
+class RegimeFilterTests(unittest.TestCase):
+    def test_gate_boundaries(self):
+        morning = ((8 * 60 + 50, 11 * 60 + 30),)
+        # ADX gate: strictly below the threshold; missing fails closed.
+        self.assertIsNone(
+            regime_block_reason(direction="LONG", minute_of_day=600, adx15=19.9, vwap_z=None, adx_max=20.0)
+        )
+        self.assertEqual(
+            regime_block_reason(direction="LONG", minute_of_day=600, adx15=20.0, vwap_z=None, adx_max=20.0),
+            "SKIP_ADX_CHOP",
+        )
+        self.assertEqual(
+            regime_block_reason(direction="LONG", minute_of_day=600, adx15=None, vwap_z=None, adx_max=20.0),
+            "SKIP_ADX_CHOP",
+        )
+        # VWAP band: at-or-beyond passes, directional (LONG above VWAP fails).
+        self.assertIsNone(
+            regime_block_reason(direction="LONG", minute_of_day=600, adx15=None, vwap_z=-1.5, vwap_band=1.5)
+        )
+        self.assertEqual(
+            regime_block_reason(direction="LONG", minute_of_day=600, adx15=None, vwap_z=-1.49, vwap_band=1.5),
+            "SKIP_VWAP_BAND",
+        )
+        self.assertEqual(
+            regime_block_reason(direction="LONG", minute_of_day=600, adx15=None, vwap_z=2.0, vwap_band=1.5),
+            "SKIP_VWAP_BAND",
+        )
+        self.assertIsNone(
+            regime_block_reason(direction="SHORT", minute_of_day=600, adx15=None, vwap_z=2.5, vwap_band=2.5)
+        )
+        self.assertEqual(
+            regime_block_reason(direction="SHORT", minute_of_day=600, adx15=None, vwap_z=None, vwap_band=2.5),
+            "SKIP_VWAP_BAND",
+        )
+        # Windows: inclusive start and end minutes.
+        self.assertIsNone(
+            regime_block_reason(direction="LONG", minute_of_day=8 * 60 + 50, adx15=None, vwap_z=None, entry_windows=morning)
+        )
+        self.assertIsNone(
+            regime_block_reason(direction="LONG", minute_of_day=11 * 60 + 30, adx15=None, vwap_z=None, entry_windows=morning)
+        )
+        self.assertEqual(
+            regime_block_reason(direction="LONG", minute_of_day=11 * 60 + 31, adx15=None, vwap_z=None, entry_windows=morning),
+            "SKIP_RTH_WINDOW",
+        )
+        self.assertEqual(
+            regime_block_reason(direction="LONG", minute_of_day=8 * 60 + 49, adx15=None, vwap_z=None, entry_windows=morning),
+            "SKIP_RTH_WINDOW",
+        )
+        both = ((8 * 60 + 50, 11 * 60 + 30), (13 * 60 + 30, 14 * 60 + 45))
+        self.assertEqual(
+            regime_block_reason(direction="LONG", minute_of_day=12 * 60, adx15=None, vwap_z=None, entry_windows=both),
+            "SKIP_RTH_WINDOW",
+        )
+        self.assertIsNone(
+            regime_block_reason(direction="LONG", minute_of_day=14 * 60 + 45, adx15=None, vwap_z=None, entry_windows=both)
+        )
+        self.assertIsNone(
+            regime_block_reason(direction="LONG", minute_of_day=600, adx15=None, vwap_z=None)
+        )
+
+    def test_session_vwap_z_excludes_pre_session_and_resets_daily(self):
+        # December: CT is UTC-6, so 08:28 CT opens at 14:28 UTC.
+        base = pd.Timestamp("2026-12-14T14:28:00", tz="UTC")
+        rows = []
+        for index, price in enumerate([50.0, 100.0, 100.0, 100.0, 90.0]):
+            rows.append(
+                {
+                    "date": base + pd.Timedelta(minutes=index),
+                    "open": price,
+                    "high": price,
+                    "low": price,
+                    "close": price,
+                }
+            )
+        rows.append(
+            {
+                "date": pd.Timestamp("2026-12-15T14:30:00", tz="UTC"),
+                "open": 100.0,
+                "high": 100.0,
+                "low": 100.0,
+                "close": 100.0,
+            }
+        )
+        zscores = _session_vwap_z_series(pd.DataFrame(rows))
+        self.assertTrue(pd.isna(zscores[0]))
+        self.assertTrue(pd.isna(zscores[1]))
+        self.assertTrue(pd.isna(zscores[2]))
+        # Session typicals [100, 100, 90]: VWAP 96.67, sigma 4.714, z = -sqrt(2).
+        self.assertAlmostEqual(float(zscores[4]), -(2 ** 0.5), places=4)
+        self.assertTrue(pd.isna(zscores[5]))
+
+    def test_split_steps_at_boundary(self):
+        def step(day, month):
+            return Step(
+                time=datetime(2026, month, day, 10, 0, tzinfo=CT),
+                bars={},
+                alerts=[],
+                rows=[],
+                trend5={},
+                ema50={},
+            )
+
+        steps = [step(16, 11), step(17, 11), step(18, 11)]
+        is_steps, oos_steps, is_dates, oos_dates = split_steps_at(steps, date(2026, 11, 17))
+        self.assertEqual([day.isoformat() for day in is_dates], ["2026-11-16"])
+        self.assertEqual([day.isoformat() for day in oos_dates], ["2026-11-17", "2026-11-18"])
+        self.assertEqual(len(is_steps), 1)
+        self.assertEqual(len(oos_steps), 2)
+        self.assertEqual(REGIME_WF_BOUNDARY, date(2026, 11, 17))
+        self.assertEqual(
+            REGIME_CELLS,
+            (
+                ("Symmetric 30/70", "Symmetric", 0.0, 0.0),
+                ("Symmetric 25/75", "Symmetric", 5.0, 0.0),
+            ),
+        )
+
+    def _regime_steps(self, *, adx15=None, vwap_z=None, hour=10, minute=0):
+        reference = 6000.0
+        tick = FUTURE_TICK["MES"]
+        fill = slip_price("BUY", reference, tick, 1)
+        bracket = anchor_bracket("SPY", "BUY", reference, fill, None, 0.30, 0.30)
+        self.assertIsNotNone(bracket)
+        signal = Step(
+            time=_at(hour, minute),
+            bars={"SPY": Bar(reference, reference, reference, reference)},
+            alerts=[_alert("SPY", "LONG", reference)],
+            rows=[_row("SPY", reference, 20.0)],
+            trend5={},
+            ema50={},
+            adx15={} if adx15 is None else {"SPY": float(adx15)},
+            vwap_z={} if vwap_z is None else {"SPY": float(vwap_z)},
+        )
+        fill_bar = Step(
+            time=_at(hour, minute + 1),
+            bars={"SPY": Bar(reference, bracket["tp1"], bracket["stop"] + tick, reference)},
+            alerts=[],
+            rows=[],
+            trend5={},
+            ema50={},
+        )
+        stop_bar = Step(
+            time=_at(hour, minute + 2),
+            bars={"SPY": Bar(reference, reference, bracket["stop"] - 1.0, reference)},
+            alerts=[],
+            rows=[],
+            trend5={},
+            ema50={},
+        )
+        return [signal, fill_bar, stop_bar]
+
+    def test_simulate_regime_gate_blocks_and_allows(self):
+        baseline = GuardMode("baseline", False, False, False, max_same_side=3)
+        plain = simulate(self._regime_steps(), _settings(), baseline, commission=COMMISSION)
+        self.assertEqual(len(plain.trades), 1)
+
+        blocked = simulate(
+            self._regime_steps(adx15=25.0), _settings(), baseline,
+            commission=COMMISSION, adx_max=20.0,
+        )
+        self.assertEqual(len(blocked.trades), 0)
+        self.assertGreaterEqual(blocked.blocks["SKIP_ADX_CHOP"], 1)
+
+        allowed = simulate(
+            self._regime_steps(adx15=15.0), _settings(), baseline,
+            commission=COMMISSION, adx_max=20.0,
+        )
+        self.assertEqual(len(allowed.trades), 1)
+
+        missing = simulate(
+            self._regime_steps(), _settings(), baseline,
+            commission=COMMISSION, adx_max=20.0,
+        )
+        self.assertEqual(len(missing.trades), 0)
+
+        vwap_allowed = simulate(
+            self._regime_steps(vwap_z=-2.0), _settings(), baseline,
+            commission=COMMISSION, vwap_band=1.5,
+        )
+        self.assertEqual(len(vwap_allowed.trades), 1)
+        vwap_blocked = simulate(
+            self._regime_steps(vwap_z=-1.0), _settings(), baseline,
+            commission=COMMISSION, vwap_band=1.5,
+        )
+        self.assertEqual(len(vwap_blocked.trades), 0)
+        self.assertGreaterEqual(vwap_blocked.blocks["SKIP_VWAP_BAND"], 1)
+        vwap_wrong_side = simulate(
+            self._regime_steps(vwap_z=2.0), _settings(), baseline,
+            commission=COMMISSION, vwap_band=1.5,
+        )
+        self.assertEqual(len(vwap_wrong_side.trades), 0)
+
+        window_blocked = simulate(
+            self._regime_steps(hour=12), _settings(), baseline,
+            commission=COMMISSION, entry_windows=((8 * 60 + 50, 11 * 60 + 30),),
+        )
+        self.assertEqual(len(window_blocked.trades), 0)
+        self.assertGreaterEqual(window_blocked.blocks["SKIP_RTH_WINDOW"], 1)
+
+    def test_run_regime_sweep_smoke(self):
+        steps = self._regime_steps(adx15=25.0)
+        rows, info = run_regime_sweep(
+            {0.0: steps, 5.0: steps}, _settings(), commission=COMMISSION
+        )
+        # 2 cells x (9 distinct variants x 3 periods + 3 Full-RTH alias rows).
+        self.assertEqual(len(rows), 60)
+        adx_blocked = [
+            row for row in rows
+            if row.variant == "ADX15 < 20" and row.period_key == "Full"
+        ]
+        self.assertEqual(len(adx_blocked), 2)
+        self.assertTrue(all(len(row.result.trades) == 0 for row in adx_blocked))
+        baseline_full = [
+            row for row in rows
+            if row.variant == "No regime filter" and row.period_key == "Full"
+        ]
+        self.assertTrue(all(len(row.result.trades) == 1 for row in baseline_full))
+        self.assertEqual([day.isoformat() for day in info["oos_sessions"]], ["2026-12-14"])
+        text = format_regime_sweep(rows, None, info)
+        self.assertIn("Both halves profitable", text)
+        self.assertIn("Worst Day", text)
+        self.assertIn("ADX15 < 20", text)
+
+
 class SweepCoreMainTests(unittest.TestCase):
     def test_main_sweep_core_runs_offline_and_keeps_settings_file(self):
         import io
@@ -1044,6 +1276,33 @@ class SweepCoreMainTests(unittest.TestCase):
         self.assertIn("walk-forward", text)
         after = settings_path.read_bytes() if settings_path.exists() else None
         self.assertEqual(before, after)
+
+    def test_main_sweep_regime_runs_offline_and_keeps_settings_file(self):
+        import io
+        from contextlib import redirect_stdout
+        from pathlib import Path as _Path
+
+        import backtest as backtest_module
+
+        settings_path = _Path(__file__).resolve().parent.parent / "settings.json"
+        before = settings_path.read_bytes() if settings_path.exists() else None
+        frames = synthesize_frames([date(2026, 12, 14), date(2026, 12, 15)])
+        meta = {
+            "source": "synthetic",
+            "bars_cache": None,
+            "bars": {symbol: len(frames[symbol]) for symbol in TRADE_SYMBOLS},
+            "sessions": "2026-12-14 .. 2026-12-15 (2 sessions)",
+            "error": None,
+        }
+        output = io.StringIO()
+        with mock.patch.object(backtest_module, "load_market_data", return_value=(frames, meta)):
+            with redirect_stdout(output):
+                code = backtest_module.main(["--sweep-regime", "--synthetic-days", "0"])
+        self.assertEqual(code, 0)
+        text = output.getvalue()
+        self.assertIn("Regime sweep", text)
+        self.assertIn("Both halves profitable", text)
+        self.assertIn("ADX15 < 20", text)
         after = settings_path.read_bytes() if settings_path.exists() else None
         self.assertEqual(before, after)
 

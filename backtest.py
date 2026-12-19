@@ -38,7 +38,16 @@ TP2 at its static target, and never writes ``settings.json``.
 ``--validate-core`` re-runs the top sweep cells under isolated guard arms
 (slope off / 0.45 / 0.60 / live, static vs dynamic TP2) and a chronological
 first-half/second-half walk-forward split with worst-day and
-consecutive-losing-day stats.
+consecutive-losing-day stats. ``--sweep-regime`` tests three independent
+entry filters on the wide/symmetric candidate cells and reports each one
+split across the IS/OOS walk-forward halves plus the full period: A) a
+15-minute ADX(14) chop gate (entries only below the threshold), B) a
+session-VWAP band requirement (LONG only at or beyond -k sigma, SHORT
+mirrored), and C) restricted RTH entry windows. Regime inputs are
+precomputed over the full bar history with no lookahead (last completed
+15m bar; session VWAP from completed bars only) and the gate runs before
+basket ranking, so a filtered setup never consumes the per-direction
+slot.
 
 Data stays on disk. ``auto`` reads ``backtest_bars_cache.json`` (real
 24-hour Globex + RTH 1m bars, ``useRTH=False``) when present, else
@@ -81,7 +90,7 @@ from config import (
     TRADE_SYMBOLS,
 )
 from data_fetcher import resample_ohlc
-from indicators import atr_series, calculate_heikin_ashi, calculate_rsi_on_ha, ema_series
+from indicators import adx_series, atr_series, calculate_heikin_ashi, calculate_rsi_on_ha, ema_series
 from macd_curl import alerts_from_directions, calculate_macd, macd_snapshot
 from master_entry import MasterBook, advance_book, entry_views
 from settings_store import coerce_settings, load_settings
@@ -202,6 +211,34 @@ VALIDATE_WF_ARM_KEYS = (
     "protected_static",
 )
 
+# --- Regime sweep (--sweep-regime): three independent entry filters. ---
+# Candidate cells are (label, bracket name from SWEEP_BRACKETS, RSI delta,
+# min EMA9 stretch %). Both are the symmetric 0.30/0.30/0% bracket at the
+# live (30/70) and stricter (25/75) RSI levels, stretch 0.
+REGIME_CELLS = (
+    ("Symmetric 30/70", "Symmetric", 0.0, 0.0),
+    ("Symmetric 25/75", "Symmetric", 5.0, 0.0),
+)
+REGIME_ADX_MINUTES = 15
+REGIME_ADX_THRESHOLDS = (20.0, 25.0, 30.0)
+REGIME_VWAP_BANDS = (1.5, 2.0, 2.5)
+# Session VWAP anchors at the RTH open (08:30 CT). The bar cache carries
+# no volume, so VWAP and its sigma are equal-weighted over typical prices.
+REGIME_VWAP_SESSION_START_MIN = 8 * 60 + 30
+# Walk-forward boundary: IS is every session before this date, OOS from
+# this date on. On the 46-session cache (2026-10-15..12-17) that is
+# exactly the chronological half split (23 + 23 sessions).
+REGIME_WF_BOUNDARY = date(2026, 11, 17)
+# Entry-window minutes are CT minutes-of-day, inclusive at both ends
+# (the same convention as trader.in_entry_window). None = no extra
+# restriction beyond the live RTH entry window in decide_entry.
+REGIME_MORNING_WINDOW = ((8 * 60 + 50, 11 * 60 + 30),)
+REGIME_MORNING_AFTERNOON_WINDOWS = (
+    (8 * 60 + 50, 11 * 60 + 30),
+    (13 * 60 + 30, 14 * 60 + 45),
+)
+REGIME_BLOCK_TOKENS = ("SKIP_ADX_CHOP", "SKIP_VWAP_BAND", "SKIP_RTH_WINDOW")
+
 
 @dataclass(frozen=True)
 class GuardMode:
@@ -235,6 +272,11 @@ class Step:
     rows: list[dict]
     trend5: dict[str, dict]
     ema50: dict[str, float]
+    # Regime inputs at this completed minute, per symbol, attached by
+    # both step builders. Absent means unavailable (warmup / zero
+    # session sigma); an armed regime gate fails closed on absent values.
+    adx15: dict[str, float] = field(default_factory=dict)
+    vwap_z: dict[str, float] = field(default_factory=dict)
 
 
 @dataclass
@@ -734,6 +776,10 @@ def build_steps(frames: dict[str, pd.DataFrame], settings: dict) -> list[Step]:
     }
     steps: list[Step] = []
     clock = _clock(frames)
+    clock_ns = np.array([int(stamp.value) for stamp in clock], dtype=np.int64)
+    regime_by_symbol = {
+        symbol: _regime_clock_series(frame, clock_ns) for symbol, frame in frames.items()
+    }
     last_day = None
     total = len(clock)
     for index, as_of in enumerate(clock):
@@ -751,6 +797,8 @@ def build_steps(frames: dict[str, pd.DataFrame], settings: dict) -> list[Step]:
         trend5: dict[str, dict] = {}
         ema50: dict[str, float] = {}
         bars: dict[str, Bar] = {}
+        step_adx15: dict[str, float] = {}
+        step_vwap_z: dict[str, float] = {}
         for row in rows:
             symbol = row.get("symbol")
             if not symbol:
@@ -771,7 +819,26 @@ def build_steps(frames: dict[str, pd.DataFrame], settings: dict) -> list[Step]:
             bar = _closing_bar((sliced.get(symbol) or {}).get(1), as_of)
             if bar is not None:
                 bars[symbol] = bar
-        steps.append(Step(time=ct, bars=bars, alerts=ready, rows=rows, trend5=trend5, ema50=ema50))
+            adx_clock, z_clock = regime_by_symbol.get(symbol, (None, None))
+            if adx_clock is not None:
+                adx_value = float(adx_clock[index])
+                if math.isfinite(adx_value):
+                    step_adx15[symbol] = adx_value
+                z_value = float(z_clock[index])
+                if math.isfinite(z_value):
+                    step_vwap_z[symbol] = z_value
+        steps.append(
+            Step(
+                time=ct,
+                bars=bars,
+                alerts=ready,
+                rows=rows,
+                trend5=trend5,
+                ema50=ema50,
+                adx15=step_adx15,
+                vwap_z=step_vwap_z,
+            )
+        )
     return steps
 
 
@@ -820,6 +887,142 @@ def _avg_range_array(highs: np.ndarray, lows: np.ndarray, lookback: int = 20) ->
     averaged = (cumulative[index] - cumulative[start]) / window
     averaged[0] = ranges[0]
     return averaged
+
+
+def _session_vwap_z_series(frame_1m: pd.DataFrame) -> np.ndarray:
+    """Per-bar session-VWAP z-scores from completed 1m bars.
+
+    The session anchors at 08:30 CT each Chicago date; earlier bars and
+    prior dates never enter the cumulative. The cache carries no volume,
+    so VWAP is the equal-weighted mean of typical prices
+    ``(high + low + close) / 3`` and sigma is the matching population
+    standard deviation. ``z[i] = (close[i] - VWAP[i]) / sigma[i]`` over
+    bars up to and including ``i``; NaN before the session open, on the
+    first session bar, and whenever sigma is zero.
+    """
+    highs = frame_1m["high"].to_numpy(dtype=float)
+    lows = frame_1m["low"].to_numpy(dtype=float)
+    closes = frame_1m["close"].to_numpy(dtype=float)
+    count = len(closes)
+    zscores = np.full(count, np.nan)
+    if count == 0:
+        return zscores
+    stamps = pd.to_datetime(frame_1m["date"], utc=True).dt.tz_convert(CT)
+    minutes = (stamps.dt.hour * 60 + stamps.dt.minute).to_numpy(dtype=np.int64)
+    days = np.array([day.toordinal() for day in stamps.dt.date], dtype=np.int64)
+    typical = (highs + lows + closes) / 3.0
+    current_day = None
+    bar_count = 0
+    total = 0.0
+    total_sq = 0.0
+    for index in range(count):
+        day = int(days[index])
+        if day != current_day:
+            current_day = day
+            bar_count = 0
+            total = 0.0
+            total_sq = 0.0
+        if int(minutes[index]) < REGIME_VWAP_SESSION_START_MIN:
+            continue
+        price = float(typical[index])
+        bar_count += 1
+        total += price
+        total_sq += price * price
+        if bar_count < 2:
+            continue
+        vwap = total / bar_count
+        variance = total_sq / bar_count - vwap * vwap
+        if variance > 0:
+            zscores[index] = (float(closes[index]) - vwap) / math.sqrt(variance)
+    return zscores
+
+
+def _regime_clock_series(
+    frame_1m: pd.DataFrame | None, clock_ns: np.ndarray
+) -> tuple[np.ndarray, np.ndarray]:
+    """(ADX15, session-VWAP z) aligned to the replay clock, no lookahead.
+
+    ADX comes from the last completed 15m bar at each clock minute
+    (``resample_ohlc`` buckets + Wilder ADX(14)); the z-score comes
+    from the 1m bar closing exactly at the clock minute. Unavailable
+    values stay NaN.
+    """
+    size = len(clock_ns)
+    adx_clock = np.full(size, np.nan)
+    z_clock = np.full(size, np.nan)
+    if frame_1m is None or getattr(frame_1m, "empty", True) or size == 0:
+        return adx_clock, z_clock
+    frame15 = resample_ohlc(frame_1m, REGIME_ADX_MINUTES)
+    if frame15 is not None and not frame15.empty:
+        adx = np.asarray(
+            adx_series(frame15["high"], frame15["low"], frame15["close"], 14),
+            dtype=float,
+        )
+        opens15 = (
+            pd.to_datetime(frame15["date"], utc=True)
+            .to_numpy(dtype="datetime64[ns]")
+            .astype(np.int64)
+        )
+        closes15 = opens15 + int(REGIME_ADX_MINUTES) * 60 * 1_000_000_000
+        idx15 = np.searchsorted(closes15, clock_ns, side="right") - 1
+        ok = idx15 >= 0
+        if ok.any():
+            adx_clock[ok] = adx[idx15[ok]]
+    zscores = _session_vwap_z_series(frame_1m)
+    opens1 = (
+        pd.to_datetime(frame_1m["date"], utc=True)
+        .to_numpy(dtype="datetime64[ns]")
+        .astype(np.int64)
+    )
+    targets = clock_ns - 60 * 1_000_000_000
+    positions = np.searchsorted(opens1, targets)
+    in_range = positions < len(opens1)
+    exact = np.full(size, -1, dtype=np.int64)
+    hits = np.zeros(size, dtype=bool)
+    hits[in_range] = opens1[positions[in_range]] == targets[in_range]
+    exact[hits] = positions[hits]
+    found = exact >= 0
+    if found.any():
+        z_clock[found] = zscores[exact[found]]
+    return adx_clock, z_clock
+
+
+def regime_block_reason(
+    *,
+    direction: str | None,
+    minute_of_day: int,
+    adx15: float | None,
+    vwap_z: float | None,
+    adx_max: float | None = None,
+    vwap_band: float | None = None,
+    entry_windows: tuple[tuple[int, int], ...] | None = None,
+) -> str | None:
+    """Regime gate for one alert; None allows, else the SKIP token.
+
+    Precedence is window, then ADX, then VWAP (block counts only, the
+    filters are tested independently). Windows are CT minutes-of-day
+    inclusive at both ends. The ADX gate allows only strictly below
+    ``adx_max``. The VWAP band is directional: LONG needs
+    ``z <= -band``, SHORT mirrors. Unavailable ADX/z fails closed.
+    """
+    if entry_windows is not None:
+        minute = int(minute_of_day)
+        if not any(int(start) <= minute <= int(end) for start, end in entry_windows):
+            return "SKIP_RTH_WINDOW"
+    if adx_max is not None:
+        if adx15 is None or not math.isfinite(float(adx15)) or not float(adx15) < float(adx_max):
+            return "SKIP_ADX_CHOP"
+    if vwap_band is not None:
+        if vwap_z is None or not math.isfinite(float(vwap_z)):
+            return "SKIP_VWAP_BAND"
+        band = float(vwap_band)
+        z_value = float(vwap_z)
+        if direction == "LONG" and z_value <= -band:
+            return None
+        if direction == "SHORT" and z_value >= band:
+            return None
+        return "SKIP_VWAP_BAND"
+    return None
 
 
 class _FastReadings:
@@ -874,12 +1077,15 @@ class _FastReadings:
                 - 1
                 for minutes in (3, 5)
             }
+            adx15_clock, vwap_z_clock = _regime_clock_series(frame_1m, self.clock_ns)
             self.symbols[symbol] = {
                 "tf": per_tf,
                 "idx": idx,
                 "exact1": exact,
                 "idx_at_1m": idx_at_1m,
                 "frame1": frame_1m,
+                "adx15_clock": adx15_clock,
+                "vwap_z_clock": vwap_z_clock,
             }
 
     @staticmethod
@@ -1186,6 +1392,8 @@ class _FastReadings:
             trend5: dict[str, dict] = {}
             ema50: dict[str, float] = {}
             bars: dict[str, Bar] = {}
+            step_adx15: dict[str, float] = {}
+            step_vwap_z: dict[str, float] = {}
             for row in rows:
                 symbol = row.get("symbol")
                 if not symbol:
@@ -1214,7 +1422,24 @@ class _FastReadings:
                             float(tf1["low"][exact_index]),
                             float(tf1["close"][exact_index]),
                         )
-            steps.append(Step(time=ct, bars=bars, alerts=ready, rows=rows, trend5=trend5, ema50=ema50))
+                    adx_value = float(data["adx15_clock"][clock_index])
+                    if math.isfinite(adx_value):
+                        step_adx15[symbol] = adx_value
+                    z_value = float(data["vwap_z_clock"][clock_index])
+                    if math.isfinite(z_value):
+                        step_vwap_z[symbol] = z_value
+            steps.append(
+                Step(
+                    time=ct,
+                    bars=bars,
+                    alerts=ready,
+                    rows=rows,
+                    trend5=trend5,
+                    ema50=ema50,
+                    adx15=step_adx15,
+                    vwap_z=step_vwap_z,
+                )
+            )
         return steps
 
 
@@ -1223,15 +1448,20 @@ def build_steps_fast(frames: dict[str, pd.DataFrame], settings: dict) -> list[St
     return _FastReadings(frames).steps_for(settings)
 
 
-def build_sweep_steps(frames: dict[str, pd.DataFrame], base_settings: dict) -> dict[float, list[Step]]:
+def build_sweep_steps(
+    frames: dict[str, pd.DataFrame],
+    base_settings: dict,
+    deltas=None,
+) -> dict[float, list[Step]]:
     """Steps per sweep RSI delta; fast readings once, slow replay only as fallback."""
     try:
         readings: _FastReadings | None = _FastReadings(frames)
     except Exception as exc:
         print(f"fast sweep readings unavailable ({exc}); falling back to per-level replay", flush=True)
         readings = None
+    levels = SWEEP_RSI_DELTAS if deltas is None else tuple(float(level) for level in deltas)
     steps_by_delta: dict[float, list[Step]] = {}
-    for delta in SWEEP_RSI_DELTAS:
+    for delta in levels:
         delta_settings = sweep_settings(base_settings, float(delta))
         steps_by_delta[float(delta)] = (
             readings.steps_for(delta_settings) if readings is not None else build_steps(frames, delta_settings)
@@ -1400,6 +1630,9 @@ def simulate(
     trail_pct: float | None = None,
     dynamic_tp2: bool = True,
     min_ema9_stretch_pct: float = 0.0,
+    adx_max: float | None = None,
+    vwap_band: float | None = None,
+    entry_windows: tuple[tuple[int, int], ...] | None = None,
 ) -> RunResult:
     """Execute ``steps`` under one guard mode. Pure: no sockets, no files.
 
@@ -1409,12 +1642,14 @@ def simulate(
     validation would otherwise restore). ``dynamic_tp2=False`` holds TP2
     at the static full target; ``min_ema9_stretch_pct`` requires the
     minimum 1m EMA9 stretch (see :func:`ema9_stretch_pct`) before entry.
+    ``adx_max`` / ``vwap_band`` / ``entry_windows`` arm the regime gate
+    (see :func:`regime_block_reason`); all default off.
     """
     active = coerce_settings(settings)
     eff_stop_pct = float(active["STOP_LOSS_PCT"]) if stop_pct is None else float(stop_pct)
     eff_target_pct = float(active["TAKE_PROFIT_PCT"]) if target_pct is None else float(target_pct)
     eff_trail_pct = float(active["TRAIL_PCT"]) if trail_pct is None else float(trail_pct)
-    blocks = {token: 0 for token in GUARD_TOKENS}
+    blocks = {token: 0 for token in (*GUARD_TOKENS, *REGIME_BLOCK_TOKENS)}
     positions: dict[str, _Position] = {}
     pending: dict[str, _Pending] = {}
     closed_trades: list[dict] = []
@@ -1565,6 +1800,9 @@ def simulate(
                 step, active, guards, positions, pending, closed_trades,
                 last_order, cooldowns, daily_realized, halted, blocks,
                 min_ema9_stretch_pct=min_ema9_stretch_pct,
+                adx_max=adx_max,
+                vwap_band=vwap_band,
+                entry_windows=entry_windows,
             )
 
         nxt = steps[index + 1] if index + 1 < len(steps) else None
@@ -1609,16 +1847,49 @@ def _enter(
     halted: bool,
     blocks: dict[str, int],
     min_ema9_stretch_pct: float = 0.0,
+    adx_max: float | None = None,
+    vwap_band: float | None = None,
+    entry_windows: tuple[tuple[int, int], ...] | None = None,
 ) -> None:
     if not step.alerts:
         return
+    alerts_for_basket = step.alerts
+    if adx_max is not None or vwap_band is not None or entry_windows is not None:
+        # Regime gate runs before basket ranking, so a filtered setup
+        # never consumes the per-direction slot it would have lost on.
+        minute = _minute_of(step.time)
+        adx15_by_symbol = getattr(step, "adx15", {}) or {}
+        vwap_z_by_symbol = getattr(step, "vwap_z", {}) or {}
+        eligible: list[dict] = []
+        for alert in step.alerts:
+            parsed = intent_from_alert(alert)
+            if parsed is None:
+                eligible.append(alert)
+                continue
+            symbol, side = parsed
+            reason = regime_block_reason(
+                direction="LONG" if side == "BUY" else "SHORT",
+                minute_of_day=minute,
+                adx15=adx15_by_symbol.get(symbol),
+                vwap_z=vwap_z_by_symbol.get(symbol),
+                adx_max=adx_max,
+                vwap_band=vwap_band,
+                entry_windows=entry_windows,
+            )
+            if reason is not None:
+                blocks[reason] = blocks.get(reason, 0) + 1
+                continue
+            eligible.append(alert)
+        alerts_for_basket = eligible
+        if not alerts_for_basket:
+            return
     counts = {"LONG": 0, "SHORT": 0}
     for pos in positions.values():
         counts[pos.direction] = counts.get(pos.direction, 0) + 1
     for order in pending.values():
         counts[order.direction] = counts.get(order.direction, 0) + 1
     selected, skipped = select_basket_candidates(
-        step.alerts,
+        alerts_for_basket,
         step.rows,
         settings,
         open_side_counts=counts,
@@ -2467,6 +2738,276 @@ def format_validation(
     return "\n".join(lines)
 
 
+def split_steps_at(
+    steps: list[Step], boundary: date
+) -> tuple[list[Step], list[Step], list, list]:
+    """Split steps at a Chicago-date boundary (IS before, OOS from it on)."""
+    dates = sorted({step.time.astimezone(CT).date() for step in steps})
+    is_dates = [day for day in dates if day < boundary]
+    oos_dates = [day for day in dates if day >= boundary]
+    is_set = set(is_dates)
+    is_steps = [step for step in steps if step.time.astimezone(CT).date() in is_set]
+    oos_steps = [step for step in steps if step.time.astimezone(CT).date() not in is_set]
+    return is_steps, oos_steps, is_dates, oos_dates
+
+
+@dataclass
+class RegimeRow:
+    """One regime-sweep cell: candidate x filter variant x period."""
+
+    cell: str
+    detail: str
+    filter_name: str
+    variant: str
+    period_key: str
+    result: RunResult
+    worst_day: float
+
+
+def _regime_variant_specs() -> list[tuple[str, str, dict]]:
+    """Distinct simulations per candidate: baseline + A/B/C variants."""
+    specs: list[tuple[str, str, dict]] = [("Baseline", "No regime filter", {})]
+    for threshold in REGIME_ADX_THRESHOLDS:
+        specs.append(
+            (
+                "A \u00b7 ADX15 chop gate",
+                f"ADX15 < {float(threshold):g}",
+                {"adx_max": float(threshold)},
+            )
+        )
+    for band in REGIME_VWAP_BANDS:
+        specs.append(
+            (
+                "B \u00b7 Session VWAP band",
+                f"LONG z <= -{float(band):g}\u03c3 / SHORT z >= {float(band):g}\u03c3",
+                {"vwap_band": float(band)},
+            )
+        )
+    specs.append(
+        (
+            "C \u00b7 RTH windows",
+            "Morning 08:50-11:30 CT",
+            {"entry_windows": REGIME_MORNING_WINDOW},
+        )
+    )
+    specs.append(
+        (
+            "C \u00b7 RTH windows",
+            "Morning+Afternoon 08:50-11:30 & 13:30-14:45 CT",
+            {"entry_windows": REGIME_MORNING_AFTERNOON_WINDOWS},
+        )
+    )
+    return specs
+
+
+def _regime_worst_day(result: RunResult) -> float:
+    daily = _daily_pnl_by_day(result.trades)
+    return float(min(0.0, min(daily.values()))) if daily else 0.0
+
+
+def run_regime_sweep(
+    steps_by_delta: dict,
+    settings: dict,
+    *,
+    commission: float = DEFAULT_COMMISSION_PER_CONTRACT,
+    slippage_ticks: int = DEFAULT_SLIPPAGE_TICKS,
+) -> tuple[list[RegimeRow], dict]:
+    """Independent regime filters on the candidate cells, IS/OOS split.
+
+    Every variant runs on the unguarded baseline (guards off, same-side
+    cap 3, static TP2) so the filter is the only difference from its
+    baseline row. Each distinct variant is simulated three times: full
+    period, IS slice, and OOS slice at :data:`REGIME_WF_BOUNDARY`.
+    Filter C's "Full RTH" row reuses the baseline result (the live
+    08:45-14:55 entry window is already enforced by ``decide_entry``).
+    """
+    bracket_map = {name: (stop, target, trail) for name, stop, target, trail in SWEEP_BRACKETS}
+    rows: list[RegimeRow] = []
+    info: dict = {
+        "all_sessions": [],
+        "is_sessions": [],
+        "oos_sessions": [],
+        "boundary": REGIME_WF_BOUNDARY,
+    }
+    for cell_label, bracket_name, delta, stretch in REGIME_CELLS:
+        steps_all = steps_by_delta.get(float(delta)) or steps_by_delta.get(delta) or []
+        delta_settings = sweep_settings(settings, float(delta))
+        stop_pct, target_pct, trail_pct = bracket_map[bracket_name]
+        baseline_mode, _protected_mode = comparison_modes(delta_settings)
+        is_steps, oos_steps, is_dates, oos_dates = split_steps_at(
+            steps_all, REGIME_WF_BOUNDARY
+        )
+        if not info["all_sessions"]:
+            info["all_sessions"] = is_dates + oos_dates
+            info["is_sessions"] = is_dates
+            info["oos_sessions"] = oos_dates
+        detail = (
+            f"{bracket_name} {float(stop_pct):g}/{float(target_pct):g}/"
+            f"{float(trail_pct):g}% \u00b7 RSI {float(delta_settings['RSI_OVERSOLD']):g}/"
+            f"{float(delta_settings['RSI_OVERBOUGHT']):g} \u00b7 stretch {float(stretch):.2f}%"
+        )
+        period_steps = (("Full", steps_all), ("IS", is_steps), ("OOS", oos_steps))
+        baseline_results: dict[str, RunResult] = {}
+        for filter_name, variant, extra in _regime_variant_specs():
+            sim_kwargs = dict(
+                commission=commission,
+                slippage_ticks=slippage_ticks,
+                stop_pct=float(stop_pct),
+                target_pct=float(target_pct),
+                trail_pct=float(trail_pct),
+                dynamic_tp2=False,
+                min_ema9_stretch_pct=float(stretch),
+                **extra,
+            )
+            made: dict[str, RunResult] = {}
+            for period_key, period_steps_list in period_steps:
+                result = simulate(period_steps_list, delta_settings, baseline_mode, **sim_kwargs)
+                result.label = f"{cell_label} | {variant} | {period_key}"
+                made[period_key] = result
+                rows.append(
+                    RegimeRow(
+                        cell=cell_label,
+                        detail=detail,
+                        filter_name=filter_name,
+                        variant=variant,
+                        period_key=period_key,
+                        result=result,
+                        worst_day=_regime_worst_day(result),
+                    )
+                )
+            if filter_name == "Baseline":
+                baseline_results = made
+        for period_key, _period_steps_list in period_steps:
+            result = baseline_results[period_key]
+            rows.append(
+                RegimeRow(
+                    cell=cell_label,
+                    detail=detail,
+                    filter_name="C \u00b7 RTH windows",
+                    variant="Full RTH (live window)",
+                    period_key=period_key,
+                    result=result,
+                    worst_day=_regime_worst_day(result),
+                )
+            )
+    return rows, info
+
+
+def _regime_period_label(period_key: str, info: dict | None) -> str:
+    info = info or {}
+    if period_key == "IS":
+        dates = info.get("is_sessions") or []
+        suffix = f"{dates[0].isoformat()}..{dates[-1].isoformat()} ({len(dates)})" if dates else "none"
+        return f"IS {suffix}"
+    if period_key == "OOS":
+        dates = info.get("oos_sessions") or []
+        suffix = f"{dates[0].isoformat()}..{dates[-1].isoformat()} ({len(dates)})" if dates else "none"
+        return f"OOS {suffix}"
+    dates = info.get("all_sessions") or []
+    return f"Full ({len(dates)})" if dates else "Full"
+
+
+def format_regime_sweep(
+    rows: list[RegimeRow],
+    meta: dict | None = None,
+    info: dict | None = None,
+) -> str:
+    """Per-candidate regime tables (Full/IS/OOS) plus the both-halves check."""
+    lines = ["Regime sweep (offline)  |  live settings.json untouched", ""]
+    if meta:
+        lines.append(f"Source: {meta.get('source', 'n/a')}")
+        if meta.get("bars_cache"):
+            lines.append(f"Bars cache: {meta['bars_cache']} (24h Globex + RTH, useRTH=False)")
+        lines.append(
+            f"Sessions: {meta.get('sessions', 'n/a')}    "
+            "Bars: " + ", ".join(f"{s} {meta.get('bars', {}).get(s, 0)}" for s in TRADE_SYMBOLS)
+        )
+        lines.append(
+            f"Commission: ${meta.get('commission', DEFAULT_COMMISSION_PER_CONTRACT):.2f}/contract/side"
+            f"    Slippage: {meta.get('slippage_ticks', DEFAULT_SLIPPAGE_TICKS)} tick adverse"
+        )
+    lines.append(
+        "Base arm: unguarded baseline (guards off, same-side cap 3), static TP2, "
+        "stretch as listed. Each filter is armed alone against that baseline."
+    )
+    lines.append(
+        "A: entries only when last completed 15m ADX(14) < threshold (Wilder, "
+        "resample_ohlc 15m buckets). B: directional session-VWAP band from the "
+        "08:30 CT anchor, typical-price equal-weighted (cache has no volume): "
+        "LONG needs z <= -band, SHORT z >= +band. C: entry-signal windows in "
+        "CT minutes, inclusive both ends; exits unaffected. Full RTH = baseline "
+        "row (live 08:45-14:55 window). Gate runs before basket ranking; "
+        "unavailable ADX/z blocks when armed."
+    )
+    if info:
+        boundary = (info.get("boundary") or REGIME_WF_BOUNDARY).isoformat()
+        lines.append(
+            f"Walk-forward boundary {boundary}: {_regime_period_label('IS', info)} "
+            f"vs {_regime_period_label('OOS', info)}. Latch carries across "
+            "the split; sim state resets per slice."
+        )
+    headers = ("Variant", "Period", "Trades", "Win%", "Net PnL", "PF", "Worst Day")
+    filter_order = (
+        "Baseline",
+        "A \u00b7 ADX15 chop gate",
+        "B \u00b7 Session VWAP band",
+        "C \u00b7 RTH windows",
+    )
+    cell_order: list[str] = []
+    for row in rows:
+        if row.cell not in cell_order:
+            cell_order.append(row.cell)
+    for cell in cell_order:
+        cell_rows = [row for row in rows if row.cell == cell]
+        lines.append("")
+        lines.append(f"{cell}  \u2014  {cell_rows[0].detail}")
+        for filter_name in filter_order:
+            section = [row for row in cell_rows if row.filter_name == filter_name]
+            if not section:
+                continue
+            lines.append("")
+            lines.append(f"{filter_name}:")
+            body = []
+            for row in section:
+                result = row.result
+                pf = "n/a" if len(result.trades) == 0 else _fmt_ratio(result.profit_factor)
+                body.append(
+                    (
+                        row.variant,
+                        _regime_period_label(row.period_key, info),
+                        str(len(result.trades)),
+                        f"{result.win_rate * 100:.1f}",
+                        _fmt_money(result.net_pnl),
+                        pf,
+                        _fmt_money(row.worst_day),
+                    )
+                )
+            # Baseline first, then Full/IS/OOS within each variant (insertion order).
+            lines.extend(_validation_table(headers, body))
+    lines.append("")
+    lines.append("Both halves profitable (IS Net PnL > 0 and OOS Net PnL > 0):")
+    by_key: dict[tuple, dict[str, RegimeRow]] = {}
+    for row in rows:
+        by_key.setdefault((row.cell, row.filter_name, row.variant), {})[row.period_key] = row
+    both: list[str] = []
+    for (cell, filter_name, variant), periods in by_key.items():
+        if variant.startswith("Full RTH"):
+            continue  # alias of the baseline row, listed once above
+        is_row = periods.get("IS")
+        oos_row = periods.get("OOS")
+        if is_row is None or oos_row is None:
+            continue
+        if is_row.result.net_pnl > 0 and oos_row.result.net_pnl > 0:
+            both.append(
+                f"  {cell} | {filter_name} | {variant}: "
+                f"IS {_fmt_money(is_row.result.net_pnl)} ({len(is_row.result.trades)} trades), "
+                f"OOS {_fmt_money(oos_row.result.net_pnl)} ({len(oos_row.result.trades)} trades)"
+            )
+    lines.extend(both if both else ["  none"])
+    lines.append("PF is n/a at zero trades; treat cells under ~10 trades as noise.")
+    return "\n".join(lines)
+
+
 def _usable(grouped: dict) -> bool:
     return sum(len(rows or []) for rows in grouped.values()) >= 50
 
@@ -3205,6 +3746,17 @@ def main(argv: list[str] | None = None) -> int:
         ),
     )
     parser.add_argument(
+        "--sweep-regime",
+        action="store_true",
+        help=(
+            "Offline regime diagnostic on the symmetric 30/70 and 25/75 candidate cells: "
+            "15m ADX(14) chop gate (<20/25/30), session-VWAP band (1.5/2.0/2.5 sigma, "
+            "directional), and RTH entry windows (full vs 08:50-11:30 vs "
+            "08:50-11:30 & 13:30-14:45 CT), each armed alone on the unguarded baseline "
+            "with Full/IS/OOS (2026-11-17 boundary) reporting. In-memory only"
+        ),
+    )
+    parser.add_argument(
         "--bars-cache",
         default=None,
         help="Override the backtest bar cache path (default: backtest_bars_cache.json in the repo root)",
@@ -3271,6 +3823,8 @@ def main(argv: list[str] | None = None) -> int:
         print(meta["error"] or "no bars", flush=True)
         if args.validate_core:
             return 1
+        if args.sweep_regime:
+            return 1
         if args.sweep_core:
             print(format_sweep_core([], meta, total_combos=len(SWEEP_BRACKETS) * len(SWEEP_RSI_DELTAS) * len(SWEEP_MIN_STRETCHES), eligible_combos=0))
             return 1
@@ -3280,6 +3834,21 @@ def main(argv: list[str] | None = None) -> int:
             meta,
         ))
         return 1
+
+    if args.sweep_regime:
+        regime_deltas = sorted({float(cell[2]) for cell in REGIME_CELLS})
+        steps_by_delta = build_sweep_steps(frames, settings, deltas=regime_deltas)
+        first_steps = next(iter(steps_by_delta.values()), [])
+        print(f"replay minutes: {len(first_steps)}", flush=True)
+        regime_rows, regime_info = run_regime_sweep(
+            steps_by_delta,
+            settings,
+            commission=args.commission,
+            slippage_ticks=args.slippage_ticks,
+        )
+        print()
+        print(format_regime_sweep(regime_rows, meta, regime_info))
+        return 0
 
     if args.validate_core:
         steps_by_delta = build_sweep_steps(frames, settings)

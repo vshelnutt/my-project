@@ -34,7 +34,8 @@ never here.
 - `eod_chart.py`: End-of-day PNG + Discord recap (trades, IBKR fills merged,
   PnL). Auto-posts 15:05 CT weekdays once per day.
 - `backtest.py`: Offline replay + diagnostics (`--compare-guards`,
-  `--optimize`, `--sweep-core`, `--validate-core`). See Backtester below.
+  `--optimize`, `--sweep-core`, `--validate-core`, `--sweep-regime`). See
+  Backtester below.
 - `audit_today_fills.py`: Read-only IBKR fills/PnL audit (client 98).
   Execution queries are account-wide via `ExecutionFilter(clientId=0)`.
 
@@ -208,6 +209,7 @@ or `--fetch-ibkr` is passed, so a down gateway can never hang a run.
 ./venv/bin/python backtest.py --optimize --synthetic-days 0
 ./venv/bin/python backtest.py --sweep-core --synthetic-days 0
 ./venv/bin/python backtest.py --validate-core --synthetic-days 0
+./venv/bin/python backtest.py --sweep-regime --source cache --synthetic-days 0
 ./venv/bin/python backtest.py --fetch-ibkr --days 60 --synthetic-days 0  # unsandboxed
 ```
 
@@ -229,7 +231,13 @@ or `--fetch-ibkr` is passed, so a down gateway can never hang a run.
   factor at ≥40 trades, re-runs protected on top 5. `--validate-core`:
   guard isolation (baseline vs guards−slope vs slope 0.45/0.60/live), static
   vs dynamic TP2, and chronological half-vs-half walk-forward for the top
-  sweep cells.
+  sweep cells. `--sweep-regime` adds three independent filters on Symmetric
+  30/70 and 25/75 (unguarded baseline, static TP2): 15m ADX(14) chop gate
+  (<20/25/30), directional session-VWAP band 1.5/2.0/2.5σ (08:30 CT anchor,
+  typical-price equal-weighted — the cache has no volume), and RTH windows
+  (full vs 08:50–11:30 vs +13:30–14:45), reported Full/IS/OOS at the
+  2026-11-17 boundary; the gate runs pre-basket and fails closed on
+  missing ADX/z.
 
 Current findings (46-session 60-day cache, 2026-10-15..12-17 — details in
 the archive): the unguarded live-parameter baseline **loses** (220 trades,
@@ -238,12 +246,19 @@ stays worse; the only profitable `--optimize` cells are slope 0.15/cap 2 on
 5 trades (noise). Wider brackets with stricter RSI (Wide 22/78, Symmetric
 25/75) are profitable unguarded, but the EMA-slope guard blocks them almost
 entirely (counter-trend by construction), and the edge fails walk-forward
-robustness (all profit in the second half). **Do not retune live
-`settings.json` from these sweeps.** Next investigative step is diagnosing
-why the baseline loses (entry quality vs bracket geometry), or paper-forward
-validating one candidate (guards−slope or slope 0.60, Wide/Symmetric) before
-touching live values. Caveats: single H7 contract series (no Z6→H7 splice),
-1,500-bar warmup vs live ~2,760, in-sample window.
+robustness (all profit in the second half). Regime sweep (2026-12-19): the
+15m ADX<20 chop gate makes both halves profitable on both symmetric cells
+(30/70 IS +$1,339/11 PF3.76 worst −$139, OOS +$4,250/18 PF5.08; 25/75 IS
++$391/3 — noise-thin — OOS +$3,199/8) and the Morning+Afternoon window
+(08:50–11:30 & 13:30–14:45) also clears both halves on both cells with the
+largest samples (30/70 IS +$141/54 PF1.02; 25/75 IS +$616/36), while
+session-VWAP bands never clear both halves (2.0–2.5σ flips IS+/OOS−).
+**Do not retune live `settings.json` from these sweeps.** Next step:
+paper-forward-validate the ADX<20 gate and/or Morning+Afternoon window as
+candidates (separately; untested in combination) before touching live
+values. Caveats: single H7 contract series (no Z6→H7 splice), 1,500-bar
+warmup vs live ~2,760, in-sample window, ADX<20 IS samples of 11 and 3
+trades.
 
 ## EOD Chart & Discord
 
@@ -274,18 +289,18 @@ concurrency toggle offers 1 Global / per-index caps.
 
 ## Tests & Restart Checklist
 
-- Full suite: `./venv/bin/python -m pytest -q` — 298 passed at the last full
-  run (2026-12-18). Focused files: `tests/test_backtest.py` (offline loader,
-  cache roundtrip, sweep/validate grids, settings-hash checks),
+- Full suite: `./venv/bin/python -m pytest -q` — 307 passed at the last full
+  run (2026-12-19). Focused files: `tests/test_backtest.py` (offline loader,
+  cache roundtrip, sweep/validate/regime grids, settings-hash checks),
   `tests/test_guardrails.py` (bracket/watchdog/flat-lock), `test_trend_protection.py`
   (blackout/2-strike/slope), `test_pnl_and_reconcile.py`, `test_tp2_ema_tracking.py`,
   `test_settings.py`, `test_eod_and_guards.py`, `test_sessions.py`,
   `test_master_entry.py`, `test_macd_curl.py`, `test_trendline.py`,
-  `test_indicators.py`.
-- Known wrinkle: `test_pnl_and_reconcile`'s CT-day test stamps from the real
-  clock; the fix (`_subscribe_pnl(now)` stamping the resolved instant) is in
-  working-tree `trader.py`, not yet committed — commit it with the next code
-  change so fresh checkouts pass on any date.
+  `test_indicators.py` (incl. Wilder ADX).
+- Known wrinkle resolved: `test_pnl_and_reconcile`'s CT-day test stamps from
+  the real clock; the fix (`_subscribe_pnl(now)` stamping the resolved
+  instant) is committed in `trader.py` (2026-12-19), so fresh checkouts pass
+  on any date.
 - Restart checklist: stop old dashboard+scanner → start dashboard (HTTP 200
   on 8501) → start scanner → confirm `localSymbol=MESH7/MNQH7/M2KH7`-style
   subscriptions, paper connected on 4002, `/api/state` advancing, positions
@@ -309,12 +324,14 @@ concurrency toggle offers 1 Global / per-index caps.
 
 ## Current Status & Next Steps (2026-12-19)
 
-- Backtester + sweep/validate diagnostics are committed and pushed
-  (`9c858c3` on `feature/backtester`; tests 298 passed). Live
-  `settings.json` untouched by all backtest work (sha256 `23830de7…`).
-  This AGENTS.md slimming (80,420 → <50 KB, history archived verbatim) is
-  the current change; uncommitted `trader.py` PnL-day fix noted above.
-- Full dated history (2026-12-14..18: front-month pin, scaled exits, EOD,
+- Backtester diagnostics (`--sweep-core`/`--validate-core` from `9c858c3`,
+  `--sweep-regime` added 2026-12-19) and the `trader.py` `_subscribe_pnl(now)`
+  PnL-day fix are committed and pushed on `feature/backtester` (tests 307
+  passed). Live `settings.json` untouched by all backtest work (sha256
+  `23830de7…`). Regime findings: ADX<20 and Morning+Afternoon clear both
+  walk-forward halves on both symmetric cells (thin IS samples); VWAP
+  bands do not — see the 2026-12-19 archive entry.
+- Full dated history (2026-12-14..19: front-month pin, scaled exits, EOD,
   flat-lock, standalone-exit root cause, watchdog, trend protection, basket
   ranking, backtester builds/runs): [docs/AGENTS_ARCHIVE.md](docs/AGENTS_ARCHIVE.md).
 - Exact next steps: (1) restart scanner + dashboard and confirm live
@@ -323,6 +340,8 @@ concurrency toggle offers 1 Global / per-index caps.
   `SKIP_OPEN_BLACKOUT` 08:30–08:50, `SKIP_2STRIKE_LOCKOUT` after a second
   same-direction loss, `SKIP_EMA_SLOPE` on steep-slope counter-trend
   signals, `SKIP_BASKET_RANK` on simultaneous same-direction setups;
-  (3) decide the EMA-slope guard's fate for mean-reversion entries
-  (exempt strict-RSI cells, raise multiplier toward 0.60, or drop slope)
-  via paper-forward validation — no live `settings.json` change yet.
+  (3) paper-forward-validate the regime candidates (ADX<20 chop gate
+  and/or Morning+Afternoon window, separately) and decide the EMA-slope
+  guard's fate for mean-reversion entries (exempt strict-RSI cells, raise
+  multiplier toward 0.60, or drop slope) from forward evidence — no live
+  `settings.json` change yet.

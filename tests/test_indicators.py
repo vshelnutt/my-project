@@ -5,7 +5,7 @@ import unittest
 import numpy as np
 import pandas as pd
 
-from indicators import calculate_heikin_ashi, calculate_rsi_on_ha, detect_rsi_divergence, wilders_rsi
+from indicators import adx_series, calculate_heikin_ashi, calculate_rsi_on_ha, detect_rsi_divergence, wilders_rsi
 
 
 class HeikinAshiTests(unittest.TestCase):
@@ -97,6 +97,30 @@ class DivergenceTests(unittest.TestCase):
         rsi = pd.Series([40.0] * 20)
         rsi.iloc[-1] = 10.0
         self.assertIsNone(detect_rsi_divergence(self._flat(prices), rsi, 20))
+
+
+class AdxTests(unittest.TestCase):
+    def test_warmup_seed_index(self):
+        closes = 100.0 + np.arange(60, dtype=float)
+        adx = adx_series(closes + 0.25, closes - 0.25, closes, 14)
+        self.assertEqual(len(adx), 60)
+        self.assertTrue(all(np.isnan(value) for value in adx[:26]))
+        self.assertTrue(np.isfinite(adx[26]))
+
+    def test_strong_trend_is_high_and_chop_is_low(self):
+        trend = 100.0 + np.arange(120, dtype=float)
+        adx_trend = adx_series(trend + 0.25, trend - 0.25, trend, 14)
+        self.assertGreater(adx_trend[-1], 60.0)
+        chop = 100.0 + np.where(np.arange(240) % 2 == 0, 0.0, 2.0)
+        adx_chop = adx_series(chop + 0.25, chop - 0.25, chop, 14)
+        self.assertLess(adx_chop[-1], 20.0)
+
+    def test_flat_is_zero_and_short_history_is_all_nan(self):
+        flat = np.full(60, 100.0)
+        self.assertEqual(adx_series(flat, flat, flat, 14)[-1], 0.0)
+        short = adx_series([1.0, 2.0], [1.0, 2.0], [1.0, 2.0], 14)
+        self.assertEqual(len(short), 2)
+        self.assertTrue(all(np.isnan(value) for value in short))
 
 
 if __name__ == "__main__":
