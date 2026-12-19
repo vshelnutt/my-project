@@ -1955,8 +1955,13 @@ class PaperTrader:
             return current.replace(tzinfo=CT).date()
         return current.astimezone(CT).date()
 
-    def _subscribe_pnl(self):
-        """Cancel any old reqPnL subscription and subscribe fresh for today."""
+    def _subscribe_pnl(self, now: datetime | None = None):
+        """Cancel any old reqPnL subscription and subscribe fresh for today.
+
+        ``now`` stamps the Chicago date the subscription belongs to. A
+        day-roll passes the same instant it just resolved, so a replayed
+        clock is not overwritten by the wall clock.
+        """
         if self.ib is None or not self.account:
             self._pnl = None
             return None
@@ -1973,7 +1978,7 @@ class PaperTrader:
         except Exception:
             log.debug("reqPnL subscribe failed", exc_info=True)
             self._pnl = None
-        self._pnl_day = self._ct_today()
+        self._pnl_day = self._ct_today(now)
         return self._pnl
 
     def _refresh_executions(self) -> list:
@@ -2126,7 +2131,7 @@ class PaperTrader:
             self._pnl_day,
         )
         self._pnl_day = today
-        self._subscribe_pnl()
+        self._subscribe_pnl(now)
         return True
 
     @staticmethod
