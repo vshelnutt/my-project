@@ -20,6 +20,7 @@ from config import (
     TIMEFRAMES,
     TRADE_SYMBOLS,
 )
+from checklist import DONCHIAN_BARS
 from data_fetcher import ET, fetch_bars, fetch_summary, front_contract_labels, resample_ohlc
 from indicators import adx_series, atr_series, average_range, calculate_rsi_on_ha, detect_rsi_divergence, ema_last, trend5_metrics
 from regime import ema20_50_trend
@@ -208,18 +209,18 @@ def _alert(symbol: str, kind: str, timeframe, note: str, direction: str, data: d
     return payload
 
 
-def _completed_15m_buckets(frame, now=None):
-    """Clock-aligned 15m buckets closed at or before ``now`` (or None).
+def _completed_buckets(frame, minutes: int, now=None):
+    """Clock-aligned buckets closed at or before ``now`` (or None).
 
     ``now`` defaults to the last 1m close in the frame, so a
-    still-forming 15m bar never reaches the regime gates.
+    still-forming bucket never reaches the regime gates.
     """
     if frame is None or getattr(frame, "empty", True):
         return None
-    buckets = resample_ohlc(frame, 15)
+    buckets = resample_ohlc(frame, minutes)
     if buckets is None or buckets.empty:
         return None
-    closes = pd.to_datetime(buckets["date"], utc=True) + pd.Timedelta(minutes=15)
+    closes = pd.to_datetime(buckets["date"], utc=True) + pd.Timedelta(minutes=int(minutes))
     if now is not None:
         as_of = pd.Timestamp(now)
         as_of = as_of.tz_localize("UTC") if as_of.tzinfo is None else as_of.tz_convert("UTC")
@@ -227,6 +228,58 @@ def _completed_15m_buckets(frame, now=None):
         as_of = pd.to_datetime(frame["date"], utc=True).max() + pd.Timedelta(minutes=1)
     buckets = buckets.loc[closes <= as_of]
     return buckets if not buckets.empty else None
+
+
+def _completed_15m_buckets(frame, now=None):
+    """Completed 15m buckets for the regime gates (see _completed_buckets)."""
+    return _completed_buckets(frame, 15, now=now)
+
+
+def _donchian_channel_value(frame, now=None) -> dict:
+    """Live 5m 20-bar Donchian channel from completed 5m buckets.
+
+    Levels are the prior-20-bar high/low excluding the latest completed
+    5m bar (the same window the T3 detector breaks out of); ``close_5m``
+    is that latest completed close. Display-only: this helper never
+    feeds entries, so a still-forming 5m bar cannot move the levels.
+    """
+    result = {
+        "high_20": None,
+        "low_20": None,
+        "close_5m": None,
+        "prev_close_5m": None,
+        "raw_breakout_direction": None,
+        "fresh_cross": False,
+    }
+    try:
+        buckets = _completed_buckets(frame, 5, now=now)
+        if buckets is None or len(buckets) <= DONCHIAN_BARS:
+            return result
+        highs = [float(v) for v in buckets["high"].tolist()]
+        lows = [float(v) for v in buckets["low"].tolist()]
+        closes = [float(v) for v in buckets["close"].tolist()]
+        idx = len(closes) - 1
+        high_20 = max(highs[idx - DONCHIAN_BARS:idx])
+        low_20 = min(lows[idx - DONCHIAN_BARS:idx])
+        close = closes[idx]
+        prev_close = closes[idx - 1]
+        raw = "LONG" if close > high_20 else "SHORT" if close < low_20 else None
+        result.update(
+            {
+                "high_20": high_20,
+                "low_20": low_20,
+                "close_5m": close,
+                "prev_close_5m": prev_close,
+                "raw_breakout_direction": raw,
+                "fresh_cross": bool(
+                    (close > high_20 and prev_close <= high_20)
+                    or (close < low_20 and prev_close >= low_20)
+                ),
+            }
+        )
+    except Exception:
+        log.debug("Donchian channel computation failed", exc_info=True)
+    return result
 
 
 def _adx15_value(frame, now=None) -> float | None:
@@ -382,6 +435,10 @@ def scan(now=None, settings: dict | None = None) -> tuple[list[dict], list[dict]
                         )
                     )
 
+        adx15_value = _adx15_value(frames_1m.get(symbol), now=now)
+        atr15_pct_value = _atr15_pct_value(frames_1m.get(symbol), now=now)
+        trend15_value = _trend15_value(frames_1m.get(symbol), now=now)
+        donchian_channel_value = _donchian_channel_value(frames_1m.get(symbol), now=now)
         rows.append(
             {
                 "symbol": symbol,
@@ -394,9 +451,10 @@ def scan(now=None, settings: dict | None = None) -> tuple[list[dict], list[dict]
                 "ema20_5m": None if readings[5] is None else readings[5].get("ema20_5m"),
                 "ema20_slope_5m": None if readings[5] is None else readings[5].get("ema20_slope_5m"),
                 "atr14_5m": None if readings[5] is None else readings[5].get("atr14_5m"),
-                "adx15": _adx15_value(frames_1m.get(symbol), now=now),
-                "atr15_pct": _atr15_pct_value(frames_1m.get(symbol), now=now),
-                "trend15": _trend15_value(frames_1m.get(symbol), now=now),
+                "adx15": adx15_value,
+                "atr15_pct": atr15_pct_value,
+                "trend15": trend15_value,
+                "donchian_channel": donchian_channel_value,
                 "avg_range": {minutes: None if readings[minutes] is None else readings[minutes].get("avg_range") for minutes in TIMEFRAMES},
                 "trigger_range": {minutes: None if readings[minutes] is None else readings[minutes].get("trigger_range") for minutes in TIMEFRAMES},
                 "trigger_move": {minutes: None if readings[minutes] is None else readings[minutes].get("trigger_move") for minutes in TIMEFRAMES},

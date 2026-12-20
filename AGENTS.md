@@ -558,8 +558,17 @@ reset on restart; the journal slippage fields persist).
 
 HAL RSI-3000 dark terminal (`templates/index.html`): selector tiles with
 1m/3m/5m RSI, per-symbol Active Position banners (side ×qty, entry, unrealized
-$, stage INITIAL/TP1 HIT/RUNNER TRAIL, TP1/TP2/STOP), Confluence Checklist
-(score/4), and a bracket strip that mirrors the trader tick-for-tick
+$, stage INITIAL/TP1 HIT/RUNNER TRAIL, TP1/TP2/STOP), dynamic Confluence
+Checklist (score/4 via `checklist.py` builders: `trend_only`/STRONG TREND
+leads `DONCHIAN CONFLUENCE CHECKLIST` — ADX≥`TREND_ADX_MIN`, ATR%≥0.15%,
+15m EMA trend, 5m 20-bar channel High/Low + breakout status;
+`mr_only`/ACTIVE RANGING CHOP leads `TTF MEAN-REVERSION CHECKLIST`;
+`both` + DEAD TAPE/TRANSITION ZONE/CRASH STRESS shows a dual
+`TTF (MR)`/`Donchian (T3)` toggle; per-symbol `donchian_checklist`/
+`ttf_checklist`/`checklist_primary` ride `runtime_state.json` +
+`/api/state`, channel from completed 5m buckets in `signals.py`, display
+only), active-card 4th cell header shortened to `TP2 / RUNNER`, and a
+bracket strip that mirrors the trader tick-for-tick
 (including the dynamic `TP2 (1M 50 EMA)` clamp). Header shows IBKR
 connection, front-month contracts (`local_symbol`), today-only PnL badges
 (realized/unrealized/net-liq bound directly to IBKR fields), kill switch,
@@ -571,7 +580,7 @@ concurrency toggle offers 1 Global / per-index caps.
 
 ## Tests & Restart Checklist
 
-- Full suite: `./venv/bin/pytest -q` — 502 passed at the last full
+- Full suite: `./venv/bin/pytest -q` — 516 passed at the last full
   run (2026-12-20). Focused files: `tests/test_backtest.py` (offline loader,
   cache roundtrip, sweep/validate/regime grids, settings-hash checks),
   `tests/test_guardrails.py` (bracket/watchdog/flat-lock), `test_trend_protection.py`
@@ -591,7 +600,10 @@ concurrency toggle offers 1 Global / per-index caps.
   post; filled + deferred-fill-discovered entries, TP/SL/runner/flatten
   exits, drawdown/daily-loss/missing-stop halts post exactly once as
   rich embeds — webhook payload title/color/description/footer asserted;
-  EOD recap has no skip dumps).
+  EOD recap has no skip dumps),
+  `test_web_dashboard.py` (Donchian/TTF checklist items + routing in
+  `/api/state`, runtime_state channel exposure, served HTML titles +
+  dual toggle, `TP2 / RUNNER` card header, settings-hash check).
 - Known wrinkle resolved: `test_pnl_and_reconcile`'s CT-day test stamps from
   the real clock; the fix (`_subscribe_pnl(now)` stamping the resolved
   instant) is committed in `trader.py` (2026-12-19), so fresh checkouts pass
@@ -713,6 +725,18 @@ concurrency toggle offers 1 Global / per-index caps.
   once-per-episode `SAFETY HALT` alerts (daily-loss trip, drawdown
   latch, missing stop). Restart dashboard + scanner Monday to pick
   up the code (no settings values changed).
+- Dynamic strategy checklist shipped (2026-12-20, tests 516 passed;
+  `settings.json` UNTOUCHED, sha256 `d640626e…` before/after, no trading
+  logic changed): new `checklist.py` builders + completed-5m Donchian
+  channel in `signals.py` expose per-symbol `donchian_checklist` (ADX≥30 /
+  ATR%≥0.15% / 15m EMA trend / 20-bar High-Low + breakout status, score/4),
+  `ttf_checklist`, and `checklist_primary` in `runtime_state.json` and
+  `/api/state`; the detail panel leads Donchian for `trend_only`/STRONG
+  TREND, TTF for `mr_only`/ACTIVE RANGING CHOP, and a dual toggle for
+  `both` + DEAD TAPE/TRANSITION ZONE/CRASH STRESS; active-card header
+  shortened to `TP2 / RUNNER`. Restart dashboard + scanner to pick up
+  (scanner restart needed for live channel levels; dashboard rebuilds
+  items 1–3 from older state).
 - Full dated history (2026-12-14..20: front-month pin, scaled exits, EOD,
   flat-lock, standalone-exit root cause, watchdog, trend protection, basket
   ranking, backtester builds/runs): [docs/AGENTS_ARCHIVE.md](docs/AGENTS_ARCHIVE.md).

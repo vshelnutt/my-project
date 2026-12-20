@@ -140,6 +140,8 @@ body{margin:0;font:14px/1.45 ui-monospace,"SF Mono",SFMono-Regular,Menlo,Consola
 .check-row .mark{flex:0 0 auto;width:20px;height:20px;display:inline-flex;align-items:center;justify-content:center;border-radius:50%;border:1px solid var(--line);background:var(--inset);font-size:11px;font-weight:800;color:var(--muted)}
 .check-row.done{color:var(--ink);font-weight:700}
 .check-row.done .mark{color:var(--ok);border-color:var(--ok)}
+.check-toggle{display:flex;gap:8px;align-items:center;flex-wrap:wrap;margin:0 0 10px}
+.check-summary{font-size:12px;font-weight:700;color:var(--muted)}
 /* 4. Futures bracket strip */
 .bracket{margin-top:14px;border-top:1px solid var(--line);padding-top:12px}
 .bracket-head{display:flex;gap:10px;align-items:baseline;flex-wrap:wrap}
@@ -464,15 +466,12 @@ function cardAction(state, symbol, row) {
     || (!act.strategy && row && row.regime === "STRONG TREND");
   const stratText = isTrend ? "DONCHIAN BREAKOUT (T3)" : "RSI MEAN-REVERSION (TTF)";
   const pill = "<span class='action-pill" + (act.side === "SHORT" ? " short" : "") + "'>" + esc(act.side) + " · " + stratText + (act.stage && act.stage !== "INITIAL" ? " · " + esc(act.stage) : "") + "</span>";
-  const settings = (state && state.settings) || {};
-  const dynTp2 = !(settings.ENABLE_DYNAMIC_TP2 === false || settings.enable_dynamic_tp2 === false);
-  const tp2Lab = act.tp2_label || (dynTp2 ? "TP2 (1M 50 EMA)" : "TP2 (FIXED)");
   const entry = Number(act.entry_price);
   const grid = "<span class='action-grid'>"
     + "<span class='acell'><span class='lab'>ENTRY</span><span class='val'>" + num(act.entry_price) + "</span><span class='sub'>×" + esc(act.qty_open) + " · " + moneyText(act.unrealized_pnl) + "</span></span>"
     + "<span class='acell'><span class='lab'>STOP</span><span class='val'>" + num(act.stop_price) + "</span><span class='sub'>" + pctAndDollars(entry, act.stop_price, symbol) + "</span></span>"
     + "<span class='acell'><span class='lab'>TP1</span><span class='val'>" + num(act.tp1) + "</span><span class='sub'>" + pctAndDollars(entry, act.tp1, symbol) + "</span></span>"
-    + "<span class='acell'><span class='lab'>" + esc(tp2Lab) + " / RUNNER</span><span class='val'>" + num(act.tp2) + "</span><span class='sub'>" + pctAndDollars(entry, act.tp2, symbol) + "</span></span>"
+    + "<span class='acell'><span class='lab'>TP2 / RUNNER</span><span class='val'>" + num(act.tp2) + "</span><span class='sub'>" + pctAndDollars(entry, act.tp2, symbol) + "</span></span>"
     + "</span>";
   return pill + grid;
 }
@@ -567,26 +566,122 @@ function regimeLine(row, settings) {
   else atrText = "ATR15% " + num(atrVal) + (atrVal >= atrThr ? " ≥" : " <") + num(atrThr) + "%" + (atrVal >= atrThr ? " ✓" : " ✕");
   return "<p class='px'>" + esc(adxText) + " · " + esc(atrText) + " · Sessions " + winText + " CT</p>";
 }
-function checklistCard(rsi, entry, th, regimeHtml) {
-  const safe = entry || {};
+let checklistView = null;
+let checklistViewKey = "";
+function effectiveTrendAdxMin(row, settings) {
+  const st = settings || {};
+  const ov = row && row.symbol_override ? row.symbol_override.TREND_ADX_MIN : null;
+  const raw = ov != null ? ov : (st.TREND_ADX_MIN != null ? st.TREND_ADX_MIN : st.trend_adx_min);
+  const n = Number(raw);
+  return raw != null && Number.isFinite(n) ? n : 30;
+}
+function breakoutStatusFor(trend, close, high, low) {
+  if (close == null || high == null || low == null) return "INSUFFICIENT DATA";
+  if (Number(close) > Number(high)) return trend === "UP" ? "LONG BREAKOUT" : "ABOVE CHANNEL";
+  if (Number(close) < Number(low)) return trend === "DOWN" ? "SHORT BREAKOUT" : "BELOW CHANNEL";
+  return "INSIDE CHANNEL";
+}
+function donchianChecklistFor(row, state) {
+  const existing = row ? row.donchian_checklist : null;
+  if (existing && Array.isArray(existing.items) && existing.items.length) return existing;
+  const settings = (state && state.settings) || {};
+  const adxMin = effectiveTrendAdxMin(row, settings);
+  const adx = row && row.adx15 != null ? Number(row.adx15) : null;
+  const atr = row && row.atr15_pct != null ? Number(row.atr15_pct) : null;
+  const trend = row && (row.trend15 === "UP" || row.trend15 === "DOWN") ? row.trend15 : null;
+  const channel = (row && row.donchian_channel) || {};
+  const high = row && row.donchian_high_20 != null ? Number(row.donchian_high_20) : (channel.high_20 != null ? Number(channel.high_20) : null);
+  const low = row && row.donchian_low_20 != null ? Number(row.donchian_low_20) : (channel.low_20 != null ? Number(channel.low_20) : null);
+  const close = row && row.donchian_close_5m != null ? Number(row.donchian_close_5m) : (channel.close_5m != null ? Number(channel.close_5m) : null);
+  const status = breakoutStatusFor(trend, close, high, low);
+  const adxLabel = Number(adxMin) === 30
+    ? "Trend Strength: 15m ADX(14) >= 30.0"
+    : "Trend Strength: 15m ADX(14) >= " + Number(adxMin).toFixed(1);
+  const items = [
+    { label: adxLabel, detail: adx == null ? "ADX15 —" : "ADX15 " + num(adx), passed: adx != null && adx >= adxMin },
+    { label: "Volatility Floor: 15m ATR% >= 0.15%", detail: atr == null ? "ATR15% —" : "ATR15% " + num(atr) + "%", passed: atr != null && atr >= 0.15 },
+    { label: "15m EMA Trend Alignment", detail: trend || "—", passed: trend != null },
+    { label: "5m 20-Bar Donchian Channel", detail: (high != null && low != null ? "High " + num(high) + " · Low " + num(low) + " · Close 5m " + num(close) + " · " + status : "High — · Low — · " + status), passed: status === "LONG BREAKOUT" || status === "SHORT BREAKOUT" },
+  ];
+  return { score: items.filter((item) => item.passed).length, max_score: 4, items: items };
+}
+function ttfChecklistFor(row, th) {
+  const existing = row ? row.ttf_checklist : null;
+  if (existing && Array.isArray(existing.items) && existing.items.length) return existing;
+  const safe = (row && row.entry) || {};
+  const rsi = (row && row.rsi) || {};
   const score = safe.score == null || Number.isNaN(Number(safe.score)) ? 0 : Number(safe.score);
-  const ready = !!safe.trade_ready || score >= 2;
-  const lit = Math.max(0, Math.min(4, Math.round(score)));
+  const items = [
+    { label: "Triple-TF RSI (1m / 3m / 5m HA RSI)", detail: "RSI 1m " + num(rsi["1"]) + " · 3m " + num(rsi["3"]) + " · 5m " + num(rsi["5"]), passed: tripleTtf(rsi, th) },
+    { label: "MACD Curl", detail: "", passed: !!safe.macd },
+    { label: "RSI Divergence", detail: "", passed: !!safe.divergence },
+    { label: "Trend Bounce", detail: "", passed: !!safe.bounce },
+    { label: "Not Extended (≤0.15% vs EMA9, no exhausted candle)", detail: "", passed: !safe.extension_blocked },
+  ];
+  return { score: score, max_score: 4, trade_ready: !!safe.trade_ready, items: items };
+}
+function checklistPanel(title, checklist, ready) {
+  const items = (checklist && checklist.items) || [];
+  const score = checklist && checklist.score != null && !Number.isNaN(Number(checklist.score))
+    ? Number(checklist.score)
+    : items.filter((item) => item.passed || item.done).length;
+  const maxScore = checklist && checklist.max_score != null ? Number(checklist.max_score) : 4;
+  const lit = Math.max(0, Math.min(maxScore, Math.round(score)));
   let segments = "";
-  for (let i = 0; i < 4; i++) segments += "<span class='" + (i < lit ? "lit" : "") + "'></span>";
-  return "<div><div class='check-head'><h3 class='sec-title' style='margin:0'>CONFLUENCE CHECKLIST</h3>"
-    + "<span class='score-text" + (ready ? " ready" : "") + "'>Score: " + score + "/4</span></div>"
+  for (let i = 0; i < maxScore; i++) segments += "<span class='" + (i < lit ? "lit" : "") + "'></span>";
+  const rows = items.map((item) => {
+    const done = !!(item.passed != null ? item.passed : item.done);
+    const text = String(item.label || "") + (item.detail ? " · " + String(item.detail) : "");
+    return checkRow(done, text);
+  }).join("");
+  return "<div><div class='check-head'><h3 class='sec-title' style='margin:0'>" + esc(title) + "</h3>"
+    + "<span class='score-text" + (ready ? " ready" : "") + "'>Score: " + score + "/" + maxScore + "</span></div>"
     + "<div class='segments" + (ready ? " ready" : "") + "'>" + segments + "</div>"
-    + "<ul class='checklist'>"
-    + checkRow(tripleTtf(rsi, th), "Triple-TF RSI (1m / 3m / 5m HA RSI)")
-    + checkRow(!!safe.macd, "MACD Curl")
-    + checkRow(!!safe.divergence, "RSI Divergence")
-    + checkRow(!!safe.bounce, "Trend Bounce")
-    + checkRow(!safe.extension_blocked, "Not Extended (≤0.15% vs EMA9, no exhausted candle)")
-    + "</ul>"
-    + (safe.label ? "<p class='px'>" + esc(safe.label) + "</p>" : "")
-    + (regimeHtml || "")
-    + "</div>";
+    + "<ul class='checklist'>" + rows + "</ul></div>";
+}
+function primaryChecklistFor(row, state) {
+  const provided = row ? row.checklist_primary : null;
+  if (provided === "donchian" || provided === "ttf" || provided === "dual") return provided;
+  const settings = (state && state.settings) || {};
+  const mode = String((state && state.strategy_mode) || settings.STRATEGY_MODE || settings.strategy_mode || "mr_only").toLowerCase();
+  if (mode === "trend_only") return "donchian";
+  if (mode === "mr_only") return "ttf";
+  const label = row && row.regime ? row.regime : "";
+  if (label === "STRONG TREND") return "donchian";
+  if (label === "ACTIVE RANGING CHOP") return "ttf";
+  return "dual";
+}
+function checklistCard(row, th, state, regimeHtml) {
+  const safeRow = row || {};
+  const settings = (state && state.settings) || {};
+  const ttf = ttfChecklistFor(safeRow, th);
+  const don = donchianChecklistFor(safeRow, state);
+  const ttfReady = !!ttf.trade_ready || !!((safeRow.entry || {}).trade_ready) || Number(ttf.score || 0) >= 2;
+  const donReady = Number(don.score || 0) >= 4;
+  const primary = primaryChecklistFor(safeRow, state);
+  if (primary !== "dual") {
+    const panel = primary === "donchian"
+      ? checklistPanel("DONCHIAN CONFLUENCE CHECKLIST", don, donReady)
+      : checklistPanel("TTF MEAN-REVERSION CHECKLIST", ttf, ttfReady);
+    const ttfLabel = primary === "ttf" && safeRow.entry && safeRow.entry.label
+      ? "<p class='px'>" + esc(safeRow.entry.label) + "</p>"
+      : "";
+    return "<div>" + panel + ttfLabel + (regimeHtml || "") + "</div>";
+  }
+  const key = [selected, String((state && state.strategy_mode) || settings.STRATEGY_MODE || settings.strategy_mode || "both"), safeRow.regime || ""].join("|");
+  if (key !== checklistViewKey) { checklistViewKey = key; checklistView = null; }
+  const view = (checklistView === "ttf" || checklistView === "donchian")
+    ? checklistView
+    : (safeRow.regime === "TRANSITION ZONE" ? "donchian" : "ttf");
+  const toggle = "<div class='check-toggle'><span class='check-summary'>TTF (MR) Score: " + Number(ttf.score || 0) + "/4 · Donchian (T3) Score: " + Number(don.score || 0) + "/4</span>"
+    + "<span class='seg-group' role='group' aria-label='Confluence checklist'>"
+    + "<button type='button' class='seg-btn" + (view === "ttf" ? " active" : "") + "' data-checklist-view='ttf' aria-pressed='" + (view === "ttf") + "'>TTF (MR)</button>"
+    + "<button type='button' class='seg-btn" + (view === "donchian" ? " active" : "") + "' data-checklist-view='donchian' aria-pressed='" + (view === "donchian") + "'>Donchian (T3)</button>"
+    + "</span></div>";
+  const panel = view === "donchian"
+    ? checklistPanel("DONCHIAN CONFLUENCE CHECKLIST", don, donReady)
+    : checklistPanel("TTF MEAN-REVERSION CHECKLIST", ttf, ttfReady);
+  return "<div>" + toggle + panel + (regimeHtml || "") + "</div>";
 }
 function bracketCells(b, orderQty, dynTp2) {
   const val = (v) => (b && v != null ? num(v) : "—");
@@ -705,7 +800,7 @@ function renderDetail(state, th) {
     + positionBanner(state, symbol)
     + "<div class='detail-grid'><div><h3 class='sec-title'>HA RSI TELEMETRY</h3><div class='rsi-strip'>" + cells + "</div>"
     + trendChart(row.trendline) + signal + "</div>"
-    + checklistCard(rsi, row.entry, th, regimeLine(row, state.settings || {})) + "</div>"
+    + checklistCard(row, th, state, regimeLine(row, state.settings || {})) + "</div>"
     + bracketSection(state, symbol, row, pos);
 }
 function renderSelector(state, th) {
@@ -911,6 +1006,12 @@ async function tick() {
     $("stamp").textContent = "State unavailable";
   }
 }
+$("detail").addEventListener("click", (event) => {
+  const btn = event.target.closest("[data-checklist-view]");
+  if (!btn) return;
+  checklistView = btn.getAttribute("data-checklist-view");
+  if (lastState) render(lastState);
+});
 $("selector").addEventListener("click", (event) => {
   const btn = event.target.closest("[data-symbol]");
   if (!btn) return;

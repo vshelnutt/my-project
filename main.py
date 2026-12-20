@@ -20,6 +20,7 @@ import sys
 from datetime import datetime
 
 from alerts import send_alert
+from checklist import build_donchian_checklist, build_ttf_checklist
 from config import IB_DATA_PORT, IB_HOST, IB_PAPER_PORT, SCAN_INTERVAL_SECONDS, SYMBOLS
 from data_fetcher import ET, connection_status, fetch_bars, front_contract_labels, shutdown, wait
 from ib_loop import ensure_event_loop
@@ -52,9 +53,40 @@ def banner(settings: dict):
     )
 
 
-def _plain_rows(rows: list[dict], trend_adx_min: float = 30.0) -> list[dict]:
+def _plain_entry_thresholds(settings: dict) -> tuple[float, float]:
+    def _pick(*keys, default):
+        for key in keys:
+            if isinstance(settings, dict) and settings.get(key) is not None:
+                try:
+                    return float(settings[key])
+                except (TypeError, ValueError):
+                    return default
+        return default
+
+    return (
+        _pick("RSI_OVERSOLD", "rsi_oversold", default=30.0),
+        _pick("RSI_OVERBOUGHT", "rsi_overbought", default=70.0),
+    )
+
+
+def _plain_rows(rows: list[dict], trend_adx_min: float = 30.0, oversold: float = 30.0, overbought: float = 70.0) -> list[dict]:
     plain = []
     for row in rows:
+        channel = row.get("donchian_channel") if isinstance(row.get("donchian_channel"), dict) else {}
+        existing_donchian = row.get("donchian_checklist") if isinstance(row.get("donchian_checklist"), dict) else {}
+        channel_high = row.get("donchian_high_20", channel.get("high_20", existing_donchian.get("donchian_high_20")))
+        channel_low = row.get("donchian_low_20", channel.get("low_20", existing_donchian.get("donchian_low_20")))
+        channel_close = row.get("donchian_close_5m", channel.get("close_5m", existing_donchian.get("donchian_close_5m")))
+        donchian_checklist = build_donchian_checklist(
+            row.get("adx15"),
+            row.get("atr15_pct"),
+            row.get("trend15"),
+            donchian_high=channel_high,
+            donchian_low=channel_low,
+            close_5m=channel_close,
+            adx_min=trend_adx_min,
+        )
+        ttf_checklist = build_ttf_checklist(row.get("rsi"), row.get("entry"), oversold=oversold, overbought=overbought)
         plain.append(
             {
                 "symbol": row["symbol"],
@@ -78,6 +110,22 @@ def _plain_rows(rows: list[dict], trend_adx_min: float = 30.0) -> list[dict]:
                 "adx15": (None if row.get("adx15") is None else round(float(row["adx15"]), 2)),
                 "atr15_pct": (None if row.get("atr15_pct") is None else round(float(row["atr15_pct"]), 4)),
                 "trend15": row.get("trend15") if row.get("trend15") in ("UP", "DOWN") else None,
+                "donchian_channel": {
+                    "high_20": donchian_checklist["donchian_high_20"],
+                    "low_20": donchian_checklist["donchian_low_20"],
+                    "close_5m": donchian_checklist["donchian_close_5m"],
+                    "prev_close_5m": (None if channel.get("prev_close_5m") is None else round(float(channel["prev_close_5m"]), 2)),
+                    "raw_breakout_direction": channel.get("raw_breakout_direction"),
+                    "fresh_cross": bool(channel.get("fresh_cross")),
+                },
+                "donchian_high_20": donchian_checklist["donchian_high_20"],
+                "donchian_low_20": donchian_checklist["donchian_low_20"],
+                "donchian_close_5m": donchian_checklist["donchian_close_5m"],
+                "donchian_breakout_status": donchian_checklist["breakout_status"],
+                "donchian_breakout_direction": donchian_checklist["breakout_direction"],
+                "donchian_is_breakout": donchian_checklist["is_breakout"],
+                "donchian_checklist": donchian_checklist,
+                "ttf_checklist": ttf_checklist,
                 "regime": display_regime(row.get("adx15"), row.get("atr15_pct"), trend_adx_min),
                 "avg_range": row.get("avg_range"),
                 "trigger_range": row.get("trigger_range"),
@@ -246,7 +294,8 @@ def _publish(rows, alerts, fresh, paper, settings, stamp, flatten_lines, trendli
         _trend_adx_min = float(settings.get("TREND_ADX_MIN", 30.0))
     except (TypeError, ValueError):
         _trend_adx_min = 30.0
-    plain = _plain_rows(rows, trend_adx_min=_trend_adx_min)
+    _oversold, _overbought = _plain_entry_thresholds(settings)
+    plain = _plain_rows(rows, trend_adx_min=_trend_adx_min, oversold=_oversold, overbought=_overbought)
     for row in plain:
         view = (trendlines or {}).get(row["symbol"])
         if view:
@@ -254,6 +303,9 @@ def _publish(rows, alerts, fresh, paper, settings, stamp, flatten_lines, trendli
         entry = (entries or {}).get(row["symbol"])
         if entry:
             row["entry"] = entry
+            row["ttf_checklist"] = build_ttf_checklist(
+                row.get("rsi"), entry, oversold=_oversold, overbought=_overbought
+            )
     payload = assemble_state(
         rows=plain,
         recent_alerts=recent[-30:],

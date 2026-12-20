@@ -19,6 +19,7 @@ from fastapi.responses import FileResponse, HTMLResponse
 from jinja2 import Environment, FileSystemLoader, select_autoescape
 
 import eod_chart
+from checklist import build_donchian_checklist, build_ttf_checklist, select_primary_checklist
 from config import FUTURE_MULTIPLIER, FUTURE_TICK, IB_PAPER_PORT, MAX_DAILY_LOSS_USD, SYMBOLS, TRADE_SYMBOLS
 from regime import display_regime
 from settings_store import ET, active_symbol_roots, empty_state, load_settings, normalize_strategy_mode, normalize_symbol_overrides, read_state, request_flatten, save_settings
@@ -313,6 +314,19 @@ def _visible_state(state: dict) -> dict:
         # disabled symbols and their effective trend-ADX threshold.
         _active_roots = set(active_symbol_roots(_settings))
         _overrides = normalize_symbol_overrides(_settings.get("SYMBOL_OVERRIDES"))
+
+        def _threshold(*keys, default):
+            for _key in keys:
+                if _settings.get(_key) is not None:
+                    try:
+                        return float(_settings[_key])
+                    except (TypeError, ValueError):
+                        return default
+            return default
+
+        _oversold = _threshold("RSI_OVERSOLD", "rsi_oversold", default=30.0)
+        _overbought = _threshold("RSI_OVERBOUGHT", "rsi_overbought", default=70.0)
+        _strategy_mode = normalize_strategy_mode(_settings.get("STRATEGY_MODE"))
         for _name, row in state["symbols"].items():
             if isinstance(row, dict):
                 _root = SYMBOLS.get(str(_name))
@@ -328,6 +342,49 @@ def _visible_state(state: dict) -> dict:
                 )
                 if row.get("trend15") not in ("UP", "DOWN"):
                     row["trend15"] = None
+                # Dynamic confluence checklists: rebuilt here from the
+                # row's live readings (scanner channel fields when
+                # present, ADX/ATR%/trend always) so /api/state carries
+                # both panels even for a runtime_state.json written by
+                # an older scanner. Display only — no trading logic.
+                _channel = row.get("donchian_channel") if isinstance(row.get("donchian_channel"), dict) else {}
+                _existing_don = row.get("donchian_checklist") if isinstance(row.get("donchian_checklist"), dict) else {}
+                _donchian = build_donchian_checklist(
+                    row.get("adx15"),
+                    row.get("atr15_pct"),
+                    row.get("trend15"),
+                    donchian_high=row.get(
+                        "donchian_high_20", _channel.get("high_20", _existing_don.get("donchian_high_20"))
+                    ),
+                    donchian_low=row.get(
+                        "donchian_low_20", _channel.get("low_20", _existing_don.get("donchian_low_20"))
+                    ),
+                    close_5m=row.get(
+                        "donchian_close_5m", _channel.get("close_5m", _existing_don.get("donchian_close_5m"))
+                    ),
+                    adx_min=_row_trend_adx,
+                    breakout_status=row.get("donchian_breakout_status") or _existing_don.get("breakout_status"),
+                    breakout_direction=row.get("donchian_breakout_direction") or _existing_don.get("breakout_direction"),
+                    is_breakout=row.get("donchian_is_breakout", _existing_don.get("is_breakout")),
+                )
+                row["donchian_checklist"] = _donchian
+                row["donchian_high_20"] = _donchian["donchian_high_20"]
+                row["donchian_low_20"] = _donchian["donchian_low_20"]
+                row["donchian_close_5m"] = _donchian["donchian_close_5m"]
+                row["donchian_breakout_status"] = _donchian["breakout_status"]
+                row["donchian_breakout_direction"] = _donchian["breakout_direction"]
+                row["donchian_is_breakout"] = _donchian["is_breakout"]
+                _ttf = build_ttf_checklist(
+                    row.get("rsi"),
+                    row.get("entry") if isinstance(row.get("entry"), dict) else None,
+                    oversold=_oversold,
+                    overbought=_overbought,
+                )
+                row["ttf_checklist"] = _ttf
+                row["checklists"] = {"donchian": _donchian, "ttf": _ttf}
+                row["checklist_primary"] = select_primary_checklist(
+                    _strategy_mode, row.get("regime"), row.get("adx15"), adx_min=_row_trend_adx
+                )
     for key in ("recent_alerts", "active_alerts"):
         rows = state.get(key)
         if isinstance(rows, list):
