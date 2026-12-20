@@ -112,6 +112,7 @@ from trader import (
     cooldown_until,
     directional_strike_state,
     dollars_from_percent,
+    drawdown_limit_breached,
     dynamic_tp2_price,
     effective_runner_trail_pct,
     futures_pnl,
@@ -344,6 +345,9 @@ class _Position:
     realized: float = 0.0
     legs: list[dict] = field(default_factory=list)
     closed: bool = False
+    # Strategy source for the shared-capacity portfolio replay
+    # ("mr" mean reversion / "trend" trend following); informational.
+    source: str = "mr"
     # Custom exit structures (--sweep-regime-exits); "scaled" is the live
     # TP1/TP2/runner bracket. Custom modes track filled contracts in
     # ``custom_filled`` instead of the split-based stop quantity.
@@ -372,6 +376,8 @@ class _Pending:
     reference: float
     signal_time: datetime
     ema50: float | None
+    # Bracket source for the shared-capacity portfolio replay.
+    source: str = "mr"
 
 
 class _ReplayBook(MasterBook):
@@ -1678,6 +1684,7 @@ def _close_position(pos: _Position, when: datetime, closed: list[dict]) -> dict:
         "symbol": pos.symbol,
         "side": pos.side,
         "direction": pos.direction,
+        "source": getattr(pos, "source", "mr"),
         "status": "CLOSED",
         "entry_price": pos.entry_price,
         "entry_time": pos.entry_time.isoformat(),
@@ -4217,6 +4224,1172 @@ def format_promoted_diagnostic(
     return "\n".join(lines)
 
 
+# --- Trend candidates (--sweep-trend) on the May-Dec 2026 slice. ---
+# T1 ORB (15m/30m) + T2 EMA pullback + T3 Donchian + T4 VWAP, detected
+# by strategies.trend_following on completed bars and replayed here
+# through the same fill/exit engine as the mean-reversion simulate()
+# (next-open fills, slippage, commission, scaled _manage_bar bracket,
+# session flatten). Trend bracket: stop 0.40%, TP1 +0.30%, TP2 +0.60%
+# static, runner trail 0.30% after TP2 (tightens per the shared
+# trader.effective_runner_trail_pct rule past +0.40% profit).
+# Arbitration mirrors live guards: opening blackout, RTH window,
+# per-symbol flat lock, per-symbol exit cooldown, cross-basket
+# 2-strike lockout, same-side cap 1. Walk-forward halves are calendar
+# IS = May-Sep 2026, OOS = Oct-Dec 2026 by Chicago close date; the
+# promotion gate (positive Net PnL and PF > 1.25 in BOTH halves) lives
+# in strategies.trend_following.passes_walk_forward.
+TREND_WF_IS_END = date(2026, 9, 30)
+TREND_BLOCK_TOKENS = (
+    "SKIP_OPEN_BLACKOUT",
+    "SKIP_RTH_WINDOW",
+    "SKIP_FLAT_LOCK",
+    "SKIP_COOLDOWN",
+    "SKIP_2STRIKE_LOCKOUT",
+    "SKIP_BASKET_RANK",
+)
+
+
+def simulate_trend(
+    frames: dict[str, pd.DataFrame],
+    signals: list[dict],
+    settings: dict,
+    *,
+    commission: float = DEFAULT_COMMISSION_PER_CONTRACT,
+    slippage_ticks: int = DEFAULT_SLIPPAGE_TICKS,
+    label: str = "Trend",
+    entry_windows: tuple[tuple[int, int], ...] | None = None,
+) -> RunResult:
+    """Replay trend signals through the shared bracket/fill engine.
+
+    ``signals`` are detector dicts (see strategies.trend_following)
+    keyed by completed-bar close. Fills happen on the next replay
+    minute's 1m open with adverse slippage, exactly like ``simulate``;
+    exits use the scaled TP1/TP2/runner bracket from
+    ``anchor_bracket`` (stop 0.40%, target 0.60%, static TP2) driven by
+    ``_manage_bar`` with the trend trail. ``entry_windows`` (CT
+    minutes-of-day, inclusive) replaces the settings RTH window for
+    trend entries when given. Pure: no sockets, no files.
+    """
+    from strategies.trend_following import TREND_STOP_PCT, TREND_TARGET_PCT, TREND_TRAIL_PCT
+
+    active = coerce_settings(settings)
+    mode = GuardMode(
+        label,
+        blackout=True,
+        strike_lockout=True,
+        ema_slope=False,
+        max_same_side=1,
+        blackout_start=str(active.get("OPEN_BLACKOUT_START_CT") or "08:30"),
+        blackout_end=str(active.get("OPEN_BLACKOUT_END_CT") or "08:50"),
+        slope_multiplier=float(active["EMA_SLOPE_ATR_MULTIPLIER"]),
+    )
+    bars_by_symbol: dict[str, dict[int, Bar]] = {}
+    for symbol, frame in (frames or {}).items():
+        by_close: dict[int, Bar] = {}
+        if frame is not None and not frame.empty:
+            opens = pd.to_datetime(frame["date"], utc=True)
+            for row, opened in zip(frame.itertuples(index=False), opens):
+                by_close[int(opened.value) + 60 * 1_000_000_000] = Bar(
+                    float(row.open), float(row.high), float(row.low), float(row.close)
+                )
+        bars_by_symbol[symbol] = by_close
+    signals_by_ns: dict[int, list[dict]] = {}
+    for signal in signals or []:
+        signals_by_ns.setdefault(int(signal["close_ns"]), []).append(signal)
+    symbol_order = {symbol: i for i, symbol in enumerate(TRADE_SYMBOLS)}
+
+    blocks = {token: 0 for token in TREND_BLOCK_TOKENS}
+    positions: dict[str, _Position] = {}
+    pending: dict[str, _Pending] = {}
+    closed_trades: list[dict] = []
+    cashflows: list[tuple[datetime, float]] = []
+    cooldowns: dict[str, tuple[datetime, str]] = {}
+    daily_realized = 0.0
+    halted = False
+    current_day = None
+
+    def _remember(events: list[tuple[datetime, float]]) -> None:
+        nonlocal daily_realized
+        for moment, cash in events:
+            cashflows.append((moment, cash))
+            daily_realized += cash
+
+    def _finish(pos: _Position, when: datetime) -> None:
+        trade = _close_position(pos, when, closed_trades)
+        cooldowns[pos.symbol] = (
+            cooldown_until(
+                when,
+                trade["pnl"],
+                float(active["COOLDOWN_LOSS_MINUTES"]),
+                float(active["COOLDOWN_WIN_MINUTES"]),
+            ),
+            classify_exit(trade["pnl"]),
+        )
+
+    clock = _clock(frames)
+    for index, stamp in enumerate(clock):
+        step_time = _to_ct(stamp)
+        close_ns = int(stamp.value)
+        day = step_time.date()
+        if current_day != day:
+            current_day = day
+            daily_realized = 0.0
+            halted = False
+            pending.clear()
+
+        expired = [
+            symbol
+            for symbol, order in pending.items()
+            if (step_time - order.signal_time).total_seconds() > MAX_SIGNAL_AGE_SECONDS
+        ]
+        for symbol in expired:
+            pending.pop(symbol, None)
+
+        for symbol, order in list(pending.items()):
+            bar = bars_by_symbol.get(symbol, {}).get(close_ns)
+            if bar is None or symbol in positions:
+                continue
+            root = SYMBOLS.get(symbol, symbol)
+            tick = float(FUTURE_TICK.get(root, 0.01))
+            fill = slip_price(order.side, bar.open, tick, slippage_ticks)
+            bracket = anchor_bracket(
+                symbol, order.side, order.reference, fill, None,
+                TREND_STOP_PCT, TREND_TARGET_PCT, dynamic_tp2=False,
+            )
+            pending.pop(symbol, None)
+            entry_fee = commission_cost(REQUIRED_ORDER_QTY, commission)
+            _remember([(step_time, -entry_fee)])
+            if bracket is None:
+                exit_price = slip_price(_exit_side(order.side), fill, tick, slippage_ticks)
+                scratch = net_leg_pnl(symbol, order.side, fill, exit_price, REQUIRED_ORDER_QTY, commission)
+                _remember([(step_time, scratch)])
+                closed_trades.append(
+                    {
+                        "symbol": symbol, "side": order.side, "direction": order.direction,
+                        "status": "CLOSED", "entry_price": fill,
+                        "entry_time": step_time.isoformat(), "closed_at": step_time.isoformat(),
+                        "quantity": int(REQUIRED_ORDER_QTY), "pnl": -entry_fee + scratch,
+                        "legs": [{"type": "FLATTEN", "price": exit_price, "qty": int(REQUIRED_ORDER_QTY), "pnl": scratch}],
+                    }
+                )
+                continue
+            positions[symbol] = _Position(
+                symbol=symbol, side=order.side, direction=order.direction,
+                entry_price=fill, entry_time=step_time, qty=int(REQUIRED_ORDER_QTY),
+                tp1=bracket["tp1"], tp2=bracket["tp2"], stop=bracket["stop"],
+                initial_stop=bracket["stop"], tick=bracket["tick"],
+                tp1_qty=bracket["tp1_qty"], tp2_qty=bracket["tp2_qty"],
+                runner_qty=bracket["runner_qty"], stop_pct=float(TREND_STOP_PCT),
+                trail_pct=float(TREND_TRAIL_PCT), realized=-entry_fee,
+            )
+
+        step_bars = {
+            symbol: bars_by_symbol.get(symbol, {}).get(close_ns)
+            for symbol in TRADE_SYMBOLS
+        }
+        for symbol, pos in list(positions.items()):
+            bar = step_bars.get(symbol)
+            if bar is None or pos.closed:
+                continue
+            _remember(_manage_bar(pos, bar, step_time, commission, slippage_ticks))
+            if pos.closed:
+                _finish(pos, step_time)
+                positions.pop(symbol, None)
+
+        marked = daily_realized + sum(
+            _mark(pos, step_bars[pos.symbol].close)
+            for pos in positions.values()
+            if step_bars.get(pos.symbol) is not None
+        )
+        if loss_limit_breached(marked, float(active["MAX_DAILY_LOSS"])):
+            halted = True
+        if halted:
+            for symbol, pos in list(positions.items()):
+                bar = step_bars.get(symbol)
+                if bar is None or pos.closed:
+                    continue
+                _remember(_flatten_position(pos, bar, step_time, commission, slippage_ticks))
+                _finish(pos, step_time)
+                positions.pop(symbol, None)
+            pending.clear()
+        else:
+            minute_signals = signals_by_ns.get(close_ns) or []
+            if minute_signals:
+                counts = {"LONG": 0, "SHORT": 0}
+                for pos in positions.values():
+                    counts[pos.direction] = counts.get(pos.direction, 0) + 1
+                for order in pending.values():
+                    counts[order.direction] = counts.get(order.direction, 0) + 1
+                strike_state = directional_strike_state(closed_trades, now=step_time)
+                for signal in sorted(
+                    minute_signals,
+                    key=lambda row: symbol_order.get(str(row.get("symbol")), 99),
+                ):
+                    symbol = str(signal.get("symbol") or "")
+                    direction = str(signal.get("direction") or "")
+                    side = str(signal.get("side") or "")
+                    if symbol not in TRADE_SYMBOLS or direction not in counts:
+                        continue
+                    if open_blackout_reason(
+                        step_time, mode.blackout_start, mode.blackout_end
+                    ):
+                        blocks["SKIP_OPEN_BLACKOUT"] += 1
+                        continue
+                    if entry_windows is not None:
+                        minute_now = _minute_of(step_time)
+                        in_windows = any(
+                            int(start) <= minute_now <= int(end)
+                            for start, end in entry_windows
+                        )
+                    else:
+                        in_windows = in_entry_window(
+                            step_time,
+                            str(active.get("RTH_START_CT") or "08:45") or None,
+                            str(active.get("RTH_END_CT") or "14:55") or None,
+                        )
+                    if not in_windows:
+                        blocks["SKIP_RTH_WINDOW"] += 1
+                        continue
+                    if symbol in positions or symbol in pending:
+                        blocks["SKIP_FLAT_LOCK"] += 1
+                        continue
+                    cool_until, _kind = cooldowns.get(symbol, (None, None))
+                    if cool_until is not None and step_time < cool_until:
+                        blocks["SKIP_COOLDOWN"] += 1
+                        continue
+                    if strike_lockout_reason(strike_state, direction):
+                        blocks["SKIP_2STRIKE_LOCKOUT"] += 1
+                        continue
+                    if counts[direction] >= mode.max_same_side:
+                        blocks["SKIP_BASKET_RANK"] += 1
+                        continue
+                    pending[symbol] = _Pending(
+                        symbol=symbol, side=side, direction=direction,
+                        reference=float(signal["reference_price"]),
+                        signal_time=step_time, ema50=None,
+                    )
+                    counts[direction] += 1
+
+        nxt = clock[index + 1] if index + 1 < len(clock) else None
+        nxt_day = _to_ct(nxt).date() if nxt is not None else None
+        session_over = nxt_day != day or _minute_of(step_time) >= REPLAY_END_MIN
+        if session_over:
+            for symbol, pos in list(positions.items()):
+                bar = step_bars.get(symbol)
+                if bar is None or pos.closed:
+                    continue
+                _remember(_flatten_position(pos, bar, step_time, commission, slippage_ticks))
+                _finish(pos, step_time)
+                positions.pop(symbol, None)
+            pending.clear()
+
+    result_trades = [trade for trade in closed_trades if trade.get("status") == "CLOSED"]
+    return _metrics(mode.name, result_trades, cashflows, blocks, mode)
+
+
+# --- Shared-capacity portfolio (--sweep-portfolio). ---
+# MR (promoted gates) and one trend candidate replay in ONE loop over
+# the MR steps with shared account state: shared same-side cap 1,
+# shared per-symbol flat lock + exit cooldowns, SHARED 2-strike
+# lockout (combined closed trades, both strategies), shared daily-loss
+# halt, and a shared 15% account drawdown shield on marked equity
+# (equity_base + cumulative cashflows + unrealized marks; the latch
+# blocks new entries only, exits keep working — same semantics as the
+# live trader shield). MR candidates arbitrate before trend candidates
+# each minute (incumbent priority; same-minute same-direction clashes
+# across strategies are rare because the ADX gates are disjoint).
+TREND_SESSION_FILTERS = {
+    "Full RTH": None,
+    "08:50-14:45": ((8 * 60 + 50, 14 * 60 + 45),),
+    "Morning+Afternoon": REGIME_MORNING_AFTERNOON_WINDOWS,
+}
+TREND_ADX_GRID = (25.0, 28.0, 30.0, 32.0)
+PORTFOLIO_EQUITY_BASE = 100_000.0
+PORTFOLIO_BLOCK_TOKENS = (
+    *GUARD_TOKENS,
+    *REGIME_BLOCK_TOKENS,
+    *TREND_BLOCK_TOKENS,
+    "SKIP_ACCOUNT_DRAWDOWN",
+)
+
+
+def simulate_portfolio(
+    steps: list[Step],
+    trend_signals: list[dict],
+    settings: dict,
+    guards: GuardMode,
+    *,
+    commission: float = DEFAULT_COMMISSION_PER_CONTRACT,
+    slippage_ticks: int = DEFAULT_SLIPPAGE_TICKS,
+    stop_pct: float = 0.30,
+    target_pct: float = 0.30,
+    trail_pct: float = 0.0,
+    dynamic_tp2: bool = False,
+    adx_max: float | None = 25.0,
+    atr15_min_pct: float | None = 0.15,
+    mr_entry_windows: tuple[tuple[int, int], ...] | None = REGIME_MORNING_AFTERNOON_WINDOWS,
+    trend_entry_windows: tuple[tuple[int, int], ...] | None = None,
+    equity_base: float = PORTFOLIO_EQUITY_BASE,
+    max_account_drawdown_pct: float = 15.0,
+    label: str = "Portfolio",
+) -> tuple[RunResult, dict]:
+    """One shared-account replay of MR steps + trend signals.
+
+    MR legs use the promoted bracket/gates exactly as ``simulate``
+    (pre-basket regime gate, basket ranking, ``decide_entry``); trend
+    legs use the TREND_* bracket and the ``simulate_trend`` entry
+    checks. Capacity (flat lock, same-side cap, cooldowns, 2-strike,
+    daily halt) and the drawdown shield are shared across both.
+    Returns (RunResult, shield info). Pure: no sockets, no files.
+    """
+    from strategies.trend_following import TREND_STOP_PCT, TREND_TARGET_PCT, TREND_TRAIL_PCT
+
+    active = coerce_settings(settings)
+    trend_by_ns: dict[int, list[dict]] = {}
+    for signal in trend_signals or []:
+        trend_by_ns.setdefault(int(signal["close_ns"]), []).append(signal)
+    symbol_order = {symbol: i for i, symbol in enumerate(TRADE_SYMBOLS)}
+
+    blocks = {token: 0 for token in PORTFOLIO_BLOCK_TOKENS}
+    positions: dict[str, _Position] = {}
+    pending: dict[str, _Pending] = {}
+    closed_trades: list[dict] = []
+    cashflows: list[tuple[datetime, float]] = []
+    last_order: dict[tuple[str, str], float] = {}
+    cooldowns: dict[str, tuple[datetime, str]] = {}
+    daily_realized = 0.0
+    cash_total = 0.0
+    halted = False
+    current_day = None
+    equity_peak = float(equity_base)
+    equity_min = float(equity_base)
+    shield_latched = False
+    shield_trips = 0
+
+    def _remember(events: list[tuple[datetime, float]]) -> None:
+        nonlocal daily_realized, cash_total
+        for moment, cash in events:
+            cashflows.append((moment, cash))
+            daily_realized += cash
+            cash_total += cash
+
+    def _finish(pos: _Position, when: datetime) -> None:
+        trade = _close_position(pos, when, closed_trades)
+        cooldowns[pos.symbol] = (
+            cooldown_until(
+                when,
+                trade["pnl"],
+                float(active["COOLDOWN_LOSS_MINUTES"]),
+                float(active["COOLDOWN_WIN_MINUTES"]),
+            ),
+            classify_exit(trade["pnl"]),
+        )
+
+    for index, step in enumerate(steps):
+        day = step.time.astimezone(CT).date()
+        if current_day != day:
+            current_day = day
+            daily_realized = 0.0
+            halted = False
+            pending.clear()
+
+        expired = [
+            symbol
+            for symbol, order in pending.items()
+            if (step.time - order.signal_time).total_seconds() > MAX_SIGNAL_AGE_SECONDS
+        ]
+        for symbol in expired:
+            pending.pop(symbol, None)
+
+        for symbol, order in list(pending.items()):
+            bar = step.bars.get(symbol)
+            if bar is None or symbol in positions:
+                continue
+            root = SYMBOLS.get(symbol, symbol)
+            tick = float(FUTURE_TICK.get(root, 0.01))
+            fill = slip_price(order.side, bar.open, tick, slippage_ticks)
+            if order.source == "trend":
+                bracket = anchor_bracket(
+                    symbol, order.side, order.reference, fill, None,
+                    TREND_STOP_PCT, TREND_TARGET_PCT, dynamic_tp2=False,
+                )
+                pos_trail = float(TREND_TRAIL_PCT)
+                pos_stop_pct = float(TREND_STOP_PCT)
+            else:
+                bracket = anchor_bracket(
+                    symbol, order.side, order.reference, fill, order.ema50,
+                    stop_pct, target_pct, dynamic_tp2=dynamic_tp2,
+                )
+                pos_trail = float(trail_pct)
+                pos_stop_pct = float(stop_pct)
+            pending.pop(symbol, None)
+            entry_fee = commission_cost(REQUIRED_ORDER_QTY, commission)
+            _remember([(step.time, -entry_fee)])
+            if bracket is None:
+                exit_price = slip_price(_exit_side(order.side), fill, tick, slippage_ticks)
+                scratch = net_leg_pnl(symbol, order.side, fill, exit_price, REQUIRED_ORDER_QTY, commission)
+                _remember([(step.time, scratch)])
+                closed_trades.append(
+                    {
+                        "symbol": symbol, "side": order.side, "direction": order.direction,
+                        "source": order.source, "status": "CLOSED", "entry_price": fill,
+                        "entry_time": step.time.isoformat(), "closed_at": step.time.isoformat(),
+                        "quantity": int(REQUIRED_ORDER_QTY), "pnl": -entry_fee + scratch,
+                        "legs": [{"type": "FLATTEN", "price": exit_price, "qty": int(REQUIRED_ORDER_QTY), "pnl": scratch}],
+                    }
+                )
+                continue
+            positions[symbol] = _Position(
+                symbol=symbol, side=order.side, direction=order.direction,
+                entry_price=fill, entry_time=step.time, qty=int(REQUIRED_ORDER_QTY),
+                tp1=bracket["tp1"], tp2=bracket["tp2"], stop=bracket["stop"],
+                initial_stop=bracket["stop"], tick=bracket["tick"],
+                tp1_qty=bracket["tp1_qty"], tp2_qty=bracket["tp2_qty"],
+                runner_qty=bracket["runner_qty"], stop_pct=pos_stop_pct,
+                trail_pct=pos_trail, realized=-entry_fee, source=order.source,
+            )
+
+        for symbol, pos in list(positions.items()):
+            bar = step.bars.get(symbol)
+            if bar is None or pos.closed:
+                continue
+            _remember(_manage_bar(pos, bar, step.time, commission, slippage_ticks))
+            if pos.closed:
+                _finish(pos, step.time)
+                positions.pop(symbol, None)
+                continue
+            ema = step.ema50.get(symbol)
+            if pos.source == "mr" and dynamic_tp2 and ema and not pos.tp2_done and not pos.trailing:
+                updated = dynamic_tp2_price(
+                    pos.side, pos.entry_price, ema, pos.stop_pct, pos.tick,
+                    fallback=pos.tp2, tp1_price=pos.tp1,
+                )
+                if updated and abs(float(updated) - pos.tp2) >= pos.tick - 1e-9:
+                    pos.tp2 = float(updated)
+
+        marked_now = _daily_mark(positions, step, daily_realized)
+        if loss_limit_breached(marked_now, float(active["MAX_DAILY_LOSS"])):
+            halted = True
+
+        # Shared account drawdown shield on marked equity (never resets
+        # at the day boundary; latch blocks entries only).
+        equity_now = float(equity_base) + cash_total + sum(
+            _mark(pos, step.bars[pos.symbol].close)
+            for pos in positions.values()
+            if step.bars.get(pos.symbol) is not None
+        )
+        equity_peak = max(equity_peak, equity_now)
+        equity_min = min(equity_min, equity_now)
+        if not shield_latched and drawdown_limit_breached(
+            equity_peak, equity_now, max_account_drawdown_pct
+        ):
+            shield_latched = True
+            shield_trips += 1
+
+        if halted:
+            for symbol, pos in list(positions.items()):
+                bar = step.bars.get(symbol)
+                if bar is None or pos.closed:
+                    continue
+                _remember(_flatten_position(pos, bar, step.time, commission, slippage_ticks))
+                _finish(pos, step.time)
+                positions.pop(symbol, None)
+            pending.clear()
+        else:
+            step_ns = int(pd.Timestamp(step.time).value)
+            minute_trend = trend_by_ns.get(step_ns) or []
+            if step.alerts or minute_trend:
+                counts = {"LONG": 0, "SHORT": 0}
+                for pos in positions.values():
+                    counts[pos.direction] = counts.get(pos.direction, 0) + 1
+                for order in pending.values():
+                    counts[order.direction] = counts.get(order.direction, 0) + 1
+                # MR candidates: pre-basket regime gate (as in _enter),
+                # then shared-count basket ranking.
+                mr_selected: list[dict] = []
+                if step.alerts:
+                    minute_now = _minute_of(step.time)
+                    adx_by = getattr(step, "adx15", {}) or {}
+                    atr_by = getattr(step, "atr15_pct", {}) or {}
+                    eligible = []
+                    for alert in step.alerts:
+                        parsed = intent_from_alert(alert)
+                        if parsed is None:
+                            eligible.append(alert)
+                            continue
+                        sym, side = parsed
+                        reason = regime_block_reason(
+                            direction="LONG" if side == "BUY" else "SHORT",
+                            minute_of_day=minute_now,
+                            adx15=adx_by.get(sym),
+                            vwap_z=None,
+                            adx_max=adx_max,
+                            vwap_band=None,
+                            entry_windows=mr_entry_windows,
+                            atr15_pct=atr_by.get(sym),
+                            atr15_min_pct=atr15_min_pct,
+                        )
+                        if reason is not None:
+                            blocks[reason] = blocks.get(reason, 0) + 1
+                            continue
+                        eligible.append(alert)
+                    if eligible:
+                        mr_selected, skipped = select_basket_candidates(
+                            eligible, step.rows, active,
+                            open_side_counts=dict(counts),
+                            max_same_side=guards.max_same_side,
+                        )
+                        for _skip in skipped:
+                            blocks["SKIP_BASKET_RANK"] += 1
+                strike_state = directional_strike_state(closed_trades, now=step.time)
+                candidates: list[tuple] = []
+                for alert in mr_selected:
+                    parsed = intent_from_alert(alert)
+                    if parsed is None or alert.get("reference_price") is None:
+                        continue
+                    sym, side = parsed
+                    candidates.append(
+                        ("mr", sym, side, "LONG" if side == "BUY" else "SHORT", float(alert["reference_price"]), alert)  # type: ignore[arg-type]
+                    )
+                for signal in sorted(
+                    minute_trend,
+                    key=lambda row: symbol_order.get(str(row.get("symbol")), 99),
+                ):
+                    sym = str(signal.get("symbol") or "")
+                    direction = str(signal.get("direction") or "")
+                    if sym not in TRADE_SYMBOLS or direction not in counts:
+                        continue
+                    candidates.append(
+                        ("trend", sym, str(signal.get("side") or ""), direction, float(signal["reference_price"]), signal)  # type: ignore[arg-type]
+                    )
+                for source, symbol, side, direction, reference, payload in candidates:
+                    if shield_latched:
+                        blocks["SKIP_ACCOUNT_DRAWDOWN"] += 1
+                        continue
+                    if symbol in positions or symbol in pending:
+                        blocks["SKIP_FLAT_LOCK"] += 1
+                        continue
+                    cool_until, _kind = cooldowns.get(symbol, (None, None))
+                    if cool_until is not None and step.time < cool_until:
+                        blocks["SKIP_COOLDOWN"] += 1
+                        continue
+                    if counts[direction] >= guards.max_same_side:
+                        blocks["SKIP_BASKET_RANK"] += 1
+                        continue
+                    if source == "trend":
+                        if open_blackout_reason(step.time, guards.blackout_start, guards.blackout_end):
+                            blocks["SKIP_OPEN_BLACKOUT"] += 1
+                            continue
+                        minute_now = _minute_of(step.time)
+                        if trend_entry_windows is not None:
+                            in_w = any(
+                                int(s) <= minute_now <= int(e)
+                                for s, e in trend_entry_windows
+                            )
+                        else:
+                            in_w = in_entry_window(
+                                step.time,
+                                str(active.get("RTH_START_CT") or "08:45") or None,
+                                str(active.get("RTH_END_CT") or "14:55") or None,
+                            )
+                        if not in_w:
+                            blocks["SKIP_RTH_WINDOW"] += 1
+                            continue
+                        if strike_lockout_reason(strike_state, direction):
+                            blocks["SKIP_2STRIKE_LOCKOUT"] += 1
+                            continue
+                    else:
+                        allowed, reason = decide_entry(
+                            payload, step.time, guards=guards, settings=active,
+                            position_qty=0.0, pending_entries=0,
+                            concurrent_positions=len(positions) + len(pending),
+                            daily_pnl=marked_now, halted=False,
+                            last_order_at=last_order.get((symbol, side)),
+                            now_epoch=step.time.timestamp(),
+                            exit_cooldown_active=False, exit_cooldown_kind=None,
+                            closed_trades=closed_trades,
+                            trend_metrics=step.trend5.get(symbol),
+                            flat_block_reason=None,
+                        )
+                        if not allowed:
+                            if any(token in reason for token in GUARD_TOKENS):
+                                _count_token(blocks, reason)
+                            elif "SKIP_" in reason:
+                                token = reason.split(":")[0]
+                                blocks[token] = blocks.get(token, 0) + 1
+                            continue
+                    pending[symbol] = _Pending(
+                        symbol=symbol, side=side, direction=direction,
+                        reference=float(reference), signal_time=step.time,
+                        ema50=step.ema50.get(symbol) if source == "mr" else None,
+                        source=source,
+                    )
+                    last_order[(symbol, side)] = step.time.timestamp()
+                    counts[direction] += 1
+
+        nxt = steps[index + 1] if index + 1 < len(steps) else None
+        nxt_day = nxt.time.astimezone(CT).date() if nxt is not None else None
+        session_over = nxt_day != day or _minute_of(step.time) >= REPLAY_END_MIN
+        if session_over:
+            for symbol, pos in list(positions.items()):
+                bar = step.bars.get(symbol)
+                if bar is None or pos.closed:
+                    continue
+                _remember(_flatten_position(pos, bar, step.time, commission, slippage_ticks))
+                _finish(pos, step.time)
+                positions.pop(symbol, None)
+            pending.clear()
+
+    result_trades = [trade for trade in closed_trades if trade.get("status") == "CLOSED"]
+    result = _metrics(label, result_trades, cashflows, blocks, guards)
+    info = {
+        "shield_tripped": shield_latched,
+        "shield_trips": shield_trips,
+        "equity_base": float(equity_base),
+        "equity_peak": equity_peak,
+        "equity_min": equity_min,
+        "equity_final": float(equity_base) + cash_total,
+        "max_account_drawdown_pct": float(max_account_drawdown_pct),
+        "mr_trades": sum(1 for t in result_trades if t.get("source") == "mr"),
+        "trend_trades": sum(1 for t in result_trades if t.get("source") == "trend"),
+    }
+    return result, info
+
+
+def _trend_period_stats(trades: list) -> dict:
+    """IS (May-Sep) / OOS (Oct-Dec) / Full bucket stats for trend rows."""
+    is_trades, oos_trades = [], []
+    for trade in trades or []:
+        day = _trade_closed_day(trade)
+        if day is None:
+            continue
+        if day <= TREND_WF_IS_END:
+            is_trades.append(trade)
+        else:
+            oos_trades.append(trade)
+    return {
+        "is": _trade_bucket_stats(is_trades),
+        "oos": _trade_bucket_stats(oos_trades),
+        "full": _trade_bucket_stats(list(trades or [])),
+    }
+
+
+def run_trend_sweep(
+    frames: dict[str, pd.DataFrame],
+    settings: dict,
+    *,
+    commission: float = DEFAULT_COMMISSION_PER_CONTRACT,
+    slippage_ticks: int = DEFAULT_SLIPPAGE_TICKS,
+) -> tuple[list[dict], dict]:
+    """MR baseline vs T1–T4 trend candidates vs combined (May-Dec slice).
+
+    The MR baseline is the promoted config plus the 0.15% ATR15% floor
+    (the Fix B diagnostic winner, +$6,043/PF 1.51 reference). Trend
+    detectors run on the full history (indicator warmup) with signals
+    filtered to the slice; each candidate replays standalone. The
+    combined row merges the MR trades with the best trend candidate's
+    trades (independent simulations — the cross-strategy basket caps
+    are not shared, so read it as an overlay upper bound).
+    """
+    from strategies.trend_following import (
+        TREND_CANDIDATES,
+        all_candidate_signals,
+        build_symbol_series,
+        passes_walk_forward,
+    )
+
+    active = promoted_settings(settings)
+    steps_by_delta = build_sweep_steps(frames, active, deltas=(0.0,))
+    all_steps = steps_by_delta.get(0.0) or []
+    slice_steps = [s for s in all_steps if s.time.astimezone(CT).date() >= DIAG_START]
+    mr_mode = promoted_guard_mode(active)
+    mr_result = simulate(
+        slice_steps, active, mr_mode,
+        commission=commission, slippage_ticks=slippage_ticks,
+        stop_pct=0.30, target_pct=0.30, trail_pct=0.0, dynamic_tp2=False,
+        min_ema9_stretch_pct=0.0, adx_max=25.0,
+        entry_windows=REGIME_MORNING_AFTERNOON_WINDOWS, atr15_min_pct=0.15,
+    )
+    mr_result.label = "MR baseline (promoted + ATR>=0.15%)"
+
+    series_by_symbol = {
+        symbol: build_symbol_series(frames.get(symbol), symbol) for symbol in TRADE_SYMBOLS
+    }
+    signals_by_candidate = all_candidate_signals(series_by_symbol)
+    cutoff = pd.Timestamp(DIAG_START.isoformat(), tz="UTC")
+    sliced_frames: dict[str, pd.DataFrame] = {}
+    for symbol in TRADE_SYMBOLS:
+        frame = frames.get(symbol)
+        if frame is None or frame.empty:
+            sliced_frames[symbol] = frame
+            continue
+        sliced_frames[symbol] = frame.loc[pd.to_datetime(frame["date"], utc=True) >= cutoff].reset_index(drop=True)
+
+    rows: list[dict] = []
+    mr_periods = _trend_period_stats(mr_result.trades)
+    rows.append(
+        {
+            "label": mr_result.label, "result": mr_result, "periods": mr_periods,
+            "full_max_drawdown": float(mr_result.max_drawdown),
+            "passes": passes_walk_forward(mr_periods["is"], mr_periods["oos"]),
+        }
+    )
+    trend_rows: list[dict] = []
+    for candidate in TREND_CANDIDATES:
+        candidate_signals = [
+            signal for signal in signals_by_candidate.get(candidate, [])
+            if signal["time"].date() >= DIAG_START
+        ]
+        result = simulate_trend(
+            sliced_frames, candidate_signals, active,
+            commission=commission, slippage_ticks=slippage_ticks, label=candidate,
+        )
+        periods = _trend_period_stats(result.trades)
+        row = {
+            "label": candidate, "result": result, "periods": periods,
+            "full_max_drawdown": float(result.max_drawdown),
+            "passes": passes_walk_forward(periods["is"], periods["oos"]),
+            "signals": len(candidate_signals),
+        }
+        trend_rows.append(row)
+        rows.append(row)
+
+    passing = [row for row in trend_rows if row["passes"]]
+    pool = passing or trend_rows
+    best = max(
+        pool,
+        key=lambda row: (
+            float(row["periods"]["full"]["profit_factor"]),
+            float(row["periods"]["full"]["net_pnl"]),
+        ),
+    ) if pool else None
+    combined = None
+    if best is not None:
+        combined_trades = list(mr_result.trades) + list(best["result"].trades)
+        combined_periods = _trend_period_stats(combined_trades)
+        combined = {
+            "label": f"Combined MR + {best['label']}",
+            "periods": combined_periods,
+            "full_max_drawdown": float(
+                _trade_bucket_stats(combined_trades)["max_drawdown"]
+            ),
+            "passes": passes_walk_forward(combined_periods["is"], combined_periods["oos"]),
+            "best": best["label"],
+        }
+    sessions = sorted({step.time.astimezone(CT).date() for step in slice_steps})
+    info = {
+        "sessions": sessions,
+        "best_trend": best["label"] if best else None,
+        "best_passes": bool(best and best["passes"]),
+        "combined": combined,
+        "any_pass": bool(passing),
+        "mr_blocks": dict(mr_result.blocks),
+    }
+    return rows, info
+
+
+def format_trend_sweep(rows: list[dict], info: dict | None = None, meta: dict | None = None) -> str:
+    """Trend-sweep report: per-candidate IS/OOS/Full + promotion verdicts."""
+    info = info or {}
+    lines = [
+        "Trend candidates walk-forward (May-Dec 2026 slice, offline)  |  live settings.json untouched",
+        "",
+    ]
+    if meta:
+        lines.append(f"Source: {meta.get('source', 'n/a')}")
+        if meta.get("bars_cache"):
+            lines.append(f"Bars cache: {meta['bars_cache']} (24h Globex + RTH, useRTH=False)")
+        lines.append(
+            f"Sessions: {meta.get('sessions', 'n/a')}    "
+            "Bars: " + ", ".join(f"{s} {meta.get('bars', {}).get(s, 0)}" for s in TRADE_SYMBOLS)
+        )
+        lines.append(
+            f"Commission: ${meta.get('commission', DEFAULT_COMMISSION_PER_CONTRACT):.2f}/contract/side"
+            f"    Slippage: {meta.get('slippage_ticks', DEFAULT_SLIPPAGE_TICKS)} tick adverse"
+        )
+        before = str(meta.get("settings_sha256_before") or "")
+        after = str(meta.get("settings_sha256_after") or "")
+        if before or after:
+            lines.append(
+                f"settings.json sha256 before={before[:12] or 'n/a'} "
+                f"after={after[:12] or 'n/a'} identical={before == after and bool(before)}"
+            )
+    sessions = info.get("sessions") or []
+    if sessions:
+        lines.append(
+            f"Slice: {sessions[0].isoformat()}..{sessions[-1].isoformat()} ({len(sessions)} sessions). "
+            "IS = May-Sep 2026, OOS = Oct-Dec 2026 (Chicago close date). "
+            "Gate: Net PnL > 0 and PF > 1.25 in BOTH halves."
+        )
+    lines.append(
+        "Trend bracket: stop 0.40%, TP1 1 @ +0.30%, TP2 1 @ +0.60% static, runner trail 0.30% "
+        "(tightens to 0.06% past +0.40% profit, shared live rule). Guards: blackout 08:30-08:50, "
+        "RTH 08:45-14:55, flat lock, 2-strike, same-side cap 1, 20/5-min cooldowns, session flatten."
+    )
+
+    def _cells(stats: dict, max_dd: float) -> tuple[str, str, str, str, str]:
+        pf = "n/a" if int(stats.get("trades") or 0) == 0 else _fmt_ratio(float(stats["profit_factor"]))
+        return (
+            str(int(stats.get("trades") or 0)),
+            _fmt_money(float(stats.get("net_pnl") or 0.0)),
+            pf,
+            _fmt_money(-float(max_dd)),
+            _fmt_money(float(stats.get("worst_day") or 0.0)),
+        )
+
+    headers = ("Candidate", "Period", "Trades", "Net PnL", "PF", "Max DD", "Worst Day")
+    body = []
+    for row in rows or []:
+        for period_key, period_label in (("is", "IS May-Sep"), ("oos", "OOS Oct-Dec"), ("full", "Full")):
+            stats = (row.get("periods") or {}).get(period_key) or {}
+            max_dd = (
+                float(row.get("full_max_drawdown") or 0.0)
+                if period_key == "full"
+                else float(stats.get("max_drawdown") or 0.0)
+            )
+            body.append((str(row["label"]), period_label) + _cells(stats, max_dd))
+    lines.extend(_validation_table(headers, body))
+
+    lines.append("")
+    lines.append("Promotion verdicts (Net > 0 and PF > 1.25 in BOTH IS and OOS):")
+    for row in rows or []:
+        verdict = "PASS" if row.get("passes") else "FAIL"
+        lines.append(f"  {row['label']}: {verdict}")
+    combined = info.get("combined")
+    if combined:
+        lines.append("")
+        lines.append(
+            f"Combined overlay ({combined['label']}): independent simulations merged — "
+            "cross-strategy basket caps are NOT shared, so treat as an upper-bound overlay."
+        )
+        combined_body = []
+        for period_key, period_label in (("is", "IS May-Sep"), ("oos", "OOS Oct-Dec"), ("full", "Full")):
+            stats = (combined.get("periods") or {}).get(period_key) or {}
+            max_dd = (
+                float(combined.get("full_max_drawdown") or 0.0)
+                if period_key == "full"
+                else float(stats.get("max_drawdown") or 0.0)
+            )
+            combined_body.append((combined["label"], period_label) + _cells(stats, max_dd))
+        lines.extend(_validation_table(headers, combined_body))
+        lines.append(
+            f"Combined gate: {'PASS' if combined.get('passes') else 'FAIL'} "
+            f"(best trend = {info.get('best_trend')}, passes standalone = {info.get('best_passes')})."
+        )
+    trend_blocks: dict[str, int] = {}
+    for row in (rows or [])[1:]:  # trend candidates only; row 0 is the MR baseline
+        for token, count in (row.get("result").blocks if row.get("result") else {}).items():
+            if token.startswith("SKIP_"):
+                trend_blocks[str(token)] = trend_blocks.get(str(token), 0) + int(count or 0)
+    if trend_blocks:
+        lines.append("")
+        lines.append(
+            "Trend entry blocks (all candidates): "
+            + ", ".join(f"{token}={trend_blocks[token]}" for token in sorted(trend_blocks))
+        )
+    lines.append(
+        "Notes: MR baseline = promoted config + 15m ATR% >= 0.15% floor (Fix B reference). "
+        "Trend signals use completed bars only; fills on the next 1m open. Buckets under ~10 "
+        "trades are noise. Only a PASS in both halves earns a forward paper test — never "
+        "retune live settings.json from this in-sample slice."
+    )
+    return "\n".join(lines)
+
+
+def _trend_best_key(row: dict) -> tuple:
+    """Best-cell ranking: gate pass first, then worst-half PF, then Full Net."""
+    periods = row.get("periods") or {}
+    is_pf = float((periods.get("is") or {}).get("profit_factor") or 0.0)
+    oos_pf = float((periods.get("oos") or {}).get("profit_factor") or 0.0)
+    return (
+        bool(row.get("passes")),
+        min(is_pf, oos_pf),
+        float((periods.get("full") or {}).get("net_pnl") or 0.0),
+    )
+
+
+def run_trend_portfolio_sweep(
+    frames: dict[str, pd.DataFrame],
+    settings: dict,
+    *,
+    commission: float = DEFAULT_COMMISSION_PER_CONTRACT,
+    slippage_ticks: int = DEFAULT_SLIPPAGE_TICKS,
+) -> tuple[list[dict], dict]:
+    """T2/T3 tightening grid + true shared-capacity MR+trend portfolios.
+
+    Standalone grid: each of T2/T3 × ``TREND_ADX_GRID`` × session
+    filters replayed via ``simulate_trend`` on the May-Dec slice. The
+    best cell per candidate (gate pass, then worst-half PF, then Full
+    Net) is labelled and replayed inside ``simulate_portfolio`` with
+    the MR baseline in one shared loop. MR standalone is the same
+    promoted+ATR-floor replay as ``--sweep-trend`` (the +$6,043/PF 1.51
+    reference). In-memory settings only; ``settings.json`` untouched.
+    """
+    from strategies.trend_following import (
+        T2_EMA_PULLBACK,
+        T3_DONCHIAN,
+        build_symbol_series,
+        donchian_signals,
+        ema_pullback_signals,
+        passes_walk_forward,
+    )
+
+    active = promoted_settings(settings)
+    steps_by_delta = build_sweep_steps(frames, active, deltas=(0.0,))
+    all_steps = steps_by_delta.get(0.0) or []
+    slice_steps = [s for s in all_steps if s.time.astimezone(CT).date() >= DIAG_START]
+    mr_mode = promoted_guard_mode(active)
+    mr_result = simulate(
+        slice_steps, active, mr_mode,
+        commission=commission, slippage_ticks=slippage_ticks,
+        stop_pct=0.30, target_pct=0.30, trail_pct=0.0, dynamic_tp2=False,
+        min_ema9_stretch_pct=0.0, adx_max=25.0,
+        entry_windows=REGIME_MORNING_AFTERNOON_WINDOWS, atr15_min_pct=0.15,
+    )
+    mr_result.label = "MR baseline (promoted + ATR>=0.15%)"
+
+    series_by_symbol = {
+        symbol: build_symbol_series(frames.get(symbol), symbol) for symbol in TRADE_SYMBOLS
+    }
+    cutoff = pd.Timestamp(DIAG_START.isoformat(), tz="UTC")
+    sliced_frames: dict[str, pd.DataFrame] = {}
+    for symbol in TRADE_SYMBOLS:
+        frame = frames.get(symbol)
+        if frame is None or frame.empty:
+            sliced_frames[symbol] = frame
+            continue
+        sliced_frames[symbol] = frame.loc[
+            pd.to_datetime(frame["date"], utc=True) >= cutoff
+        ].reset_index(drop=True)
+
+    def _signals_for(candidate: str, adx_min: float) -> list[dict]:
+        detector = ema_pullback_signals if candidate == T2_EMA_PULLBACK else donchian_signals
+        merged: list[dict] = []
+        for symbol in TRADE_SYMBOLS:
+            merged.extend(detector(series_by_symbol[symbol], adx_min=adx_min))
+        merged = [s for s in merged if s["time"].date() >= DIAG_START]
+        merged.sort(key=lambda row: (int(row["close_ns"]), str(row["symbol"])))
+        return merged
+
+    grid: list[dict] = []
+    best_by_candidate: dict[str, dict] = {}
+    for candidate in (T2_EMA_PULLBACK, T3_DONCHIAN):
+        cells: list[dict] = []
+        for adx_min in TREND_ADX_GRID:
+            signals = _signals_for(candidate, float(adx_min))
+            for session_name, windows in TREND_SESSION_FILTERS.items():
+                cell_label = f"{candidate} ADX>={adx_min:g} {session_name}"
+                result = simulate_trend(
+                    sliced_frames, signals, active,
+                    commission=commission, slippage_ticks=slippage_ticks,
+                    label=cell_label, entry_windows=windows,
+                )
+                periods = _trend_period_stats(result.trades)
+                cell = {
+                    "label": cell_label,
+                    "candidate": candidate,
+                    "adx_min": float(adx_min),
+                    "session": session_name,
+                    "windows": windows,
+                    "signals": signals,
+                    "result": result,
+                    "periods": periods,
+                    "full_max_drawdown": float(result.max_drawdown),
+                    "passes": passes_walk_forward(periods["is"], periods["oos"]),
+                }
+                cells.append(cell)
+                grid.append(cell)
+        best_by_candidate[candidate] = max(cells, key=_trend_best_key)
+
+    rows: list[dict] = []
+    mr_periods = _trend_period_stats(mr_result.trades)
+    rows.append(
+        {
+            "label": mr_result.label, "result": mr_result, "periods": mr_periods,
+            "full_max_drawdown": float(mr_result.max_drawdown),
+            "passes": passes_walk_forward(mr_periods["is"], mr_periods["oos"]),
+            "detail": "standalone (promoted + ATR>=0.15%)",
+        }
+    )
+    for candidate in (T2_EMA_PULLBACK, T3_DONCHIAN):
+        best = best_by_candidate[candidate]
+        rows.append(
+            {
+                "label": f"Best {candidate} standalone",
+                "result": best["result"], "periods": best["periods"],
+                "full_max_drawdown": best["full_max_drawdown"],
+                "passes": best["passes"],
+                "detail": f"ADX>={best['adx_min']:g}, {best['session']}, {best['result'].label}",
+            }
+        )
+    portfolio_info: dict[str, dict] = {}
+    for candidate in (T2_EMA_PULLBACK, T3_DONCHIAN):
+        best = best_by_candidate[candidate]
+        port_label = f"MR + Best {candidate} (shared)"
+        result, shield = simulate_portfolio(
+            slice_steps, best["signals"], active, mr_mode,
+            commission=commission, slippage_ticks=slippage_ticks,
+            stop_pct=0.30, target_pct=0.30, trail_pct=0.0, dynamic_tp2=False,
+            adx_max=25.0, atr15_min_pct=0.15,
+            mr_entry_windows=REGIME_MORNING_AFTERNOON_WINDOWS,
+            trend_entry_windows=best["windows"],
+            label=port_label,
+        )
+        periods = _trend_period_stats(result.trades)
+        portfolio_info[candidate] = shield
+        rows.append(
+            {
+                "label": port_label, "result": result, "periods": periods,
+                "full_max_drawdown": float(result.max_drawdown),
+                "passes": passes_walk_forward(periods["is"], periods["oos"]),
+                "detail": (
+                    f"ADX>={best['adx_min']:g}, {best['session']}; "
+                    f"MR trades={shield.get('mr_trades')}, trend trades={shield.get('trend_trades')}"
+                ),
+            }
+        )
+    sessions = sorted({step.time.astimezone(CT).date() for step in slice_steps})
+    info = {
+        "sessions": sessions,
+        "grid": grid,
+        "best": {
+            candidate: {
+                "adx_min": best_by_candidate[candidate]["adx_min"],
+                "session": best_by_candidate[candidate]["session"],
+                "passes": best_by_candidate[candidate]["passes"],
+                "label": best_by_candidate[candidate]["label"],
+            }
+            for candidate in best_by_candidate
+        },
+        "portfolio_shield": portfolio_info,
+    }
+    return rows, info
+
+
+def format_trend_portfolio(
+    rows: list[dict], info: dict | None = None, meta: dict | None = None
+) -> str:
+    """Portfolio report: tightening grid + standalone vs shared entities."""
+    info = info or {}
+    lines = [
+        "Trend tightening + shared-capacity portfolio (May-Dec 2026 slice, offline)  |  live settings.json untouched",
+        "",
+    ]
+    if meta:
+        lines.append(f"Source: {meta.get('source', 'n/a')}")
+        if meta.get("bars_cache"):
+            lines.append(f"Bars cache: {meta['bars_cache']} (24h Globex + RTH, useRTH=False)")
+        lines.append(
+            f"Sessions: {meta.get('sessions', 'n/a')}    "
+            "Bars: " + ", ".join(f"{s} {meta.get('bars', {}).get(s, 0)}" for s in TRADE_SYMBOLS)
+        )
+        lines.append(
+            f"Commission: ${meta.get('commission', DEFAULT_COMMISSION_PER_CONTRACT):.2f}/contract/side"
+            f"    Slippage: {meta.get('slippage_ticks', DEFAULT_SLIPPAGE_TICKS)} tick adverse"
+        )
+        before = str(meta.get("settings_sha256_before") or "")
+        after = str(meta.get("settings_sha256_after") or "")
+        if before or after:
+            lines.append(
+                f"settings.json sha256 before={before[:12] or 'n/a'} "
+                f"after={after[:12] or 'n/a'} identical={before == after and bool(before)}"
+            )
+    sessions = info.get("sessions") or []
+    if sessions:
+        lines.append(
+            f"Slice: {sessions[0].isoformat()}..{sessions[-1].isoformat()} ({len(sessions)} sessions). "
+            "IS = May-Sep 2026, OOS = Oct-Dec 2026 (Chicago close date). "
+            "Gate: Net PnL > 0 and PF > 1.25 in BOTH halves."
+        )
+    lines.append(
+        "Shared loop: one account, same-side cap 1 across strategies, per-symbol flat lock + "
+        "cooldowns shared, 2-strike lockout SHARED (combined closed trades), daily-loss halt "
+        "shared, 15% drawdown shield on marked equity (entries only). MR arbitrates before "
+        "trend each minute. Equity base $100,000 for the shield percent."
+    )
+    grid = info.get("grid") or []
+    if grid:
+        lines.append("")
+        lines.append("Tightening grid (standalone; best cell per candidate marked with *):")
+        best_labels = {
+            (info.get("best") or {}).get(candidate, {}).get("label")
+            for candidate in ((info.get("best") or {}).keys())
+        }
+        grid_headers = ("Candidate", "ADX>=", "Session", "IS Net", "IS PF", "OOS Net", "OOS PF", "Full Net", "Full PF", "Gate")
+        grid_body = []
+        for cell in grid:
+            periods = cell.get("periods") or {}
+            def _pf(stats) -> str:
+                return "n/a" if int(stats.get("trades") or 0) == 0 else _fmt_ratio(float(stats["profit_factor"]))
+            mark = "*" if cell.get("label") in best_labels else ""
+            grid_body.append(
+                (
+                    str(cell.get("candidate")),
+                    f"{float(cell.get('adx_min') or 0):g}{mark}",
+                    str(cell.get("session")),
+                    _fmt_money(float((periods.get("is") or {}).get("net_pnl") or 0.0)),
+                    _pf(periods.get("is") or {}),
+                    _fmt_money(float((periods.get("oos") or {}).get("net_pnl") or 0.0)),
+                    _pf(periods.get("oos") or {}),
+                    _fmt_money(float((periods.get("full") or {}).get("net_pnl") or 0.0)),
+                    _pf(periods.get("full") or {}),
+                    "PASS" if cell.get("passes") else "FAIL",
+                )
+            )
+        lines.extend(_validation_table(grid_headers, grid_body))
+
+    def _cells(stats: dict, max_dd: float) -> tuple[str, str, str, str, str]:
+        pf = "n/a" if int(stats.get("trades") or 0) == 0 else _fmt_ratio(float(stats["profit_factor"]))
+        return (
+            str(int(stats.get("trades") or 0)),
+            _fmt_money(float(stats.get("net_pnl") or 0.0)),
+            pf,
+            _fmt_money(-float(max_dd)),
+            _fmt_money(float(stats.get("worst_day") or 0.0)),
+        )
+
+    headers = ("Portfolio", "Period", "Trades", "Net PnL", "PF", "Max DD", "Worst Day")
+    body = []
+    for row in rows or []:
+        for period_key, period_label in (("is", "IS May-Sep"), ("oos", "OOS Oct-Dec"), ("full", "Full")):
+            stats = (row.get("periods") or {}).get(period_key) or {}
+            max_dd = (
+                float(row.get("full_max_drawdown") or 0.0)
+                if period_key == "full"
+                else float(stats.get("max_drawdown") or 0.0)
+            )
+            body.append((str(row["label"]), period_label) + _cells(stats, max_dd))
+    lines.append("")
+    lines.append("Entities (Full Max DD is the true shared-cashflow drawdown for portfolios):")
+    lines.extend(_validation_table(headers, body))
+    lines.append("")
+    lines.append("Verdicts (Net > 0 and PF > 1.25 in BOTH IS and OOS):")
+    for row in rows or []:
+        verdict = "PASS" if row.get("passes") else "FAIL"
+        lines.append(f"  {row['label']}: {verdict} — {row.get('detail') or ''}")
+    shields = info.get("portfolio_shield") or {}
+    if shields:
+        lines.append("")
+        for candidate, shield in shields.items():
+            lines.append(
+                f"Shield {candidate}: base=${float(shield.get('equity_base') or 0):,.0f} "
+                f"tripped={bool(shield.get('shield_tripped'))} (x{int(shield.get('shield_trips') or 0)}) "
+                f"peak=${float(shield.get('equity_peak') or 0):,.2f} "
+                f"min=${float(shield.get('equity_min') or 0):,.2f} "
+                f"final=${float(shield.get('equity_final') or 0):,.2f} "
+                f"(limit {float(shield.get('max_account_drawdown_pct') or 0):g}%)"
+            )
+    lines.append(
+        "Notes: best cell = gate pass, then worst-half PF, then Full Net (declared before "
+        "running). Portfolio Full Max DD comes from the single-loop cashflow curve; IS/OOS "
+        "Max DD slices closed-trade equity. MR standalone uses the existing simulate() path "
+        "(+$6,043/PF 1.51 reference); portfolio MR legs arbitrate inside the shared loop. "
+        "Buckets under ~10 trades are noise; in-sample slice — PASS earns only a forward "
+        "paper test, never a live retune."
+    )
+    return "\n".join(lines)
+
+
 def _usable(grouped: dict) -> bool:
     return sum(len(rows or []) for rows in grouped.values()) >= 50
 
@@ -5522,6 +6695,28 @@ def main(argv: list[str] | None = None) -> int:
         ),
     )
     parser.add_argument(
+        "--sweep-trend",
+        action="store_true",
+        help=(
+            "Offline trend-candidate walk-forward on the May-Dec 2026 slice: MR baseline "
+            "(promoted + ATR15% >= 0.15%) vs T1 ORB 15m/30m, T2 EMA pullback, T3 Donchian, "
+            "T4 VWAP standalone, plus the combined MR + best-trend overlay. IS = May-Sep, "
+            "OOS = Oct-Dec; gate is Net > 0 and PF > 1.25 in both halves. "
+            "In-memory settings copies only; settings.json is left untouched"
+        ),
+    )
+    parser.add_argument(
+        "--sweep-portfolio",
+        action="store_true",
+        help=(
+            "Offline T2/T3 tightening grid (trend ADX min 25/28/30/32 x Full RTH / "
+            "08:50-14:45 / Morning+Afternoon) plus TRUE shared-capacity portfolios "
+            "(MR + best T2, MR + best T3 in one loop: shared same-side cap 1, shared "
+            "2-strike, shared 15% drawdown shield) on the May-Dec 2026 slice. "
+            "In-memory settings copies only; settings.json is left untouched"
+        ),
+    )
+    parser.add_argument(
         "--bars-cache",
         default=None,
         help="Override the backtest bar cache path (default: backtest_bars_cache.json in the repo root)",
@@ -5597,6 +6792,10 @@ def main(argv: list[str] | None = None) -> int:
         if args.sweep_regime_combo:
             return 1
         if args.sweep_regime_exits:
+            return 1
+        if args.sweep_trend:
+            return 1
+        if args.sweep_portfolio:
             return 1
         if args.sweep_core:
             print(format_sweep_core([], meta, total_combos=len(SWEEP_BRACKETS) * len(SWEEP_RSI_DELTAS) * len(SWEEP_MIN_STRETCHES), eligible_combos=0))
@@ -5690,6 +6889,74 @@ def main(argv: list[str] | None = None) -> int:
             }
         print()
         print(format_promoted_validation(promoted_result, promoted_info, meta))
+        return 0
+
+    if args.sweep_portfolio:
+        import hashlib
+
+        settings_path = ROOT / "settings.json"
+
+        def _settings_hash() -> str:
+            try:
+                return hashlib.sha256(settings_path.read_bytes()).hexdigest()
+            except OSError:
+                return ""
+
+        hash_before = _settings_hash()
+        port_rows, port_info = run_trend_portfolio_sweep(
+            frames,
+            settings,
+            commission=args.commission,
+            slippage_ticks=args.slippage_ticks,
+        )
+        meta["settings_sha256_before"] = hash_before
+        meta["settings_sha256_after"] = _settings_hash()
+        cache_meta = _load_cache_meta(
+            Path(args.bars_cache) if args.bars_cache else BACKTEST_BARS_CACHE_PATH
+        )
+        if cache_meta.get("spliced_contracts"):
+            meta["spliced_contracts"] = cache_meta["spliced_contracts"]
+        elif cache_meta.get("contracts"):
+            meta["spliced_contracts"] = {
+                root: [{"local_symbol": label}]
+                for root, label in (cache_meta.get("contracts") or {}).items()
+            }
+        print()
+        print(format_trend_portfolio(port_rows, port_info, meta))
+        return 0
+
+    if args.sweep_trend:
+        import hashlib
+
+        settings_path = ROOT / "settings.json"
+
+        def _settings_hash() -> str:
+            try:
+                return hashlib.sha256(settings_path.read_bytes()).hexdigest()
+            except OSError:
+                return ""
+
+        hash_before = _settings_hash()
+        trend_rows, trend_info = run_trend_sweep(
+            frames,
+            settings,
+            commission=args.commission,
+            slippage_ticks=args.slippage_ticks,
+        )
+        meta["settings_sha256_before"] = hash_before
+        meta["settings_sha256_after"] = _settings_hash()
+        cache_meta = _load_cache_meta(
+            Path(args.bars_cache) if args.bars_cache else BACKTEST_BARS_CACHE_PATH
+        )
+        if cache_meta.get("spliced_contracts"):
+            meta["spliced_contracts"] = cache_meta["spliced_contracts"]
+        elif cache_meta.get("contracts"):
+            meta["spliced_contracts"] = {
+                root: [{"local_symbol": label}]
+                for root, label in (cache_meta.get("contracts") or {}).items()
+            }
+        print()
+        print(format_trend_sweep(trend_rows, trend_info, meta))
         return 0
 
     if args.sweep_regime_exits:

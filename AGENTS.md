@@ -34,10 +34,18 @@ never here.
 - `eod_chart.py`: End-of-day PNG + Discord recap (trades, IBKR fills merged,
   PnL). Auto-posts 15:05 CT weekdays once per day.
 - `backtest.py`: Offline replay + diagnostics (`--compare-guards`,
-  `--optimize`, `--sweep-core`, `--validate-core`, `--sweep-regime`). See
-  Backtester below.
+  `--optimize`, `--sweep-core`, `--validate-core`, `--sweep-regime`,
+  `--sweep-trend`, `--sweep-portfolio`). See Backtester below.
 - `audit_today_fills.py`: Read-only IBKR fills/PnL audit (client 98).
   Execution queries are account-wide via `ExecutionFilter(clientId=0)`.
+- `regime.py`: Pure 15m regime classifier (`DEAD_TAPE` / `RANGING` /
+  `TRENDING` / `CRASH_STRESS`) from last-completed ADX15 + ATR15%;
+  shared by the trend detectors and offline routing (see Strategy
+  modules below). No sockets/files; missing inputs fail closed.
+- `strategies/mean_reversion.py` / `strategies/trend_following.py`:
+  Strategy definitions behind the regime switcher. Mean-reversion spec
+  + routing; T1–T4 trend detectors (pure, completed-bar). Replay,
+  basket arbitration, fills, and exits stay in `backtest.py`.
 
 ## Running Locally
 
@@ -114,12 +122,61 @@ M2K tick 0.10 × $5/pt. Front month rolls when expiry is within
   off the actual average fill price (distances preserved, tick-rounded);
   unfilled/partial entries defer exits to per-cycle reconcile.
 
+## Strategy Modules & Regime Routing (branch `feature/regime-strategies`)
+
+Subagent boundaries — each file owns exactly one layer:
+
+- `regime.py` owns the label only: `classify_regime(adx15, atr15_pct)`
+  (ATR checked first: `>0.75%` CRASH_STRESS, `<0.15%` DEAD_TAPE, else
+  ADX `>=25` TRENDING / `<25` RANGING; missing ATR → DEAD_TAPE, missing
+  ADX in-band → RANGING, never TRENDING). Also 15m EMA20/50 trend +
+  EMA20-slope series helpers. No other module redefines thresholds.
+- `strategies/mean_reversion.py` owns the promoted MR definition:
+  `PROMOTED_MR` pinned spec (mirror of `backtest.PROMOTED_OVERRIDES`,
+  test-asserted equal on shared keys), `MR_BRACKET`, and the routing
+  rule (MR trades `RANGING` only). It generates nothing — live
+  detection stays in `signals.py`/`master_entry.py`, execution in
+  `trader.py`. A subagent changing MR entries edits those live files
+  and this spec together, never the trend module.
+- `strategies/trend_following.py` owns trend *detection* only: pure
+  detectors T1 ORB15/30, T2 EMA pullback, T3 Donchian, T4 VWAP over
+  completed-bar bundles (`build_symbol_series`); emits signal dicts.
+  It never sees positions, orders, or files. A subagent adding a
+  candidate adds a detector + `TREND_CANDIDATES` entry; arbitration,
+  bracket, and reporting stay in `backtest.py` (`simulate_trend`,
+  `run_trend_sweep`, `--sweep-trend`; `simulate_portfolio` /
+  `run_trend_portfolio_sweep` / `--sweep-portfolio` for the T2/T3
+  `adx_min` + session-filter tightening grid and the true
+  shared-capacity MR+trend replay with shared cap/cooldowns/2-strike/
+  drawdown shield).
+- `trader.py` owns the hard account shield helpers
+  (`account_drawdown_pct` / `drawdown_limit_breached`) beside the
+  daily-loss helpers; `config.py` owns `MAX_ACCOUNT_DRAWDOWN_PCT`.
+
+Trend bracket (all candidates, offline): stop 0.40%, TP1 1 @ +0.30%,
+TP2 1 @ +0.60% static, runner trail 0.30% after TP2 via the shared
+scaled `_manage_bar` (tightens to 0.06% past +0.40% profit per the
+live rule); next-open fills + 1-tick slippage like every other arm.
+
 ## Protection Filters & Guardrail Order
 
 `guardrail_decision` denies in this order (tokens appear in scanner/paper
-logs): opening blackout → session window/RTH window → ADX chop gate →
-ATR15% vol floor → exit cooldown → flat-before-entry → 2-strike lockout →
-EMA slope → same-side cap → basket rank (selection, upstream).
+logs): account drawdown shield → opening blackout → session window/RTH
+window → ADX chop gate → ATR15% vol floor → exit cooldown →
+flat-before-entry → 2-strike lockout → EMA slope → same-side cap →
+basket rank (selection, upstream).
+
+- `SKIP_ACCOUNT_DRAWDOWN` (`MAX_ACCOUNT_DRAWDOWN_PCT=15.0` code default;
+  `settings.json` gains the key on first dashboard save after merge,
+  absent key defaults to 15.0 in both load modes so Monday's file keeps
+  working, 0 disables): hard account shield checked before every entry
+  (`_consider` guardrail + `_submit_bracket` defense). Peak-to-valley
+  drawdown on IBKR NetLiquidation vs the highest equity seen since
+  process start; once it reaches 15% the halt latches for the process
+  (recovery/feed gaps never clear it; a restart re-seeds the peak).
+  Unlike the daily kill switch it never flattens — exits keep working.
+  Unknown equity never trips it. Snapshot exposes
+  `account_drawdown_pct` / `equity_peak` / `account_drawdown_halted`.
 
 - `SKIP_OPEN_BLACKOUT` (`OPEN_BLACKOUT_START_CT=08:30` to
   `OPEN_BLACKOUT_END_CT=08:50`, half-open CT): no new entries in the first
@@ -310,6 +367,39 @@ because the +0.15% TP1 partial carries the edge; keep scaled exits.
 Caveats: single H7 contract series (no Z6→H7 splice), 1,500-bar
 warmup vs live ~2,760, in-sample window, ADX<20 IS samples of 11 and 3
 trades.
+Trend sweep (`--sweep-trend`, branch `feature/regime-strategies`,
+2026-12-19): MR baseline (promoted + ATR≥0.15%) reproduces the Fix B
+reference exactly (Full +$6,043/91 PF 1.51; IS May–Sep −$1,302/36 PF
+0.81, OOS Oct–Dec +$7,345/55 PF 2.51). Trend bracket stop 0.40% / TP1
++0.30% / TP2 +0.60% / trail 0.30%: T1 ORB15 Full −$715 PF 0.93 (IS
+−$1,674, OOS +$959 PF 1.17), T1 ORB30 Full −$1,720 PF 0.92, T4 VWAP
+Full +$3,739 PF 1.14 (IS negative) — all FAIL. T2 EMA Pullback (Full
++$8,628/196 PF 1.26; IS +$3,120 PF 1.18, OOS +$5,508 PF 1.34) and T3
+Donchian (Full +$8,952/172 PF 1.29; IS +$2,348 PF 1.14, OOS +$6,604
+PF 1.48) are positive in both halves but **fail the strict gate**
+(Net &gt; 0 and PF &gt; 1.25 in BOTH halves) on IS PF — no promotion.
+Combined MR+T3 overlay: IS +$1,046 PF 1.04 / OOS +$13,949 PF 1.75 /
+Full +$14,995 PF 1.35 (independent sims merged; caps not shared).
+Verdict: keep trend candidates offline; T2/T3 are the only
+both-halves-positive families if ever revisited with fresh data.
+Portfolio sweep (`--sweep-portfolio`, same day): T2/T3 tightening grid
+(ADX≥25/28/30/32 × Full RTH / 08:50–14:45 / Morning+Afternoon,
+standalone). T2 never lifts IS PF above 1.18 (best cell stays the
+original ADX≥25 Full RTH; higher ADX erodes IS). T3 at **ADX≥30 Full
+RTH passes both halves** (IS +$4,248/57 PF 1.44, OOS +$3,333/73 PF
+1.27, Full +$7,582/130 PF 1.35, MaxDD −$3,646) — in-sample-selected
+over a 24-cell grid, so treat as a forward-paper candidate only,
+never a live retune. True shared-capacity portfolios (one loop:
+shared same-side cap 1, shared 2-strike, shared cooldowns/flat lock,
+shared 15% shield on $100k-base marked equity, MR arbitrates first):
+MR+Best T2 Full +$11,001 PF 1.27 MaxDD −$5,992 but IS PF 1.05 FAIL;
+MR+Best T3 Full +$13,506 PF 1.45 MaxDD −$4,105 (true shared curve),
+IS +$3,283 PF 1.22 / OOS +$10,224 PF 1.70 — **FAIL on IS PF &lt; 1.25**
+despite beating the old merged-overlay Full (+$14,995 was pre-capacity;
+shared contention cost is small here: 88 MR + 104 trend trades).
+Shield never tripped on the $100k base (peak-to-valley stayed &lt;15%).
+Verdict: no shared portfolio passes; standalone T3 ADX≥30 is the sole
+gate-passer and earns only a forward paper test if ever scheduled.
 
 ## EOD Chart & Discord
 
@@ -349,7 +439,9 @@ concurrency toggle offers 1 Global / per-index caps.
   (blackout/2-strike/slope), `test_pnl_and_reconcile.py`, `test_tp2_ema_tracking.py`,
   `test_settings.py`, `test_eod_and_guards.py`, `test_sessions.py`,
   `test_master_entry.py`, `test_macd_curl.py`, `test_trendline.py`,
-  `test_indicators.py` (incl. Wilder ADX).
+  `test_indicators.py` (incl. Wilder ADX), `test_regime.py`,
+  `test_risk_shield.py`, `test_trend_strategies.py` (branch
+  `feature/regime-strategies`).
 - Known wrinkle resolved: `test_pnl_and_reconcile`'s CT-day test stamps from
   the real clock; the fix (`_subscribe_pnl(now)` stamping the resolved
   instant) is committed in `trader.py` (2026-12-19), so fresh checkouts pass
@@ -406,6 +498,22 @@ concurrency toggle offers 1 Global / per-index caps.
   `_consider` right after the ADX gate (missing ATR% fails closed),
   `signals._atr15_pct_value` on completed 15m buckets, dashboard REGIME
   badge + calibration field. Judge it on forward paper evidence only.
+- Regime switcher + trend sweep on branch `feature/regime-strategies`
+  (2026-12-19, `main` untouched for Monday's open): `regime.py`
+  classifier, hard 15% account drawdown shield in `trader.py`
+  (latching, entries-only, never flattens), `strategies/` package with
+  clean subagent boundaries, and `backtest.py --sweep-trend`. MR
+  baseline reproduced +$6,043/PF 1.51 exactly; T1 ORB15/30 and T4 VWAP
+  fail both halves, T2/T3 positive both halves but IS PF 1.18/1.14 <
+  1.25 — **no trend candidate passes the strict walk-forward gate;
+  nothing promoted**. Merge decision pending Monday forward evidence.
+- Portfolio tightening + shared replay (`--sweep-portfolio`, same
+  branch): T2 tightening fails (IS PF peaks 1.18 at ADX≥25); T3
+  Donchian ADX≥30 Full RTH passes standalone (IS PF 1.44 / OOS PF
+  1.27) but both true shared-capacity portfolios FAIL the gate
+  (MR+T3 IS PF 1.22). Shield inert on $100k base in-sample. Branch
+  committed/pushed, then switched back to `main` untouched for
+  Monday's paper open; trend work stays offline.
 - Full dated history (2026-12-14..19: front-month pin, scaled exits, EOD,
   flat-lock, standalone-exit root cause, watchdog, trend protection, basket
   ranking, backtester builds/runs): [docs/AGENTS_ARCHIVE.md](docs/AGENTS_ARCHIVE.md).

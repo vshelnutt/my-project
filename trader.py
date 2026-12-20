@@ -28,7 +28,11 @@ reference. Any stale working entry LIMIT left over from before this
 switch is cancelled during startup/per-cycle reconciliation whenever
 the symbol shows no open position, so it cannot fill later.
 This code manages every sibling explicitly. A daily loss breach cancels those orders, flattens the strategy
-symbols, and stops new entries until the next ET date. Daily PnL is
+symbols, and stops new entries until the next ET date. A separate hard
+account shield (MAX_ACCOUNT_DRAWDOWN_PCT, default 15%) latches new
+entries off once IBKR NetLiquidation falls that far below the equity
+peak seen since process start (SKIP_ACCOUNT_DRAWDOWN); unlike the daily
+kill switch it never flattens — open-position exits keep working. Daily PnL is
 today-only on the America/Chicago trading day and is a SINGLE SOURCE
 OF TRUTH from IBKR: realized/unrealized/net-liquidation come from the
 accountValues stream (RealizedPnL/UnrealizedPnL/NetLiquidation tags,
@@ -107,6 +111,7 @@ from config import (
     IB_PAPER_PORT,
     MAX_CONCURRENT_POSITIONS as DEFAULT_MAX_CONCURRENT_POSITIONS,
     MAX_CONCURRENT_SAME_SIDE as DEFAULT_MAX_CONCURRENT_SAME_SIDE,
+    MAX_ACCOUNT_DRAWDOWN_PCT,
     MAX_DAILY_LOSS,
     MAX_OPEN_POSITIONS_PER_SYMBOL,
     MAX_SHARES_PER_TRADE,
@@ -220,6 +225,53 @@ def loss_limit_breached(daily_pnl: float | None, max_daily_loss: float) -> bool:
     if isinstance(daily_pnl, float) and math.isnan(daily_pnl):
         return False
     return float(daily_pnl) <= -abs(max_daily_loss)
+
+
+def account_drawdown_pct(peak_equity, current_equity) -> float | None:
+    """Peak-to-valley drawdown percent, or None when unknowable.
+
+    Both equities must be finite and the peak positive; a missing IBKR
+    reading returns None (the shield waits, like the daily loss limit)
+    rather than inventing a number.
+    """
+    try:
+        peak = float(peak_equity) if peak_equity is not None else None
+        current = float(current_equity) if current_equity is not None else None
+    except (TypeError, ValueError):
+        return None
+    if peak is None or current is None:
+        return None
+    if not (math.isfinite(peak) and math.isfinite(current)) or peak <= 0:
+        return None
+    return max(0.0, (peak - current) / peak * 100.0)
+
+
+def drawdown_limit_breached(peak_equity, current_equity, max_drawdown_pct) -> bool:
+    """True once peak-to-valley drawdown reaches ``max_drawdown_pct``.
+
+    A limit of 0 (or None/non-finite) disables the shield. Unknown
+    equity never breaches on its own — the caller latches the halt once
+    a real reading trips it, so a later gap in the feed cannot clear it.
+    """
+    try:
+        limit = float(max_drawdown_pct) if max_drawdown_pct is not None else None
+    except (TypeError, ValueError):
+        return False
+    if limit is None or not math.isfinite(limit) or limit <= 0:
+        return False
+    drawdown = account_drawdown_pct(peak_equity, current_equity)
+    return drawdown is not None and drawdown >= limit
+
+
+def account_drawdown_reason(peak_equity, current_equity, max_drawdown_pct) -> str | None:
+    """SKIP_ACCOUNT_DRAWDOWN reason text, or None when the shield allows."""
+    if not drawdown_limit_breached(peak_equity, current_equity, max_drawdown_pct):
+        return None
+    drawdown = account_drawdown_pct(peak_equity, current_equity)
+    return (
+        f"SKIP_ACCOUNT_DRAWDOWN: account drawdown {drawdown:.2f}% from peak "
+        f"reached {float(max_drawdown_pct):g}% limit"
+    )
 
 
 def round_tick(price: float, tick: float = 0.01) -> float:
@@ -607,6 +659,7 @@ def guardrail_decision(
     session_window_reason: str | None = None,
     adx_regime_reason: str | None = None,
     low_atr_regime_reason: str | None = None,
+    account_drawdown_reason: str | None = None,
 ) -> tuple[bool, str]:
     """Deterministic allow/deny. The reason is stable and safe to log.
 
@@ -619,7 +672,9 @@ def guardrail_decision(
     reports SKIP_OPEN_BLACKOUT. A configured session-window reason
     takes the RTH slot (SKIP_SESSION_WINDOW); with none configured the
     legacy ``rth_open`` check applies. The ATR floor sits immediately
-    after the ADX chop gate.
+    after the ADX chop gate. The account drawdown shield
+    (``account_drawdown_reason``, SKIP_ACCOUNT_DRAWDOWN) is a hard stop
+    checked right after the daily-loss halt, before freshness.
     """
     if symbol not in TRADE_SYMBOLS:
         return False, "symbol is not tradable"
@@ -629,6 +684,8 @@ def guardrail_decision(
         return False, "confluence score below 2"
     if halted:
         return False, "daily loss halt is active"
+    if account_drawdown_reason:
+        return False, account_drawdown_reason
     if not fresh:
         return False, "quote is stale"
     if open_blackout_reason:
@@ -1461,6 +1518,14 @@ class PaperTrader:
         self._journal: list[dict] = []
         self._max_shares = MAX_SHARES_PER_TRADE
         self._max_loss = MAX_DAILY_LOSS
+        # Hard account drawdown shield: peak NetLiquidation since process
+        # start, last equity seen, and the latched halt reason. The latch
+        # never clears within the process (a restart re-seeds the peak at
+        # the then-current equity); refreshed each process() cycle.
+        self._max_account_drawdown_pct = float(MAX_ACCOUNT_DRAWDOWN_PCT)
+        self._equity_peak: float | None = None
+        self._last_equity: float | None = None
+        self._drawdown_reason: str | None = None
         self._stop_pct = 0.12
         self._target_pct = 0.24
         self._trail_pct = DEFAULT_TRAIL_PCT
@@ -1549,6 +1614,14 @@ class PaperTrader:
                 self._max_shares, REQUIRED_ORDER_QTY,
             )
         self._max_loss = float(active["MAX_DAILY_LOSS"])
+        try:
+            self._max_account_drawdown_pct = float(
+                active.get("MAX_ACCOUNT_DRAWDOWN_PCT", MAX_ACCOUNT_DRAWDOWN_PCT)
+            )
+        except (TypeError, ValueError):
+            self._max_account_drawdown_pct = float(MAX_ACCOUNT_DRAWDOWN_PCT)
+        if not math.isfinite(self._max_account_drawdown_pct) or self._max_account_drawdown_pct < 0:
+            self._max_account_drawdown_pct = float(MAX_ACCOUNT_DRAWDOWN_PCT)
         self._stop_pct = float(active["STOP_LOSS_PCT"])
         self._target_pct = float(active["TAKE_PROFIT_PCT"])
         try:
@@ -1618,7 +1691,13 @@ class PaperTrader:
 
         assert self.ib is not None
         self.ib.sleep(0.2)
-        pnl = self._daily_pnl()
+        acct = self._account_pnl(current)
+        pnl = acct["daily_pnl"]
+        # Hard account drawdown shield: refresh the peak/latch from this
+        # cycle's NetLiquidation before any order is considered. A trip
+        # blocks NEW entries only (see _consider); exit management below
+        # still runs, unlike the daily-loss kill switch.
+        self._refresh_drawdown_shield(acct.get("net_liquidation"))
         if loss_limit_breached(pnl, self._max_loss):
             self._trip(f"daily PnL {pnl:.2f} breached -{self._max_loss:.2f}")
             return self._record(["kill switch: daily loss limit breached"])
@@ -1835,6 +1914,9 @@ class PaperTrader:
                     "remaining_seconds": round(remaining, 1),
                     "pnl": row.get("pnl"),
                 }
+        drawdown_pct = account_drawdown_pct(
+            getattr(self, "_equity_peak", None), getattr(self, "_last_equity", None)
+        )
         return {
             "connected": connected,
             "account": account,
@@ -1878,6 +1960,16 @@ class PaperTrader:
             "session_windows": [
                 [start, end] for start, end in getattr(self, "_session_windows", [])
             ],
+            "account_drawdown_pct": None if drawdown_pct is None else round(drawdown_pct, 2),
+            "max_account_drawdown_pct": float(
+                getattr(self, "_max_account_drawdown_pct", float(MAX_ACCOUNT_DRAWDOWN_PCT))
+            ),
+            "equity_peak": (
+                None
+                if getattr(self, "_equity_peak", None) is None
+                else round(float(self._equity_peak), 2)
+            ),
+            "account_drawdown_halted": bool(getattr(self, "_drawdown_reason", None)),
         }
 
     def _active_positions_snapshot(self, live_positions: list[dict] | None = None) -> dict:
@@ -2469,6 +2561,45 @@ class PaperTrader:
         """IBKR daily P&L (see _account_pnl). None = IBKR has not answered."""
         return self._account_pnl(now)["daily_pnl"]
 
+    def _refresh_drawdown_shield(self, net_liquidation) -> str | None:
+        """Update the equity peak and latch the drawdown halt; return reason.
+
+        The peak only ratchets up within the process and the latch never
+        clears once tripped (an equity recovery does not re-arm entries;
+        a restart re-seeds the peak at the then-current equity). Unknown
+        equity leaves both untouched. A limit of 0 disables the shield
+        and clears the latch. No flatten: exits keep working while
+        halted.
+        """
+        try:
+            limit = float(getattr(self, "_max_account_drawdown_pct", MAX_ACCOUNT_DRAWDOWN_PCT))
+        except (TypeError, ValueError):
+            limit = float(MAX_ACCOUNT_DRAWDOWN_PCT)
+        if not math.isfinite(limit) or limit < 0:
+            limit = float(MAX_ACCOUNT_DRAWDOWN_PCT)
+        try:
+            equity = float(net_liquidation) if net_liquidation is not None else None
+        except (TypeError, ValueError):
+            equity = None
+        if equity is not None and (not math.isfinite(equity) or equity <= 0):
+            equity = None
+        if equity is not None:
+            self._last_equity = equity
+            if self._equity_peak is None or equity > self._equity_peak:
+                self._equity_peak = equity
+        if limit <= 0:
+            self._drawdown_reason = None
+            return None
+        if getattr(self, "_drawdown_reason", None):
+            return self._drawdown_reason
+        reason = account_drawdown_reason(
+            getattr(self, "_equity_peak", None), equity, limit
+        )
+        if reason is not None:
+            self._drawdown_reason = reason
+            log.error("ACCOUNT DRAWDOWN SHIELD: %s", reason)
+        return self._drawdown_reason
+
     def _roll_halt_day(self, now: datetime):
         today = now.astimezone(ET).date() if now.tzinfo else now.date()
         if self._halted and self._halt_day is not None and today != self._halt_day:
@@ -2977,6 +3108,7 @@ class PaperTrader:
             session_window_reason=session_reason,
             adx_regime_reason=adx_reason,
             low_atr_regime_reason=atr_reason,
+            account_drawdown_reason=getattr(self, "_drawdown_reason", None),
         )
         if not allowed and exit_remaining > 0 and reason.startswith("cooldown active after"):
             reason = f"cooldown active after {self.cooldown_kind(symbol) or 'exit'} ({exit_remaining / 60:.1f} min left)"
@@ -2999,6 +3131,12 @@ class PaperTrader:
         now: datetime,
     ) -> str:
         assert self.ib is not None
+        # Hard account drawdown shield (defense in depth behind
+        # _consider's guardrail check): no entry order while latched.
+        drawdown_reason = getattr(self, "_drawdown_reason", None)
+        if drawdown_reason:
+            log.info("Skip %s %s: %s", symbol, side, drawdown_reason)
+            return f"skip {symbol} {side}: {drawdown_reason}"
         # Strict 3-contract all-or-nothing guard: never submit a
         # 1- or 2-contract entry (the TP1/TP2/runner split needs 3).
         if not order_qty_ok(getattr(self, "_max_shares", None)):

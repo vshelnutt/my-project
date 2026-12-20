@@ -177,4 +177,10 @@ ENTRY_OFFSET_TICKS = 2
 ENTRY_OFFSET_DOLLARS = 0.10
 FLATTEN_OFFSET_DOLLARS = 1.00
 MAX_DAILY_LOSS = 500.00
+# Hard account-level risk shield: halt NEW entries once peak-to-valley
+# drawdown on IBKR NetLiquidation reaches this percent of the equity
+# peak seen since process start (SKIP_ACCOUNT_DRAWDOWN in trader.py).
+# Unlike the daily-loss kill switch it never flattens open positions —
+# exits keep working. 0 disables the shield (settings.json overrides).
+MAX_ACCOUNT_DRAWDOWN_PCT = 15.0
 ORDER_REF = "ha-rsi-ttf"

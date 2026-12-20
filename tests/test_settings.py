@@ -45,6 +45,8 @@ class SettingsTests(unittest.TestCase):
                 "trail_pct",
                 "trailing_pct",
                 "MAX_DAILY_LOSS",
+                "MAX_ACCOUNT_DRAWDOWN_PCT",
+                "max_account_drawdown_pct",
                 "MAX_CONCURRENT_POSITIONS",
                 "max_concurrent_positions",
                 "MAX_CONCURRENT_SAME_SIDE",
@@ -105,6 +107,8 @@ class SettingsTests(unittest.TestCase):
         self.assertEqual(loaded["TRAIL_PCT"], 0.12)
         self.assertEqual(loaded["trail_pct"], 0.12)
         self.assertEqual(loaded["MAX_DAILY_LOSS"], 500)
+        self.assertEqual(loaded["MAX_ACCOUNT_DRAWDOWN_PCT"], 15.0)
+        self.assertEqual(loaded["max_account_drawdown_pct"], 15.0)
         self.assertEqual(loaded["MAX_CONCURRENT_POSITIONS"], 3)
         self.assertEqual(loaded["max_concurrent_positions"], 3)
         self.assertEqual(loaded["MAX_CONCURRENT_SAME_SIDE"], 1)

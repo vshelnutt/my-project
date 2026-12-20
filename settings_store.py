@@ -27,6 +27,7 @@ from config import (
     IB_HOST,
     IB_PAPER_PORT,
     MAX_CONCURRENT_POSITIONS,
+    MAX_ACCOUNT_DRAWDOWN_PCT,
     MAX_CONCURRENT_SAME_SIDE,
     MAX_DAILY_LOSS,
     MAX_SHARES_PER_TRADE,
@@ -63,6 +64,7 @@ DEFAULTS = {
     "TAKE_PROFIT_PCT": float(TAKE_PROFIT_PCT),
     "TRAIL_PCT": float(TRAIL_PCT),
     "MAX_DAILY_LOSS": float(MAX_DAILY_LOSS),
+    "MAX_ACCOUNT_DRAWDOWN_PCT": float(MAX_ACCOUNT_DRAWDOWN_PCT),
     "MAX_CONCURRENT_POSITIONS": int(MAX_CONCURRENT_POSITIONS),
     "MAX_CONCURRENT_SAME_SIDE": int(MAX_CONCURRENT_SAME_SIDE),
     "COOLDOWN_LOSS_MINUTES": float(COOLDOWN_LOSS_MINUTES),
@@ -87,6 +89,7 @@ _ALIASES = {
     "STOP_LOSS_PCT": ("stop_pct",),
     "TAKE_PROFIT_PCT": ("target_pct",),
     "TRAIL_PCT": ("trail_pct", "trailing_pct"),
+    "MAX_ACCOUNT_DRAWDOWN_PCT": ("max_account_drawdown_pct",),
     "MAX_CONCURRENT_POSITIONS": ("max_concurrent_positions",),
     "MAX_CONCURRENT_SAME_SIDE": ("max_concurrent_same_side",),
     "COOLDOWN_LOSS_MINUTES": ("cooldown_loss_minutes", "cooldown_after_loss_minutes"),
@@ -430,6 +433,21 @@ def interpret_settings(raw: dict | None, *, strict: bool) -> dict:
         if min_atr_present
         else _fail(strict, "MIN_ATR15_PCT is required", DEFAULTS["MIN_ATR15_PCT"])
     )
+    # MAX_ACCOUNT_DRAWDOWN_PCT=0 disables the account shield (real
+    # value, like TRAIL_PCT=0). An ABSENT key defaults to 15.0 even in
+    # strict mode: settings.json files predating the shield must keep
+    # loading and saving (the first save writes the key back out).
+    # A present-but-invalid value still fails strict validation.
+    raw_drawdown, drawdown_present = _pick(
+        source, "MAX_ACCOUNT_DRAWDOWN_PCT", *_ALIASES["MAX_ACCOUNT_DRAWDOWN_PCT"]
+    )
+    max_drawdown_pct = (
+        _validated_number(
+            raw_drawdown, 0, 100, DEFAULTS["MAX_ACCOUNT_DRAWDOWN_PCT"], strict, "MAX_ACCOUNT_DRAWDOWN_PCT"
+        )
+        if drawdown_present
+        else DEFAULTS["MAX_ACCOUNT_DRAWDOWN_PCT"]
+    )
     raw_session_windows, _session_present = _pick(
         source, "SESSION_WINDOWS", *_ALIASES["SESSION_WINDOWS"]
     )
@@ -463,6 +481,7 @@ def interpret_settings(raw: dict | None, *, strict: bool) -> dict:
         "MAX_DAILY_LOSS": round(
             _number(source, "MAX_DAILY_LOSS", 1, 1_000_000, DEFAULTS["MAX_DAILY_LOSS"], strict), 2
         ),
+        "MAX_ACCOUNT_DRAWDOWN_PCT": round(float(max_drawdown_pct), 4),
         "MAX_CONCURRENT_POSITIONS": concurrent,
         "MAX_CONCURRENT_SAME_SIDE": same_side,
         "COOLDOWN_LOSS_MINUTES": cooldown_loss,
