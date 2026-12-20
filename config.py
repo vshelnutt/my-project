@@ -147,6 +147,15 @@ MIN_ATR15_PCT = 0.0
 SESSION_WINDOWS = []
 ENABLE_EMA_SLOPE_FILTER = True
 ENABLE_DYNAMIC_TP2 = True
+# Strategy mode switch (settings.json overrides; dashboard toggles live):
+# "mr_only" = TTF mean reversion only, "trend_only" = T3 Donchian only,
+# "both" = shared-capacity MR + T3 portfolio (see strategies/ + trader
+# filter_alerts_by_mode). The CODE fallback is mr_only (incumbent live
+# behavior); settings.json opts into "both" for Monday's paper test.
+STRATEGY_MODE = "mr_only"
+# Minimum last-completed 15m ADX(14) for trend (Donchian) entries; the
+# backtest tightening grid's sole both-halves passer sat at 30.
+TREND_ADX_MIN = 30.0
 
 # --- Paper trading. Disabled by default. ---
 # settings.json is the live switch. This constant is only the default.
@@ -176,7 +185,13 @@ RUNNER_TRAIL_TIGHTENED_PCT = 0.06
 ENTRY_OFFSET_TICKS = 2
 ENTRY_OFFSET_DOLLARS = 0.10
 FLATTEN_OFFSET_DOLLARS = 1.00
-MAX_DAILY_LOSS = 500.00
+# Daily-loss kill switch (dollars): halt new entries for the rest of the
+# CT day once realized+unrealized daily PnL breaches -$600
+# (SKIP_DAILY_LOSS_LIMIT in trader.guardrail_decision). Canonical key is
+# MAX_DAILY_LOSS_USD in settings; MAX_DAILY_LOSS is its legacy alias and
+# always carries the same value after settings coercion.
+MAX_DAILY_LOSS_USD = 600.00
+MAX_DAILY_LOSS = 600.00
 # Hard account-level risk shield: halt NEW entries once peak-to-valley
 # drawdown on IBKR NetLiquidation reaches this percent of the equity
 # peak seen since process start (SKIP_ACCOUNT_DRAWDOWN in trader.py).

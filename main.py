@@ -26,8 +26,8 @@ from ib_loop import ensure_event_loop
 from macd_curl import scan_macd_curl
 from master_entry import MasterBook, advance_book, entry_views
 from settings_store import assemble_state, consume_flatten, load_settings, read_state, write_state
-from signals import format_bar_time, format_status_table, scan
-from trader import PaperTrader, format_setup_score, rank_signals, select_basket_candidates, select_best_signals
+from signals import donchian_alerts, format_bar_time, format_status_table, scan
+from trader import PaperTrader, filter_alerts_by_mode, format_setup_score, normalize_strategy_mode, rank_signals, select_basket_candidates, select_best_signals
 from trendline_bounce import scan_trendline
 
 
@@ -46,7 +46,7 @@ def banner(settings: dict):
     print(
         f"HA-RSI scanner | SPY QQQ IWM on CME MES MNQ M2K | one master entry on TTF confluence | "
         f"data {IB_HOST}:{IB_DATA_PORT} | paper {IB_HOST}:{IB_PAPER_PORT} | "
-        f"auto-trade {mode} | settings reload each cycle",
+        f"auto-trade {mode} | strategy={settings.get('STRATEGY_MODE', 'mr_only')} | settings reload each cycle",
         flush=True,
     )
 
@@ -186,6 +186,11 @@ def _arbitrate(
 arbitrate_signals = _arbitrate
 
 
+# Last TREND_DONCHIAN signal close (ns) already emitted per symbol, so a
+# 5m breakout still newest next cycle does not re-alert/re-order.
+_TREND_SIGNAL_SEEN: dict[str, int] = {}
+
+
 def _write_bars_cache(now: datetime) -> None:
     """Cache today's 1m bars so the dashboard can chart without opening IBKR."""
     try:
@@ -319,6 +324,25 @@ def _cycle(book: MasterBook, trader: PaperTrader) -> int:
             print(f"{symbol} {view['label']}", flush=True)
 
     qualifying = _trade_alerts(alerts, entries)
+    # Strategy-mode routing: trend legs (T3 Donchian) join the shared
+    # basket pool when the mode allows; mr_only never generates them.
+    strategy_mode = normalize_strategy_mode(settings.get("STRATEGY_MODE"))
+    trend_live_alerts: list[dict] = []
+    if strategy_mode in ("trend_only", "both"):
+        try:
+            trend_frames = {symbol: fetch_bars(symbol, 1) for symbol in SYMBOLS}
+            for trend_alert in donchian_alerts(
+                trend_frames, adx_min=float(settings.get("TREND_ADX_MIN", 30.0))
+            ):
+                seen_ns = _TREND_SIGNAL_SEEN.get(str(trend_alert["symbol"]), 0)
+                if int(trend_alert["close_ns"]) <= seen_ns:
+                    continue
+                _TREND_SIGNAL_SEEN[str(trend_alert["symbol"])] = int(trend_alert["close_ns"])
+                trend_live_alerts.append(trend_alert)
+                send_alert(trend_alert)
+        except Exception:
+            logging.getLogger("scanner").warning("Trend Donchian scan failed", exc_info=True)
+    candidates = filter_alerts_by_mode(list(qualifying) + trend_live_alerts, strategy_mode)
     # Open-position side counts from the pre-scan snapshot so the basket
     # cap is visible before ordering; trader.process re-counts live
     # IBKR positions authoritatively and enforces the same cap.
@@ -335,7 +359,7 @@ def _cycle(book: MasterBook, trader: PaperTrader) -> int:
         elif qty_value < 0:
             open_side_counts["SHORT"] += 1
     ranked, basket_skipped = _arbitrate_detailed(
-        qualifying, rows, settings, open_side_counts=open_side_counts
+        candidates, rows, settings, open_side_counts=open_side_counts
     )
     for skip in basket_skipped:
         print(
@@ -350,7 +374,7 @@ def _cycle(book: MasterBook, trader: PaperTrader) -> int:
             f"{alert.get('symbol')} ({alert.get('direction')})" for alert in ranked
         ) or "none"
         print(
-            f"Basket arbitrator: {len(qualifying)} qualifying -> {len(ranked)} selected "
+            f"Basket arbitrator: {len(candidates)} qualifying -> {len(ranked)} selected "
             f"(same-side cap {settings.get('MAX_CONCURRENT_SAME_SIDE', 1)}; "
             f"max concurrent {settings.get('MAX_CONCURRENT_POSITIONS', 3)}): {kept}",
             flush=True,
@@ -439,10 +463,11 @@ def _cycle(book: MasterBook, trader: PaperTrader) -> int:
         paper["status"] = flatten_lines[-1] if flatten_lines else "auto-trade off"
         paper["fills"] = trader.snapshot()["fills"]
 
+    published_alerts = list(master_alerts) + trend_live_alerts
     _publish(
         rows,
-        master_alerts,
-        master_alerts,
+        published_alerts,
+        published_alerts,
         paper,
         settings,
         stamp,

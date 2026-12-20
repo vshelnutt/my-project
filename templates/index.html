@@ -48,6 +48,11 @@ body{margin:0;font:14px/1.45 ui-monospace,"SF Mono",SFMono-Regular,Menlo,Consola
 .btn-eod{border-color:var(--amber);background:rgba(255,176,32,.10);color:var(--amber)}
 .btn-eod:hover{background:rgba(255,176,32,.22)}
 .btn:disabled{opacity:.55;cursor:wait}
+.seg-group{display:inline-flex}
+.seg-btn{border:1px solid var(--line);background:var(--inset);color:var(--muted);padding:5px 10px;font:inherit;font-size:11px;font-weight:800;letter-spacing:.04em;cursor:pointer}
+.seg-btn:first-child{border-radius:4px 0 0 4px}
+.seg-btn:last-child{border-radius:0 4px 4px 0}
+.seg-btn.active{border-color:var(--ok);background:rgba(0,230,118,.14);color:var(--ok)}
 .eod-img{width:100%;border:1px solid var(--line);border-radius:6px;margin-top:10px;display:block}
 .eod-actions{display:flex;gap:8px;align-items:center;flex-wrap:wrap}
 .eod-link{color:var(--amber);font-weight:700;font-size:12px}
@@ -182,7 +187,15 @@ td.wrap{white-space:normal}
       <span id="netLiqBadge" class="badge" title="IBKR NetLiquidation">NET LIQ —</span>
       <span id="pnlBadge" class="badge" title="IBKR daily P&L (reqPnL)">DAILY PNL —</span>
       <span id="killBadge" class="badge">LOSS GUARD OK</span>
-      <span id="regimeBadge" class="badge" title="Session windows (CT) + 15m ADX chop gate">REGIME —</span>
+      <span id="regimeBadge" class="badge" title="Session windows (CT) + 15m ADX chop gate (MR) / trend ADX floor">REGIME —</span>
+      <span id="modeBadge" class="badge" title="Active STRATEGY_MODE from settings.json">STRATEGY —</span>
+      <span class="seg-group" role="group" aria-label="Strategy mode">
+        <button type="button" class="seg-btn" data-mode="mr_only" title="TTF mean reversion only">TTF (MR)</button>
+        <button type="button" class="seg-btn" data-mode="trend_only" title="T3 Donchian trend only">Donchian (Trend)</button>
+        <button type="button" class="seg-btn" data-mode="both" title="Shared MR + Donchian portfolio">Both</button>
+      </span>
+      <span id="dailyLossBadge" class="badge" title="Daily loss limit progress: IBKR daily PnL vs the USD limit">DAILY LOSS —</span>
+      <span id="shieldBadge" class="badge" title="Account drawdown Risk Shield: peak-to-valley % vs limit (entries halt at limit)">SHIELD —</span>
       <label class="badge qty-ctl" title="Order quantity (contracts)">QTY
         <input id="orderQtyTop" type="number" min="1" max="500" step="1" aria-label="Order quantity in contracts">
       </label>
@@ -663,7 +676,35 @@ function renderHeader(state) {
       ? windows.map((w) => esc(w[0]) + "–" + esc(w[1])).join(" & ")
       : "RTH " + esc(st2.RTH_START_CT || "08:45") + "–" + esc(st2.RTH_END_CT || "14:55");
     const minAtr = st2.MIN_ATR15_PCT != null ? st2.MIN_ATR15_PCT : st2.min_atr15_pct;
-    regimeEl.textContent = "REGIME " + winText + " CT · ADX15<" + (adxMax == null ? "—" : num(adxMax)) + " · ATR15%≥" + (minAtr == null ? "—" : num(minAtr)) + "%";
+    regimeEl.textContent = "REGIME " + winText + " CT · ADX15<" + (adxMax == null ? "—" : num(adxMax)) + " · ATR15%≥" + (minAtr == null ? "—" : num(minAtr)) + "%" + (state.trend_adx_min != null ? " · TREND≥" + num(state.trend_adx_min) : "");
+  }
+  const modeNow = state.strategy_mode || (state.settings && state.settings.STRATEGY_MODE) || "mr_only";
+  document.querySelectorAll(".seg-btn").forEach((b) => {
+    const on = b.dataset.mode === modeNow;
+    b.classList.toggle("active", on);
+    b.setAttribute("aria-pressed", on ? "true" : "false");
+  });
+  const modeBadge = $("modeBadge");
+  if (modeBadge) {
+    const labels = { mr_only: "TTF (MR)", trend_only: "DONCHIAN (TREND)", both: "BOTH" };
+    modeBadge.textContent = "STRATEGY " + (labels[modeNow] || String(modeNow).toUpperCase());
+    modeBadge.className = "badge" + (modeNow === "both" ? " up" : "");
+  }
+  const dl = state.daily_loss || {};
+  const dlEl = $("dailyLossBadge");
+  if (dlEl) {
+    dlEl.textContent = dl.progress_pct == null
+      ? "DAILY LOSS — / $" + num(dl.limit_usd || 600)
+      : "DAILY LOSS " + money(-Number(dl.daily_pnl || 0), false) + " / $" + num(dl.limit_usd || 600) + " (" + num(dl.progress_pct) + "%)";
+    dlEl.className = "badge" + (dl.breached ? " halted" : dl.progress_pct != null && dl.progress_pct > 0 ? " pnl-neg" : "");
+  }
+  const rs = state.risk_shield || {};
+  const shieldEl = $("shieldBadge");
+  if (shieldEl) {
+    shieldEl.textContent = rs.drawdown_pct == null
+      ? "SHIELD —"
+      : "SHIELD " + num(rs.drawdown_pct) + "% / " + num(rs.max_pct) + "%";
+    shieldEl.className = "badge" + (rs.halted ? " halted" : rs.drawdown_pct != null && rs.max_pct != null && Number(rs.drawdown_pct) >= Number(rs.max_pct) * 0.75 ? " pnl-neg" : "");
   }
   const on = !!state.auto_trade;
   $("autoTop").checked = on;
@@ -679,7 +720,7 @@ function fillForm(settings) {
   $("lo").value = settings.RSI_OVERSOLD;
   $("hi").value = settings.RSI_OVERBOUGHT;
   $("shares").value = settings.MAX_SHARES_PER_TRADE;
-  $("loss").value = settings.MAX_DAILY_LOSS;
+  $("loss").value = settings.MAX_DAILY_LOSS_USD != null ? settings.MAX_DAILY_LOSS_USD : settings.MAX_DAILY_LOSS;
   $("stop").value = settings.STOP_LOSS_PCT;
   $("take").value = settings.TAKE_PROFIT_PCT;
   $("trail").value = settings.TRAIL_PCT != null ? settings.TRAIL_PCT : (settings.trail_pct != null ? settings.trail_pct : "");
@@ -832,6 +873,8 @@ $("form").addEventListener("submit", async (event) => {
     RSI_OVERSOLD: Number($("lo").value),
     RSI_OVERBOUGHT: Number($("hi").value),
     MAX_SHARES_PER_TRADE: Number($("shares").value),
+    MAX_DAILY_LOSS_USD: Number($("loss").value),
+    max_daily_loss_usd: Number($("loss").value),
     MAX_DAILY_LOSS: Number($("loss").value),
     STOP_LOSS_PCT: Number($("stop").value),
     TAKE_PROFIT_PCT: Number($("take").value),
@@ -885,6 +928,25 @@ async function emergencyFlatten() {
 }
 $("flat").addEventListener("click", emergencyFlatten);
 $("flatTop").addEventListener("click", emergencyFlatten);
+document.querySelectorAll(".seg-btn").forEach((btn) => {
+  btn.addEventListener("click", async () => {
+    const mode = btn.dataset.mode;
+    try {
+      const response = await fetch("/api/strategy-mode", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ mode: mode })
+      });
+      const payload = await response.json().catch(() => ({}));
+      $("formMsg").textContent = response.ok
+        ? "Strategy mode saved: " + (payload.strategy_mode || mode) + ". The scanner reloads it on the next cycle."
+        : (payload.detail || "Strategy mode switch failed");
+    } catch (err) {
+      $("formMsg").textContent = "Strategy mode switch failed";
+    }
+    tick();
+  });
+});
 async function generateEod() {
   if (eodBusy) return;
   eodBusy = true;

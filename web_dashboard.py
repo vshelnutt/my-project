@@ -20,7 +20,7 @@ from jinja2 import Environment, FileSystemLoader, select_autoescape
 
 import eod_chart
 from config import FUTURE_MULTIPLIER, FUTURE_TICK, IB_PAPER_PORT, SYMBOLS, TRADE_SYMBOLS
-from settings_store import ET, empty_state, load_settings, read_state, request_flatten, save_settings
+from settings_store import ET, empty_state, load_settings, normalize_strategy_mode, read_state, request_flatten, save_settings
 
 CT_ZONE = ZoneInfo("America/Chicago")
 
@@ -357,7 +357,39 @@ def api_state() -> dict:
     state["active_positions"] = build_active_positions(state)
     state["auto_trade"] = bool(settings["ENABLE_AUTO_TRADE"])
     state["paper_port"] = state.get("paper_port") or IB_PAPER_PORT
-    return _visible_state(state)
+    state = _visible_state(state)
+    # Strategy-mode + risk readouts for the header toggle/badges. Values
+    # come from the saved settings and the trader snapshot only (the
+    # dashboard never computes PnL itself); unknown PnL stays None.
+    paper = state.get("paper") if isinstance(state.get("paper"), dict) else {}
+    try:
+        daily_limit = float(
+            settings.get("MAX_DAILY_LOSS_USD", settings.get("MAX_DAILY_LOSS", 600.0)) or 600.0
+        )
+    except (TypeError, ValueError):
+        daily_limit = 600.0
+    daily_pnl = paper.get("daily_pnl")
+    progress = None
+    if daily_pnl is not None and daily_limit > 0:
+        try:
+            progress = round(max(0.0, min(100.0, -float(daily_pnl) / daily_limit * 100.0)), 1)
+        except (TypeError, ValueError):
+            progress = None
+    state["strategy_mode"] = normalize_strategy_mode(settings.get("STRATEGY_MODE"))
+    state["trend_adx_min"] = settings.get("TREND_ADX_MIN", settings.get("trend_adx_min"))
+    state["daily_loss"] = {
+        "limit_usd": daily_limit,
+        "daily_pnl": daily_pnl,
+        "progress_pct": progress,
+        "breached": bool(progress is not None and progress >= 100.0),
+    }
+    state["risk_shield"] = {
+        "drawdown_pct": paper.get("account_drawdown_pct"),
+        "max_pct": paper.get("max_account_drawdown_pct"),
+        "peak": paper.get("equity_peak"),
+        "halted": bool(paper.get("account_drawdown_halted")),
+    }
+    return state
 
 
 @app.get("/api/settings")
@@ -371,6 +403,35 @@ def api_save_settings(payload: dict = Body(...)) -> dict:
         return save_settings(payload)
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+
+@app.post("/api/strategy-mode")
+def api_strategy_mode(payload: dict = Body(...)) -> dict:
+    """Switch STRATEGY_MODE from the header toggle; saves immediately.
+
+    Accepts {"mode": "mr_only"|"trend_only"|"both"} (or the
+    "strategy_mode" spelling). The scanner reloads settings.json every
+    cycle, so no restart is needed. Invalid modes are a 400 and leave
+    settings.json untouched.
+    """
+    raw = None
+    if isinstance(payload, dict):
+        raw = payload.get("mode", payload.get("strategy_mode"))
+    mode_text = str(raw).strip().lower() if raw is not None else ""
+    if mode_text not in ("mr_only", "trend_only", "both"):
+        raise HTTPException(
+            status_code=400,
+            detail="mode must be one of mr_only, trend_only, both",
+        )
+    try:
+        cleaned = save_settings({"STRATEGY_MODE": mode_text})
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    return {
+        "ok": True,
+        "strategy_mode": cleaned.get("STRATEGY_MODE", mode_text),
+        "settings": cleaned,
+    }
 
 
 @app.get("/api/eod/status")

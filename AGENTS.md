@@ -93,7 +93,10 @@ default 3; **1 = global lock**), `MAX_CONCURRENT_SAME_SIDE=1`,
 (code default 0 = off; settings opts in for the paper forward test),
 `ENABLE_EMA_SLOPE_FILTER=false`,
 `ENABLE_DYNAMIC_TP2=false` (static TP2), blackout `08:30–08:50`,
-`COOLDOWN_LOSS_MINUTES=20`, `COOLDOWN_WIN_MINUTES=5`, `MAX_DAILY_LOSS=500`.
+`COOLDOWN_LOSS_MINUTES=20`, `COOLDOWN_WIN_MINUTES=5`,
+`MAX_DAILY_LOSS_USD=600` ($600 daily-loss kill; legacy `MAX_DAILY_LOSS`
+alias carries the same value), `STRATEGY_MODE=both` (code fallback
+`mr_only`; dashboard header toggle saves live), `TREND_ADX_MIN=30`.
 
 Symbols/ticks/multipliers: MES tick 0.25 × $5/pt, MNQ tick 0.25 × $2/pt,
 M2K tick 0.10 × $5/pt. Front month rolls when expiry is within
@@ -152,6 +155,24 @@ Subagent boundaries — each file owns exactly one layer:
 - `trader.py` owns the hard account shield helpers
   (`account_drawdown_pct` / `drawdown_limit_breached`) beside the
   daily-loss helpers; `config.py` owns `MAX_ACCOUNT_DRAWDOWN_PCT`.
+
+Live strategy-mode routing (`STRATEGY_MODE`, dashboard header toggle
+`POST /api/strategy-mode`, saved to `settings.json` immediately; scanner
+reloads each cycle, no restart): `mr_only` (code fallback) runs TTF MR
+only; `trend_only` runs T3 Donchian only; `both` (Monday `settings.json`)
+runs the shared-capacity portfolio. `signals.donchian_alerts` shapes the
+latest T3 signal per symbol from the shared 1m feed (deduped per 5m close
+in `main.py`); `main.py`/`trader.filter_alerts_by_mode` gate the pool;
+trend legs bypass the MR session/ADX/ATR/slope gates in `_consider` (the
+detector's TRENDING + `TREND_ADX_MIN` gates are their proof) but share
+blackout, flat lock, cooldowns, 2-strike, caps, shield, and daily-loss
+kill. Trend bracket live = offline bracket (stop 0.40%, TP1 +0.30%, TP2
++0.60% static — dynamic TP2 never applies to trend — runner trail 0.30%
+stored per position); logs/Discord/journal tag legs `[MR]` /
+`[TREND_DONCHIAN]`. Trend alerts carry `score=3` by design (see
+`signals.donchian_alerts`). $600-vs-$500 check on the cache: MR
++$5,956@600 vs +$6,043@500 (noise-scale), shared MR+T3 +$11,839@600 vs
++$13,506@500 — the later halt did not help in-sample; judge forward.
 
 Trend bracket (all candidates, offline): stop 0.40%, TP1 1 @ +0.30%,
 TP2 1 @ +0.60% static, runner trail 0.30% after TP2 via the shared
@@ -226,7 +247,9 @@ basket rank (selection, upstream).
 - Cooldowns: 20 min after a loss, 5 min after a win — but the timer starts
   only when the journal trade is closed (final contract) **and** live IBKR
   qty is verified 0 (`cooldown_state.json`). TP1/TP2 partials never start it.
-- Daily loss kill: `MAX_DAILY_LOSS=500` trips the kill switch on today's
+- Daily loss kill: `MAX_DAILY_LOSS_USD=600` (legacy `MAX_DAILY_LOSS`
+  alias, same value) trips the kill switch (`SKIP_DAILY_LOSS_LIMIT` in
+  `guardrail_decision`) on today's
   IBKR PnL. PnL is today-only (CT rollover resubscribes `reqPnL`; split
   realized/unrealized ride `reqPnL` because live `accountValues` carries no
   such tags). The journal never supplies PnL.
@@ -440,8 +463,9 @@ concurrency toggle offers 1 Global / per-index caps.
   `test_settings.py`, `test_eod_and_guards.py`, `test_sessions.py`,
   `test_master_entry.py`, `test_macd_curl.py`, `test_trendline.py`,
   `test_indicators.py` (incl. Wilder ADX), `test_regime.py`,
-  `test_risk_shield.py`, `test_trend_strategies.py` (branch
-  `feature/regime-strategies`).
+  `test_risk_shield.py`, `test_trend_strategies.py`,
+  `test_strategy_mode.py` (mode filter, endpoint, USD limit, live
+  Donchian alerts, `_consider` trend bypass).
 - Known wrinkle resolved: `test_pnl_and_reconcile`'s CT-day test stamps from
   the real clock; the fix (`_subscribe_pnl(now)` stamping the resolved
   instant) is committed in `trader.py` (2026-12-19), so fresh checkouts pass
@@ -514,6 +538,12 @@ concurrency toggle offers 1 Global / per-index caps.
   (MR+T3 IS PF 1.22). Shield inert on $100k base in-sample. Branch
   committed/pushed, then switched back to `main` untouched for
   Monday's paper open; trend work stays offline.
+- Strategy-mode selector landed on `main` (2026-12-19, branch merged
+  fast-forward): `STRATEGY_MODE` dashboard toggle + endpoint, live T3
+  Donchian wiring with MR-first shared basket, `$600` daily-loss kill
+  (`SKIP_DAILY_LOSS_LIMIT`), shield/mode/daily-loss dashboard badges.
+  Monday `settings.json`: `both`, `TREND_ADX_MIN=30`, USD 600. Restart
+  dashboard + scanner to pick up code (mode/limit values reload live).
 - Full dated history (2026-12-14..19: front-month pin, scaled exits, EOD,
   flat-lock, standalone-exit root cause, watchdog, trend protection, basket
   ranking, backtester builds/runs): [docs/AGENTS_ARCHIVE.md](docs/AGENTS_ARCHIVE.md).

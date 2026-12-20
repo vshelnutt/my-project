@@ -23,6 +23,7 @@ from config import (
 from data_fetcher import ET, fetch_bars, fetch_summary, front_contract_labels, resample_ohlc
 from indicators import adx_series, atr_series, average_range, calculate_rsi_on_ha, detect_rsi_divergence, ema_last, trend5_metrics
 from settings_store import coerce_settings, load_settings
+from strategies.trend_following import build_symbol_series, donchian_signals
 
 log = logging.getLogger("scanner.signals")
 
@@ -385,6 +386,68 @@ def scan(now=None, settings: dict | None = None) -> tuple[list[dict], list[dict]
             }
         )
     return rows, alerts
+
+
+def donchian_alerts(frames_1m_by_symbol: dict, adx_min: float = 30.0) -> list[dict]:
+    """Latest T3 Donchian breakout alert per symbol from live 1m frames.
+
+    Runs the offline ``strategies.trend_following`` detector over each
+    symbol's shared-feed 1m frame and keeps only the newest signal per
+    symbol (completed-bar semantics: the signal bar is the last 5m
+    close). The scanner loop deduplicates across cycles by ``close_ns``
+    so one breakout alerts/orders once. Alert shape mirrors MR alerts
+    plus ``strategy="TREND_DONCHIAN"``; ``score`` carries 3 so the
+    shared guardrail confluence check passes by design (the detector's
+    TRENDING + ADX gates are this leg's entry proof, not the MR
+    confluence latch).
+    """
+    alerts: list[dict] = []
+    for symbol, frame in (frames_1m_by_symbol or {}).items():
+        if frame is None or getattr(frame, "empty", True):
+            continue
+        try:
+            bundle = build_symbol_series(frame, symbol)
+            signals = donchian_signals(bundle, adx_min=float(adx_min))
+        except Exception:
+            log.debug("Donchian signal build failed for %s", symbol, exc_info=True)
+            continue
+        if not signals:
+            continue
+        latest = max(signals, key=lambda row: int(row["close_ns"]))
+        adx_last = None
+        for value in reversed(bundle.get("adx15") or []):
+            if math.isfinite(float(value)):
+                adx_last = float(value)
+                break
+        atr_last = None
+        for value in reversed(bundle.get("atr15_pct") or []):
+            if math.isfinite(float(value)):
+                atr_last = float(value)
+                break
+        alerts.append(
+            {
+                "type": "T3 DONCHIAN BREAKOUT",
+                "strategy": "TREND_DONCHIAN",
+                "symbol": symbol,
+                "direction": latest["direction"],
+                "timeframe": 5,
+                "note": (
+                    f"TREND_DONCHIAN T3 20-bar Donchian breakout "
+                    f"(ADX15>= {float(adx_min):g})"
+                ),
+                "reference_price": float(latest["reference_price"]),
+                "bar_time": latest["time"],
+                "close_ns": int(latest["close_ns"]),
+                "score": 3,
+                "ema9_1m": ema_last(bundle["close1"].tolist(), 9),
+                "ema50_1m": ema_last(bundle["close1"].tolist(), 50),
+                "avg_range_1m": average_range(bundle["high1"].tolist(), bundle["low1"].tolist()),
+                "adx15": adx_last,
+                "atr15_pct": atr_last,
+            }
+        )
+    alerts.sort(key=lambda row: (int(row["close_ns"]), str(row["symbol"])))
+    return alerts
 
 
 def format_status_table(rows: list[dict], generated_at: datetime | None = None) -> str:

@@ -29,7 +29,7 @@ from config import (
     MAX_CONCURRENT_POSITIONS,
     MAX_ACCOUNT_DRAWDOWN_PCT,
     MAX_CONCURRENT_SAME_SIDE,
-    MAX_DAILY_LOSS,
+    MAX_DAILY_LOSS_USD,
     MAX_SHARES_PER_TRADE,
     MIN_ATR15_PCT,
     OPEN_BLACKOUT_END_CT,
@@ -41,8 +41,10 @@ from config import (
     RTH_START_CT,
     SESSION_WINDOWS,
     STOP_LOSS_PCT,
+    STRATEGY_MODE,
     TAKE_PROFIT_PCT,
     TRAIL_PCT,
+    TREND_ADX_MIN,
 )
 
 ET = ZoneInfo("America/New_York")
@@ -63,7 +65,9 @@ DEFAULTS = {
     "STOP_LOSS_PCT": float(STOP_LOSS_PCT),
     "TAKE_PROFIT_PCT": float(TAKE_PROFIT_PCT),
     "TRAIL_PCT": float(TRAIL_PCT),
-    "MAX_DAILY_LOSS": float(MAX_DAILY_LOSS),
+    "MAX_DAILY_LOSS_USD": float(MAX_DAILY_LOSS_USD),
+    "STRATEGY_MODE": str(STRATEGY_MODE),
+    "TREND_ADX_MIN": float(TREND_ADX_MIN),
     "MAX_ACCOUNT_DRAWDOWN_PCT": float(MAX_ACCOUNT_DRAWDOWN_PCT),
     "MAX_CONCURRENT_POSITIONS": int(MAX_CONCURRENT_POSITIONS),
     "MAX_CONCURRENT_SAME_SIDE": int(MAX_CONCURRENT_SAME_SIDE),
@@ -90,6 +94,9 @@ _ALIASES = {
     "TAKE_PROFIT_PCT": ("target_pct",),
     "TRAIL_PCT": ("trail_pct", "trailing_pct"),
     "MAX_ACCOUNT_DRAWDOWN_PCT": ("max_account_drawdown_pct",),
+    "MAX_DAILY_LOSS_USD": ("MAX_DAILY_LOSS", "max_daily_loss_usd", "max_daily_loss"),
+    "STRATEGY_MODE": ("strategy_mode",),
+    "TREND_ADX_MIN": ("trend_adx_min",),
     "MAX_CONCURRENT_POSITIONS": ("max_concurrent_positions",),
     "MAX_CONCURRENT_SAME_SIDE": ("max_concurrent_same_side",),
     "COOLDOWN_LOSS_MINUTES": ("cooldown_loss_minutes", "cooldown_after_loss_minutes"),
@@ -127,6 +134,26 @@ def _pick(source: dict, *keys: str):
         if not (isinstance(value, str) and not value.strip()):
             return value, True
     return present[0][1], True
+
+
+STRATEGY_MODES = ("mr_only", "trend_only", "both")
+
+
+def normalize_strategy_mode(value, default: str = "mr_only") -> str:
+    """Canonical STRATEGY_MODE spelling, or ``default`` when unusable.
+
+    Accepts any case/whitespace variant of the three modes. Anything
+    else (including None) falls back to ``default`` — the code fallback
+    is mr_only, the incumbent live behavior.
+    """
+    fallback = str(default or "mr_only").strip().lower()
+    if fallback not in STRATEGY_MODES:
+        fallback = "mr_only"
+    try:
+        text = str(value).strip().lower() if value is not None else ""
+    except (TypeError, ValueError):
+        return fallback
+    return text if text in STRATEGY_MODES else fallback
 
 
 def hhmm_minutes(value) -> int | None:
@@ -448,6 +475,47 @@ def interpret_settings(raw: dict | None, *, strict: bool) -> dict:
         if drawdown_present
         else DEFAULTS["MAX_ACCOUNT_DRAWDOWN_PCT"]
     )
+    # Daily-loss kill switch in USD (MAX_DAILY_LOSS is its legacy alias,
+    # emitted with the same value). Required in strict mode like the
+    # pre-USD key; either spelling drives the same number.
+    raw_daily_usd, daily_usd_present = _pick(
+        source, "MAX_DAILY_LOSS_USD", *_ALIASES["MAX_DAILY_LOSS_USD"]
+    )
+    max_daily_loss_usd = (
+        _validated_number(
+            raw_daily_usd, 1, 1_000_000, DEFAULTS["MAX_DAILY_LOSS_USD"], strict, "MAX_DAILY_LOSS_USD"
+        )
+        if daily_usd_present
+        else _fail(strict, "MAX_DAILY_LOSS_USD is required", DEFAULTS["MAX_DAILY_LOSS_USD"])
+    )
+    # Strategy mode: absent key defaults to the code fallback (mr_only)
+    # even in strict mode (rollout safety for older settings files);
+    # a present-but-invalid value fails strict validation.
+    raw_mode, mode_present = _pick(source, "STRATEGY_MODE", *_ALIASES["STRATEGY_MODE"])
+    if mode_present:
+        mode_text = str(raw_mode).strip().lower() if raw_mode is not None else ""
+        if mode_text not in STRATEGY_MODES:
+            if strict:
+                raise ValueError(
+                    "STRATEGY_MODE must be one of mr_only, trend_only, both"
+                )
+            strategy_mode = DEFAULTS["STRATEGY_MODE"]
+        else:
+            strategy_mode = mode_text
+    else:
+        strategy_mode = DEFAULTS["STRATEGY_MODE"]
+    # Trend ADX floor: absent defaults to 30.0 in both modes (same
+    # rollout rule as MAX_ACCOUNT_DRAWDOWN_PCT).
+    raw_trend_adx, trend_adx_present = _pick(
+        source, "TREND_ADX_MIN", *_ALIASES["TREND_ADX_MIN"]
+    )
+    trend_adx_min = (
+        _validated_number(
+            raw_trend_adx, 0, 100, DEFAULTS["TREND_ADX_MIN"], strict, "TREND_ADX_MIN"
+        )
+        if trend_adx_present
+        else DEFAULTS["TREND_ADX_MIN"]
+    )
     raw_session_windows, _session_present = _pick(
         source, "SESSION_WINDOWS", *_ALIASES["SESSION_WINDOWS"]
     )
@@ -478,9 +546,9 @@ def interpret_settings(raw: dict | None, *, strict: bool) -> dict:
         "STOP_LOSS_PCT": round(stop_pct, 4),
         "TAKE_PROFIT_PCT": round(target_pct, 4),
         "TRAIL_PCT": round(trail_pct, 4),
-        "MAX_DAILY_LOSS": round(
-            _number(source, "MAX_DAILY_LOSS", 1, 1_000_000, DEFAULTS["MAX_DAILY_LOSS"], strict), 2
-        ),
+        "MAX_DAILY_LOSS_USD": round(float(max_daily_loss_usd), 2),
+        "STRATEGY_MODE": strategy_mode,
+        "TREND_ADX_MIN": round(float(trend_adx_min), 4),
         "MAX_ACCOUNT_DRAWDOWN_PCT": round(float(max_drawdown_pct), 4),
         "MAX_CONCURRENT_POSITIONS": concurrent,
         "MAX_CONCURRENT_SAME_SIDE": same_side,
@@ -535,7 +603,9 @@ _CANONICAL_KEYS = {
     "STOP_LOSS_PCT",
     "TAKE_PROFIT_PCT",
     "TRAIL_PCT",
-    "MAX_DAILY_LOSS",
+    "MAX_DAILY_LOSS_USD",
+    "STRATEGY_MODE",
+    "TREND_ADX_MIN",
     "MAX_CONCURRENT_POSITIONS",
     "MAX_CONCURRENT_SAME_SIDE",
     "COOLDOWN_LOSS_MINUTES",

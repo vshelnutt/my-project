@@ -113,6 +113,7 @@ from config import (
     MAX_CONCURRENT_SAME_SIDE as DEFAULT_MAX_CONCURRENT_SAME_SIDE,
     MAX_ACCOUNT_DRAWDOWN_PCT,
     MAX_DAILY_LOSS,
+    STRATEGY_MODE as DEFAULT_STRATEGY_MODE,
     MAX_OPEN_POSITIONS_PER_SYMBOL,
     MAX_SHARES_PER_TRADE,
     MAX_SIGNAL_AGE_SECONDS,
@@ -135,7 +136,8 @@ from config import (
 from data_fetcher import ET, contract_label, resolve_front_contract
 from ib_loop import ensure_event_loop
 from indicators import ema_last, ema_slope_blocked
-from settings_store import ROOT, coerce_settings, hhmm_minutes, load_settings
+from settings_store import ROOT, coerce_settings, hhmm_minutes, load_settings, normalize_strategy_mode
+from strategies.trend_following import TREND_STOP_PCT, TREND_TARGET_PCT, TREND_TRAIL_PCT
 
 log = logging.getLogger("scanner.trader")
 
@@ -714,7 +716,10 @@ def guardrail_decision(
     if quantity < 1 or quantity > max_shares:
         return False, "order size exceeds max shares per trade"
     if loss_limit_breached(daily_pnl, max_daily_loss):
-        return False, "daily loss limit breached"
+        return False, (
+            f"SKIP_DAILY_LOSS_LIMIT: daily PnL {float(daily_pnl):.2f} "
+            f"breached -${abs(float(max_daily_loss)):.2f} daily loss limit"
+        )
     if last_order_at is not None and (now - last_order_at) < cooldown_seconds:
         return False, "cooldown active"
     open_slots = (1 if position_qty != 0 else 0) + max(0, pending_entries)
@@ -747,6 +752,49 @@ def paper_account(port: int, accounts: list[str]) -> str | None:
     if ALLOW_LIVE_ORDERS and accounts:
         return accounts[0]
     return None
+
+
+TREND_DONCHIAN_STRATEGY = "TREND_DONCHIAN"
+MR_STRATEGY = "MR"
+
+
+def alert_strategy(alert: dict) -> str:
+    """Strategy tag for one alert: TREND_DONCHIAN or MR (the default)."""
+    if isinstance(alert, dict) and (
+        str(alert.get("strategy") or "").strip().upper() == TREND_DONCHIAN_STRATEGY
+    ):
+        return TREND_DONCHIAN_STRATEGY
+    return MR_STRATEGY
+
+
+def filter_alerts_by_mode(alerts, mode) -> list[dict]:
+    """Alerts allowed under STRATEGY_MODE (mr_only / trend_only / both).
+
+    Untagged alerts are MR. Invalid modes fall back to mr_only via
+    ``normalize_strategy_mode``. Order is preserved; the shared basket
+    arbitrator still ranks/caps the survivors per direction.
+    """
+    normalized = normalize_strategy_mode(mode)
+    if normalized == "both":
+        return list(alerts or [])
+    keep_trend = normalized == "trend_only"
+    return [
+        alert
+        for alert in (alerts or [])
+        if (alert_strategy(alert) == TREND_DONCHIAN_STRATEGY) == keep_trend
+    ]
+
+
+def bracket_pcts_for_alert(alert: dict, stop_pct, target_pct, trail_pct) -> tuple[float, float, float]:
+    """(stop %, target %, trail %) for one alert's strategy leg.
+
+    Trend (Donchian) legs use the validated trend bracket (stop 0.40%,
+    target 0.60% with TP1 at half, runner trail 0.30%); MR legs use the
+    configured settings bracket unchanged.
+    """
+    if alert_strategy(alert) == TREND_DONCHIAN_STRATEGY:
+        return float(TREND_STOP_PCT), float(TREND_TARGET_PCT), float(TREND_TRAIL_PCT)
+    return float(stop_pct), float(target_pct), float(trail_pct)
 
 
 def intent_from_alert(alert: dict) -> tuple[str, str] | None:
@@ -1518,6 +1566,7 @@ class PaperTrader:
         self._journal: list[dict] = []
         self._max_shares = MAX_SHARES_PER_TRADE
         self._max_loss = MAX_DAILY_LOSS
+        self._strategy_mode = normalize_strategy_mode(DEFAULT_STRATEGY_MODE)
         # Hard account drawdown shield: peak NetLiquidation since process
         # start, last equity seen, and the latched halt reason. The latch
         # never clears within the process (a restart re-seeds the peak at
@@ -1613,7 +1662,18 @@ class PaperTrader:
                 "order_qty=%s is not exactly %s contracts; refusing all new entries",
                 self._max_shares, REQUIRED_ORDER_QTY,
             )
-        self._max_loss = float(active["MAX_DAILY_LOSS"])
+        try:
+            self._max_loss = float(
+                active.get(
+                    "MAX_DAILY_LOSS_USD",
+                    active.get("MAX_DAILY_LOSS", MAX_DAILY_LOSS),
+                )
+            )
+        except (TypeError, ValueError):
+            self._max_loss = float(MAX_DAILY_LOSS)
+        if not math.isfinite(self._max_loss) or self._max_loss <= 0:
+            self._max_loss = float(MAX_DAILY_LOSS)
+        self._strategy_mode = normalize_strategy_mode(active.get("STRATEGY_MODE"))
         try:
             self._max_account_drawdown_pct = float(
                 active.get("MAX_ACCOUNT_DRAWDOWN_PCT", MAX_ACCOUNT_DRAWDOWN_PCT)
@@ -1807,6 +1867,17 @@ class PaperTrader:
         # independently. _consider still re-checks every guardrail
         # (blackout/strike/slope/cooldown/flat-lock) before submitting,
         # and a denied winner does not backfill lower-ranked candidates.
+        # Strategy-mode gate (defense in depth behind main.py's filter):
+        # mr_only drops TREND_DONCHIAN alerts, trend_only drops MR alerts,
+        # both passes everything into the shared basket.
+        mode_now = normalize_strategy_mode(getattr(self, "_strategy_mode", "mr_only"))
+        filtered_alerts = filter_alerts_by_mode(alerts, mode_now)
+        if len(filtered_alerts) != len(alerts):
+            log.info(
+                "STRATEGY_MODE=%s: filtered %d alert(s) before basket",
+                mode_now, len(alerts) - len(filtered_alerts),
+            )
+        alerts = filtered_alerts
         open_counts = self._open_side_counts()
         alerts, basket_skipped = select_basket_candidates(
             alerts,
@@ -1970,6 +2041,7 @@ class PaperTrader:
                 else round(float(self._equity_peak), 2)
             ),
             "account_drawdown_halted": bool(getattr(self, "_drawdown_reason", None)),
+            "strategy_mode": normalize_strategy_mode(getattr(self, "_strategy_mode", "mr_only")),
         }
 
     def _active_positions_snapshot(self, live_positions: list[dict] | None = None) -> dict:
@@ -2750,7 +2822,7 @@ class PaperTrader:
     def load_trade_journal(self) -> list[dict]:
         return list(self._trades)
 
-    def _record_open_trade(self, symbol, side, prices, contract, now) -> None:
+    def _record_open_trade(self, symbol, side, prices, contract, now, strategy_tag: str | None = None) -> None:
         try:
             if len(prices) == 4:
                 limit, tp1, tp2, stop = prices
@@ -2763,6 +2835,11 @@ class PaperTrader:
                     "root": SYMBOLS.get(symbol, ""),
                     "side": side,
                     "direction": "LONG" if side == "BUY" else "SHORT",
+                    "strategy": (
+                        TREND_DONCHIAN_STRATEGY
+                        if str(strategy_tag or "").strip().upper() == TREND_DONCHIAN_STRATEGY
+                        else MR_STRATEGY
+                    ),
                     "entry_time": self._as_wall(now).isoformat(),
                     "entry_price": float(limit),
                     "tp1": float(tp1),
@@ -3009,6 +3086,11 @@ class PaperTrader:
         reference = alert.get("reference_price")
         root = SYMBOLS.get(symbol, "")
         tick = FUTURE_TICK.get(root, 0.01)
+        strategy_tag = alert_strategy(alert)
+        is_trend = strategy_tag == TREND_DONCHIAN_STRATEGY
+        stop_pct_leg, target_pct_leg, trail_pct_leg = bracket_pcts_for_alert(
+            alert, self._stop_pct, self._target_pct, self._trail_pct
+        )
         if reference:
             # Entry is a MARKET order, so there is no limit offset to
             # validate against: entry_offset=0 anchors the prospective
@@ -3017,8 +3099,8 @@ class PaperTrader:
             prices = scaled_bracket_prices(
                 side,
                 float(reference),
-                stop_dollars=dollars_from_percent(float(reference), self._stop_pct),
-                target_dollars=dollars_from_percent(float(reference), self._target_pct),
+                stop_dollars=dollars_from_percent(float(reference), stop_pct_leg),
+                target_dollars=dollars_from_percent(float(reference), target_pct_leg),
                 entry_offset=0,
                 tick=tick,
             )
@@ -3059,7 +3141,7 @@ class PaperTrader:
             directional_strike_state(self._trades, now=now), direction
         )
         slope_reason = None
-        if reference and getattr(self, "_enable_ema_slope_filter", ENABLE_EMA_SLOPE_FILTER):
+        if reference and not is_trend and getattr(self, "_enable_ema_slope_filter", ENABLE_EMA_SLOPE_FILTER):
             slope_reason = trend_slope_reason(
                 direction,
                 float(reference),
@@ -3067,12 +3149,20 @@ class PaperTrader:
                 getattr(self, "_ema_slope_multiplier", float(EMA_SLOPE_ATR_MULTIPLIER)),
             )
         session_windows = list(getattr(self, "_session_windows", []) or [])
-        session_reason = session_window_reason(now, session_windows) if session_windows else None
-        adx_reason = adx_regime_reason(
+        # Trend (Donchian) legs carry their own regime/session gates from
+        # the detector (TRENDING + ADX>=TREND_ADX_MIN, full RTH), so the
+        # MR session-window / ADX-chop / ATR-floor / EMA-slope gates do
+        # not apply to them. Blackout, 2-strike, flat lock, cooldowns,
+        # and the shared caps/shield below still apply to both legs.
+        session_reason = (
+            None if is_trend or not session_windows
+            else session_window_reason(now, session_windows)
+        )
+        adx_reason = None if is_trend else adx_regime_reason(
             self._live_adx15(symbol, alert),
             getattr(self, "_adx15_max_threshold", float(ADX15_MAX_THRESHOLD)),
         )
-        atr_reason = low_atr_regime_reason(
+        atr_reason = None if is_trend else low_atr_regime_reason(
             self._live_atr15_pct(symbol, alert),
             getattr(self, "_min_atr15_pct", float(MIN_ATR15_PCT)),
         )
@@ -3095,9 +3185,9 @@ class PaperTrader:
             max_concurrent_positions=self._max_concurrent,
             concurrent_positions=self._concurrent_open_count(),
             rth_open=(
-                True
-                if session_windows
-                else in_entry_window(now, self._rth_start or None, self._rth_end or None)
+                in_entry_window(now, self._rth_start or None, self._rth_end or None)
+                if (is_trend or not session_windows)
+                else True
             ),
             exit_cooldown_active=exit_remaining > 0,
             exit_cooldown_kind=self.cooldown_kind(symbol),
@@ -3113,15 +3203,18 @@ class PaperTrader:
         if not allowed and exit_remaining > 0 and reason.startswith("cooldown active after"):
             reason = f"cooldown active after {self.cooldown_kind(symbol) or 'exit'} ({exit_remaining / 60:.1f} min left)"
         if not allowed:
-            log.info("Skip %s %s: %s", symbol, side, reason)
-            return f"skip {symbol} {side}: {reason}"
+            log.info("Skip %s %s [%s]: %s", symbol, side, strategy_tag, reason)
+            return f"skip {symbol} {side}: {reason} [{strategy_tag}]"
         if prices is None:
-            log.info("Skip %s %s: no valid bracket from ref %s", symbol, side, reference)
-            return f"skip {symbol} {side}: invalid bracket"
+            log.info("Skip %s %s [%s]: no valid bracket from ref %s", symbol, side, strategy_tag, reference)
+            return f"skip {symbol} {side}: invalid bracket [{strategy_tag}]"
         # Reserve the slot before the next alert in this same scan can duplicate it.
         self._cooldown[(symbol, side)] = time.monotonic()
         self._batch_pending.add(symbol)
-        return self._submit_bracket(symbol, side, prices, now)
+        return self._submit_bracket(
+            symbol, side, prices, now,
+            strategy_tag=strategy_tag, stop_pct=stop_pct_leg, trail_pct=trail_pct_leg,
+        )
 
     def _submit_bracket(
         self,
@@ -3129,8 +3222,17 @@ class PaperTrader:
         side: str,
         prices: tuple[float, float, float, float] | tuple[float, float, float],
         now: datetime,
+        strategy_tag: str | None = None,
+        stop_pct: float | None = None,
+        trail_pct: float | None = None,
     ) -> str:
         assert self.ib is not None
+        leg_tag = (
+            TREND_DONCHIAN_STRATEGY
+            if str(strategy_tag or "").strip().upper() == TREND_DONCHIAN_STRATEGY
+            else MR_STRATEGY
+        )
+        is_trend_leg = leg_tag == TREND_DONCHIAN_STRATEGY
         # Hard account drawdown shield (defense in depth behind
         # _consider's guardrail check): no entry order while latched.
         drawdown_reason = getattr(self, "_drawdown_reason", None)
@@ -3215,12 +3317,13 @@ class PaperTrader:
         # per-cycle reconciliation re-anchors deferred (unfilled-entry)
         # exits the same way once the position appears.
         tp2_ema50 = self._live_ema50(symbol)
-        if entry_filled and len(prices) == 4 and tp2_qty and tp2_ema50 and self._dynamic_tp2_enabled():
+        # Trend legs keep TP2 static at the trend target (no 1m EMA tracking).
+        if entry_filled and len(prices) == 4 and tp2_qty and tp2_ema50 and self._dynamic_tp2_enabled() and not is_trend_leg:
             dynamic_tp2 = dynamic_tp2_price(
                 side,
                 float(fill_price),
                 tp2_ema50,
-                float(getattr(self, "_stop_pct", 0.12) or 0.12),
+                float(stop_pct if stop_pct is not None else (getattr(self, "_stop_pct", 0.12) or 0.12)),
                 tick,
                 fallback=float(tp2),
                 tp1_price=float(tp1),
@@ -3259,12 +3362,12 @@ class PaperTrader:
 
         log.info(
             "Scaled bracket %s %s %s localSymbol=%s qty=%s type=MKT fill=%s limit=%s tp1=%s tp2=%s stop=%s status=%s "
-            "tp1_qty=%s tp2_qty=%s runner_qty=%s exits=%s tp2_source=%s ema50=%s",
+            "tp1_qty=%s tp2_qty=%s runner_qty=%s exits=%s tp2_source=%s ema50=%s strategy=%s",
             exchange, side, symbol, contract_label(contract), quantity, fill_price, limit, tp1, tp2, stop,
             parent_trade.orderStatus.status, tp1_qty, tp2_qty, runner_qty,
             "armed" if entry_filled else "deferred-until-fill",
-            (TP2_LABEL if tp2_ema50 and self._dynamic_tp2_enabled() else "static"),
-            tp2_ema50,
+            (TP2_LABEL if tp2_ema50 and self._dynamic_tp2_enabled() and not is_trend_leg else "static"),
+            tp2_ema50, leg_tag,
         )
         # Any dead protective exit right after a fill flattens the symbol.
         if entry_filled and children:
@@ -3285,7 +3388,10 @@ class PaperTrader:
             "tp2_label": self._tp2_label(),
             "ema50": float(tp2_ema50) if tp2_ema50 else None,
             "tp2_ema50": float(tp2_ema50) if tp2_ema50 else None,
-            "stop_pct": float(getattr(self, "_stop_pct", 0.12) or 0.12),
+            "strategy": leg_tag,
+            "stop_pct": float(
+                stop_pct if stop_pct is not None else (getattr(self, "_stop_pct", 0.12) or 0.12)
+            ),
             "stop_price_initial": float(stop),
             "reference_price": float(fill_price),
             "tick": tick,
@@ -3304,8 +3410,8 @@ class PaperTrader:
             "trailing_trade": None,
             "trailing_order": None,
             "trailing_qty": 0,
-            "trail_pct": self._trail_pct_for(),
-            "trail_pct_effective": self._trail_pct_for(),
+            "trail_pct": float(trail_pct) if trail_pct is not None else self._trail_pct_for(),
+            "trail_pct_effective": float(trail_pct) if trail_pct is not None else self._trail_pct_for(),
             "runner_trail_tightened": False,
             "last_price": None,
             "tp1_done": False,
@@ -3319,10 +3425,10 @@ class PaperTrader:
             if len(prices) == 4
             else (float(fill_price), float(tp2), float(stop))
         )
-        self._record_open_trade(symbol, side, anchored_prices, contract, now)
+        self._record_open_trade(symbol, side, anchored_prices, contract, now, strategy_tag=leg_tag)
         return (
             f"submitted {side} {symbol} {quantity}@{fill_price} MKT "
-            f"tp1={tp1} tp2={tp2} stop={stop} via {exchange}"
+            f"tp1={tp1} tp2={tp2} stop={stop} via {exchange} [{leg_tag}]"
         )
 
     # Backwards-compatible alias used by older callers/tests.
@@ -3764,7 +3870,16 @@ class PaperTrader:
             "tp2_label": self._tp2_label(),
             "ema50": None,
             "tp2_ema50": None,
-            "stop_pct": float(getattr(self, "_stop_pct", 0.12) or 0.12),
+            "strategy": (
+                TREND_DONCHIAN_STRATEGY
+                if str((journal or {}).get("strategy") or "").strip().upper() == TREND_DONCHIAN_STRATEGY
+                else MR_STRATEGY
+            ),
+            "stop_pct": (
+                float(TREND_STOP_PCT)
+                if str((journal or {}).get("strategy") or "").strip().upper() == TREND_DONCHIAN_STRATEGY
+                else float(getattr(self, "_stop_pct", 0.12) or 0.12)
+            ),
             "stop_price_initial": float(stop or 0),
             "reference_price": entry,
             "tick": tick,
@@ -3783,8 +3898,16 @@ class PaperTrader:
             "trailing_trade": None,
             "trailing_order": None,
             "trailing_qty": 0,
-            "trail_pct": self._trail_pct_for(),
-            "trail_pct_effective": self._trail_pct_for(),
+            "trail_pct": (
+                float(TREND_TRAIL_PCT)
+                if str((journal or {}).get("strategy") or "").strip().upper() == TREND_DONCHIAN_STRATEGY
+                else self._trail_pct_for()
+            ),
+            "trail_pct_effective": (
+                float(TREND_TRAIL_PCT)
+                if str((journal or {}).get("strategy") or "").strip().upper() == TREND_DONCHIAN_STRATEGY
+                else self._trail_pct_for()
+            ),
             "runner_trail_tightened": False,
             "last_price": None,
             "tp1_done": tp1_done,
