@@ -519,7 +519,12 @@ IBKR-dependent reruns must run unsandboxed (sandbox cannot reach port 4002).
 TP1/TP2/Stop Loss/Runner/Flatten legs (leg PnL + running daily PnL:
 IBKR today figure, journal fallback), and `SAFETY HALT` (daily-loss
 `_trip` once per episode, drawdown-shield latch once, missing
-protective stop once per episode) — plus this EOD recap. Scanner
+protective stop once per episode) — plus this EOD recap. A deferred
+entry (submit poll missed the fill) posts its `ENTRY FILLED` once
+when reconcile discovers the live position, latched by the journal
+`entry_discord_notified` flag (restart recovery re-posts only when
+that flag is False/legacy, never for already-notified entries).
+Scanner
 alerts (`alerts.send_alert`, routers, Donchian candidates in
 `main.py`) print to console only, and every `SKIP_*` denial (ADX/ATR/
 session/2-strike/daily-loss/stale/basket/blackout/slope/flat-lock,
@@ -561,7 +566,7 @@ concurrency toggle offers 1 Global / per-index caps.
 
 ## Tests & Restart Checklist
 
-- Full suite: `./venv/bin/pytest -q` — 492 passed at the last full
+- Full suite: `./venv/bin/pytest -q` — 494 passed at the last full
   run (2026-12-20). Focused files: `tests/test_backtest.py` (offline loader,
   cache roundtrip, sweep/validate/regime grids, settings-hash checks),
   `tests/test_guardrails.py` (bracket/watchdog/flat-lock), `test_trend_protection.py`
@@ -578,8 +583,9 @@ concurrency toggle offers 1 Global / per-index caps.
   `backtest.py --help` render regression, SYMBOL_OVERRIDES /
   ACTIVE_SYMBOLS settings+trader+dashboard wiring, sweep gates),
   `test_discord_notifications.py` (scanner alerts + SKIP_* denials never
-  post; filled entries, TP/SL/runner/flatten exits, drawdown/daily-loss/
-  missing-stop halts post exactly once; EOD recap has no skip dumps).
+  post; filled + deferred-fill-discovered entries, TP/SL/runner/flatten
+  exits, drawdown/daily-loss/missing-stop halts post exactly once;
+  EOD recap has no skip dumps).
 - Known wrinkle resolved: `test_pnl_and_reconcile`'s CT-day test stamps from
   the real clock; the fix (`_subscribe_pnl(now)` stamping the resolved
   instant) is committed in `trader.py` (2026-12-19), so fresh checkouts pass
@@ -692,7 +698,7 @@ concurrency toggle offers 1 Global / per-index caps.
   `--symbol-breakdown` (MNQ-led in-sample; see Backtester). Restart
   dashboard + scanner Monday to pick up the code; watch for
   `SKIP_STALE_DATA` on feed stalls and `BRACKET_WATCHDOG` lines.
-- Discord trades-only cleanup shipped (2026-12-20, tests 492 passed;
+- Discord trades-only cleanup shipped (2026-12-20, tests 494 passed;
   `settings.json` UNTOUCHED, sha256 `d640626e…` before/after):
   `alerts.send_alert` is console-only (no webhook for master/MACD/
   trendline/RSI/Donchian candidates), the EOD Discord recap drops the

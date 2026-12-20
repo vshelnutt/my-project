@@ -3180,6 +3180,7 @@ class PaperTrader:
         strategy_tag: str | None = None,
         signal_price: float | None = None,
         slippage: dict | None = None,
+        entry_discord_notified: bool | None = None,
     ) -> None:
         try:
             if len(prices) == 4:
@@ -3212,6 +3213,14 @@ class PaperTrader:
                     "tp2": float(tp2),
                     "stop": float(stop),
                     "quantity": int(self._max_shares),
+                    # ENTRY FILLED Discord already posted at submit?
+                    # False = deferred fill (poll missed) still owed one
+                    # when reconcile discovers the live position; None =
+                    # legacy/direct records (unknown). Persisted so a
+                    # restart's recovery does not re-post filled entries.
+                    "entry_discord_notified": (
+                        None if entry_discord_notified is None else bool(entry_discord_notified)
+                    ),
                     "local_symbol": contract_label(contract) if contract is not None else None,
                     "exits": [],
                     "pnl": 0.0,
@@ -3837,6 +3846,10 @@ class PaperTrader:
             "trailing_active": False,
             "stop_price": float(stop),
             "best_price": float(fill_price),
+            # ENTRY FILLED posts here when filled; a deferred entry
+            # (poll missed the fill) posts once when reconcile first
+            # discovers the live position. See _reconcile_symbol.
+            "entry_discord_notified": bool(entry_filled),
         }
         anchored_prices = (
             (float(fill_price), float(tp1), float(tp2), float(stop))
@@ -3848,10 +3861,12 @@ class PaperTrader:
             strategy_tag=leg_tag,
             signal_price=float(signal_price) if signal_price else float(limit),
             slippage=slip,
+            entry_discord_notified=bool(entry_filled),
         )
-        # Discord: only a filled entry is a real trade event. Deferred
-        # (unfilled) entries stay silent until reconcile arms exits for
-        # a live position; they never post an "ENTRY FILLED" alert.
+        # Discord: only a filled entry is a real trade event. A
+        # deferred entry (fill poll missed) posts its ENTRY FILLED
+        # once when reconcile discovers the live position (see
+        # _reconcile_symbol); until then it stays silent.
         if entry_filled:
             self._notify_entry_filled(
                 symbol, side, leg_tag, quantity,
@@ -4388,6 +4403,12 @@ class PaperTrader:
             "stop_price": float(stop or 0),
             "best_price": entry,
             "recovered": True,
+            # ENTRY FILLED already posted pre-restart (journal flag)?
+            # Deferred/legacy entries still owe one at recovery
+            # discovery; no-journal (manual/stale) positions never post.
+            "entry_discord_notified": bool(
+                journal is None or journal.get("entry_discord_notified")
+            ),
         }
         for trade in working:
             order = trade.order
@@ -4723,6 +4744,37 @@ class PaperTrader:
         held = int(round(abs(float(qty))))
         if held <= 0:
             return actions
+        # Deferred-fill discovery: the submit poll missed this entry's
+        # fill, but a live position now proves it filled. Post the
+        # ENTRY FILLED alert once (before the watchdog, so a same-cycle
+        # stop flatten still sends entry-then-exit), then latch the
+        # flag in memory + journal so later cycles/restarts never
+        # re-post. Fill price: parent avgFill, else the live position's
+        # average-cost quote, else the bracket entry level.
+        if not state.get("entry_discord_notified"):
+            state["entry_discord_notified"] = True
+            fill_price = (
+                self._fill_price(state.get("parent_trade"), 0)
+                or float(entry_quote or 0)
+                or float(state.get("entry_price") or 0)
+            )
+            self._notify_entry_filled(
+                symbol,
+                str(state.get("side") or ("BUY" if qty > 0 else "SELL")),
+                str(state.get("strategy") or MR_STRATEGY),
+                int(state.get("quantity") or held),
+                float(fill_price),
+                float(state.get("stop_price_initial") or state.get("stop_price") or 0),
+                float(state.get("tp1_price") or 0),
+                float(state.get("tp2_price") or 0),
+            )
+            try:
+                open_trade = self._open_journal_trade(symbol)
+                if open_trade is not None and not open_trade.get("entry_discord_notified"):
+                    open_trade["entry_discord_notified"] = True
+                    self._save_journal()
+            except Exception:
+                log.debug("Journal entry-notified flag persist failed %s", symbol, exc_info=True)
         hint = (price_hints or {}).get(symbol)
         if not hint:
             hint = (getattr(self, "_price_hints", None) or {}).get(symbol)

@@ -334,6 +334,66 @@ class EntryExitDiscordTests(unittest.TestCase):
             self.assertTrue(line.startswith("submitted BUY SPY"))
             self.assertEqual(sent, [])
 
+    def test_deferred_fill_posts_entry_filled_once_on_reconcile(self):
+        # Submit poll misses the fill (deferred-until-fill, silent);
+        # when reconcile discovers the live position it posts the
+        # ENTRY FILLED alert exactly once, with the parent's actual
+        # avg fill and the armed bracket levels.
+        with tempfile.TemporaryDirectory() as tmp:
+            fake = _FillingIB(auto_fill_parent=False)
+            trader, sent = _trader(tmp, fake)
+            _line, now = self._submit(trader)
+            self.assertEqual(sent, [])
+            parent = trader._scaled_positions["SPY"]["parent_trade"]
+            parent.orderStatus.status = "Filled"
+            parent.orderStatus.filled = 3.0
+            parent.orderStatus.avgFillPrice = 6000.75
+            fake.qty = 3.0
+            trader._manage_scaled_exits(now)
+            # The discovery cycle may also post the missing-stop
+            # SAFETY HALT (protection was absent until restore arms
+            # it); the ENTRY FILLED alert itself must fire exactly once.
+            entries = [s for s in sent if "ENTRY FILLED" in s]
+            self.assertEqual(len(entries), 1)
+            self.assertIn("**ENTRY FILLED** SPY LONG x3 [TTF (MR)]", entries[0])
+            self.assertIn("Fill: 6000.75", entries[0])
+            self.assertIn("SL: 5994.00", entries[0])
+            self.assertIn("TP1: 6006.00", entries[0])
+            self.assertIn("TP2: 6012.00", entries[0])
+            self.assertTrue(trader._trades[-1]["entry_discord_notified"])
+            # Later cycles never re-post the entry.
+            trader._manage_scaled_exits(now)
+            self.assertEqual(len([s for s in sent if "ENTRY FILLED" in s]), 1)
+
+    def test_deferred_fill_posts_once_across_restart_recovery(self):
+        # Deferred fill, then a restart before reconcile: recovery
+        # discovery posts ENTRY FILLED once (fill from the live
+        # position's average cost, levels from the journal), persists
+        # the flag, and a second restart stays silent.
+        with tempfile.TemporaryDirectory() as tmp:
+            fake1 = _FillingIB(auto_fill_parent=False)
+            trader1, sent1 = _trader(tmp, fake1)
+            self._submit(trader1)
+            self.assertEqual(sent1, [])
+            self.assertFalse(trader1._trades[-1]["entry_discord_notified"])
+
+            fake2 = _FillingIB()
+            fake2.qty = 3.0
+            trader2, sent2 = _trader(tmp, fake2)
+            trader2._manage_scaled_exits(datetime(2026, 12, 10, 10, 1, tzinfo=ET))
+            entries2 = [s for s in sent2 if "ENTRY FILLED" in s]
+            self.assertEqual(len(entries2), 1)
+            self.assertIn("**ENTRY FILLED** SPY LONG x3 [TTF (MR)]", entries2[0])
+            self.assertIn("Fill: 6000.50", entries2[0])
+            self.assertIn("TP1: 6006.00", entries2[0])
+            self.assertTrue(trader2._trades[-1]["entry_discord_notified"])
+
+            fake3 = _FillingIB()
+            fake3.qty = 3.0
+            trader3, sent3 = _trader(tmp, fake3)
+            trader3._manage_scaled_exits(datetime(2026, 12, 10, 10, 2, tzinfo=ET))
+            self.assertEqual([s for s in sent3 if "ENTRY FILLED" in s], [])
+
     def test_tp1_fill_notifies_with_leg_and_daily_pnl(self):
         with tempfile.TemporaryDirectory() as tmp:
             fake = _FillingIB()
