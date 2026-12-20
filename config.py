@@ -102,6 +102,11 @@ STALE_BAR_MAX_AGE_SECONDS = 90
 
 DISCORD_WEBHOOK = os.getenv("DISCORD_WEBHOOK_URL", "")
 DISCORD_WEBHOOK_URL = DISCORD_WEBHOOK
+# Optional rich-embed thumbnails for entry alerts (env only; empty =
+# omitted cleanly). The trader re-reads the env at send time, so these
+# import-time values are only the fallback.
+DISCORD_LONG_THUMBNAIL_URL = os.getenv("DISCORD_LONG_THUMBNAIL_URL", "")
+DISCORD_SHORT_THUMBNAIL_URL = os.getenv("DISCORD_SHORT_THUMBNAIL_URL", "")
 
 # --- Smart anti-overtrading defaults (settings.json overrides these). ---
 # 3 = 1 active trade per index (MES/MNQ/M2K independently); 1 = global lock.

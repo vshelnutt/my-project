@@ -514,13 +514,18 @@ Manual: dashboard button / `POST /api/eod/generate-send`, or
 IBKR-dependent reruns must run unsandboxed (sandbox cannot reach port 4002).
 
 **Discord is trades-only** (2026-12-20): the webhook receives solely
-`trader.py` lifecycle events — `ENTRY FILLED` (symbol, LONG/SHORT,
-`TTF (MR)`/`Donchian (Trend)`, qty, fill, SL, TP1, TP2), `EXIT —`
-TP1/TP2/Stop Loss/Runner/Flatten legs (leg PnL + running daily PnL:
-IBKR today figure, journal fallback), and `SAFETY HALT` (daily-loss
-`_trip` once per episode, drawdown-shield latch once, missing
-protective stop once per episode) — plus this EOD recap. A deferred
-entry (submit poll missed the fill) posts its `ENTRY FILLED` once
+`trader.py` lifecycle events as rich embeds — entry (`🚨 MES Long @
+<fill>`, emerald `0x22C55E` LONG / crimson `0xEF4444` SHORT; 🎯 TP1/TP2
+pts, 🏃 runner trail/active-stop, 🛑 stop pts, 💡 setup summary,
+📊 regime · ADX15 · ATR15% · qty; footer `🤖 HAL RSI-3000 · Paper
+Mode · Not financial advice` + ISO timestamp; optional
+`DISCORD_LONG/SHORT_THUMBNAIL_URL` env thumbnail, omitted when unset),
+exit (`✅ TP1/TP2 Hit`, `🛑 Stop Loss`, `🏁 Runner Exit`/`Flatten`,
+green/red by leg PnL; leg PnL, remaining open, daily PnL), and
+`⚠️ Safety Halt` (amber `0xF59E0B`: daily-loss `_trip` once per
+episode, drawdown-shield latch once, missing protective stop once
+per episode) — plus this EOD recap (already embeds). A deferred
+entry (submit poll missed the fill) posts its entry embed once
 when reconcile discovers the live position, latched by the journal
 `entry_discord_notified` flag (restart recovery re-posts only when
 that flag is False/legacy, never for already-notified entries).
@@ -566,7 +571,7 @@ concurrency toggle offers 1 Global / per-index caps.
 
 ## Tests & Restart Checklist
 
-- Full suite: `./venv/bin/pytest -q` — 494 passed at the last full
+- Full suite: `./venv/bin/pytest -q` — 502 passed at the last full
   run (2026-12-20). Focused files: `tests/test_backtest.py` (offline loader,
   cache roundtrip, sweep/validate/regime grids, settings-hash checks),
   `tests/test_guardrails.py` (bracket/watchdog/flat-lock), `test_trend_protection.py`
@@ -584,7 +589,8 @@ concurrency toggle offers 1 Global / per-index caps.
   ACTIVE_SYMBOLS settings+trader+dashboard wiring, sweep gates),
   `test_discord_notifications.py` (scanner alerts + SKIP_* denials never
   post; filled + deferred-fill-discovered entries, TP/SL/runner/flatten
-  exits, drawdown/daily-loss/missing-stop halts post exactly once;
+  exits, drawdown/daily-loss/missing-stop halts post exactly once as
+  rich embeds — webhook payload title/color/description/footer asserted;
   EOD recap has no skip dumps).
 - Known wrinkle resolved: `test_pnl_and_reconcile`'s CT-day test stamps from
   the real clock; the fix (`_subscribe_pnl(now)` stamping the resolved
@@ -698,7 +704,7 @@ concurrency toggle offers 1 Global / per-index caps.
   `--symbol-breakdown` (MNQ-led in-sample; see Backtester). Restart
   dashboard + scanner Monday to pick up the code; watch for
   `SKIP_STALE_DATA` on feed stalls and `BRACKET_WATCHDOG` lines.
-- Discord trades-only cleanup shipped (2026-12-20, tests 494 passed;
+- Discord trades-only cleanup shipped (2026-12-20, tests 502 passed;
   `settings.json` UNTOUCHED, sha256 `d640626e…` before/after):
   `alerts.send_alert` is console-only (no webhook for master/MACD/
   trendline/RSI/Donchian candidates), the EOD Discord recap drops the

@@ -84,6 +84,7 @@ from __future__ import annotations
 import json
 import logging
 import math
+import os
 import time
 from datetime import datetime, timedelta
 from pathlib import Path
@@ -98,6 +99,8 @@ from config import (
     CME_EXCHANGE,
     CONFLUENCE_MIN_SCORE,
     DIRECTION_LOSS_STRIKE_LIMIT,
+    DISCORD_LONG_THUMBNAIL_URL,
+    DISCORD_SHORT_THUMBNAIL_URL,
     DISCORD_WEBHOOK,
     EMA_SLOPE_ATR_MULTIPLIER,
     ENABLE_DYNAMIC_TP2,
@@ -868,6 +871,160 @@ def missing_stop_detail(symbol, side, quantity) -> str:
 def format_missing_stop_discord(symbol, side, quantity) -> str:
     """Discord body for the missing-protective-stop watchdog. Pure formatter."""
     return format_safety_halt_discord(missing_stop_detail(symbol, side, quantity))
+
+
+# --- Rich Discord embeds (pro trading-feed style) -------------------
+# Entry: emerald LONG / crimson SHORT. Exit: green/red by leg PnL.
+# Safety halt: amber. Builders are pure (no I/O); _notify_* supplies
+# live context (regime hints, trail, mode, thumbnail) at send time.
+
+DISCORD_COLOR_LONG = 0x22C55E
+DISCORD_COLOR_SHORT = 0xEF4444
+DISCORD_COLOR_HALT = 0xF59E0B
+
+EXIT_DISCORD_TITLES = {
+    "TP1": "✅ {root} TP1 Hit @ {price}",
+    "TP2": "✅ {root} TP2 Hit @ {price}",
+    "STOP": "🛑 {root} Stop Loss @ {price}",
+    "RUNNER": "🏁 {root} Runner Exit @ {price}",
+    "FLATTEN": "🏁 {root} Flatten @ {price}",
+}
+
+
+def _discord_root(symbol) -> str:
+    return SYMBOLS.get(symbol) or str(symbol or "")
+
+
+def _discord_ts(timestamp=None) -> str:
+    if timestamp is None:
+        return datetime.now(ET).isoformat()
+    if isinstance(timestamp, datetime):
+        return timestamp.isoformat()
+    return str(timestamp)
+
+
+def _discord_footer(timestamp=None, mode=None) -> dict:
+    text = f"🤖 HAL RSI-3000 · Not financial advice · {_discord_ts(timestamp)}"
+    if mode:
+        text = f"🤖 HAL RSI-3000 · {mode} Mode · Not financial advice · {_discord_ts(timestamp)}"
+    return {"text": text}
+
+
+def _discord_profit_pts(level, fill_price, side_label) -> float | None:
+    try:
+        level_f = float(level)
+        fill_f = float(fill_price)
+    except (TypeError, ValueError):
+        return None
+    return (fill_f - level_f) if side_label == "SHORT" else (level_f - fill_f)
+
+
+def _discord_pts_text(level, fill_price, side_label) -> str:
+    pts = _discord_profit_pts(level, fill_price, side_label)
+    return "n/a" if pts is None else f"{pts:+.2f}"
+
+
+def strategy_setup_summary(strategy_tag, side) -> str:
+    """One-line 💡 setup summary for an entry embed."""
+    if str(strategy_tag or "").strip().upper() == TREND_DONCHIAN_STRATEGY:
+        return "Donchian Breakout (T3), riding 15m trend momentum"
+    if _discord_side_label(side) == "SHORT":
+        return "RSI Mean-Reversion (TTF), fading overbought 9-EMA stretch"
+    return "RSI Mean-Reversion (TTF), fading oversold 9-EMA stretch"
+
+
+def build_entry_embed(symbol, side, strategy_tag, quantity, fill_price, stop_price, tp1_price, tp2_price, trail_pct=None, regime_label=None, adx15=None, atr15_pct=None, timestamp=None, mode=None, thumbnail_url=None) -> dict:
+    """Rich ENTRY embed for a filled entry. Pure builder (no I/O)."""
+    side_label = _discord_side_label(side)
+    root = _discord_root(symbol)
+    try:
+        qty = int(round(float(quantity)))
+    except (TypeError, ValueError):
+        qty = 0
+    try:
+        trail = float(trail_pct) if trail_pct is not None else None
+    except (TypeError, ValueError):
+        trail = None
+    runner_line = (
+        f"🏃 Runner: 1 contract (trail {trail:g}% / active stop)"
+        if trail
+        else "🏃 Runner: 1 contract (active stop)"
+    )
+    adx_text = "n/a"
+    try:
+        if adx15 is not None:
+            adx_text = f"{float(adx15):.1f}"
+    except (TypeError, ValueError):
+        adx_text = "n/a"
+    atr_text = "n/a"
+    try:
+        if atr15_pct is not None:
+            atr_text = f"{float(atr15_pct):.2f}%"
+    except (TypeError, ValueError):
+        atr_text = "n/a"
+    description = "\n".join(
+        [
+            f"🎯 TP1 {_discord_price(tp1_price)} ({_discord_pts_text(tp1_price, fill_price, side_label)} pts)",
+            f"🎯 TP2 {_discord_price(tp2_price)} ({_discord_pts_text(tp2_price, fill_price, side_label)} pts)",
+            runner_line,
+            f"🛑 Stop {_discord_price(stop_price)} ({_discord_pts_text(stop_price, fill_price, side_label)} pts)",
+            f"💡 {strategy_setup_summary(strategy_tag, side)}",
+            f"📊 Regime: {regime_label or 'n/a'} · ADX15 {adx_text} · ATR15% {atr_text} · Qty {qty}",
+        ]
+    )
+    side_word = "Short" if side_label == "SHORT" else "Long" if side_label == "LONG" else side_label
+    embed: dict = {
+        "title": f"🚨 {root} {side_word} @ {_discord_price(fill_price)}",
+        "color": DISCORD_COLOR_SHORT if side_label == "SHORT" else DISCORD_COLOR_LONG,
+        "description": description,
+        "timestamp": _discord_ts(timestamp),
+        "footer": _discord_footer(timestamp, mode),
+    }
+    url = str(thumbnail_url or "").strip()
+    if url:
+        embed["thumbnail"] = {"url": url}
+    return embed
+
+
+def build_exit_embed(symbol, kind, quantity, price, pnl, daily_pnl=None, remaining_qty=None, timestamp=None) -> dict:
+    """Rich EXIT embed for one recorded exit leg. Pure builder (no I/O)."""
+    root = _discord_root(symbol)
+    kind_key = str(kind or "").strip().upper()
+    template = EXIT_DISCORD_TITLES.get(kind_key, "✅ {root} {kind} @ {price}")
+    title = template.format(root=root, kind=kind_key, price=_discord_price(price))
+    try:
+        pnl_value = float(pnl)
+    except (TypeError, ValueError):
+        pnl_value = 0.0
+    lines = [f"Leg PnL: {_discord_money(pnl)}"]
+    if remaining_qty is not None:
+        try:
+            remaining = int(round(float(remaining_qty)))
+        except (TypeError, ValueError):
+            remaining = None
+        if remaining is not None:
+            noun = "contract" if remaining == 1 else "contracts"
+            lines.append(f"Remaining open: {remaining} {noun}")
+    if daily_pnl is not None:
+        lines.append(f"Daily PnL: {_discord_money(daily_pnl)}")
+    return {
+        "title": title,
+        "color": DISCORD_COLOR_LONG if pnl_value >= 0 else DISCORD_COLOR_SHORT,
+        "description": "\n".join(lines),
+        "timestamp": _discord_ts(timestamp),
+        "footer": _discord_footer(timestamp),
+    }
+
+
+def build_safety_halt_embed(detail, timestamp=None) -> dict:
+    """Rich SAFETY HALT embed (amber). Pure builder (no I/O)."""
+    return {
+        "title": "⚠️ Safety Halt",
+        "color": DISCORD_COLOR_HALT,
+        "description": str(detail),
+        "timestamp": _discord_ts(timestamp),
+        "footer": _discord_footer(timestamp),
+    }
 
 
 def filter_alerts_by_mode(alerts, mode) -> list[dict]:
@@ -1943,6 +2100,13 @@ class PaperTrader:
         if not math.isfinite(self._max_loss) or self._max_loss <= 0:
             self._max_loss = float(MAX_DAILY_LOSS)
         self._strategy_mode = normalize_strategy_mode(active.get("STRATEGY_MODE"))
+        # Regime label context for entry embeds (display only).
+        try:
+            self._trend_adx_min = float(active.get("TREND_ADX_MIN", 30.0))
+        except (TypeError, ValueError):
+            self._trend_adx_min = 30.0
+        if not math.isfinite(self._trend_adx_min):
+            self._trend_adx_min = 30.0
         try:
             self._max_account_drawdown_pct = float(
                 active.get("MAX_ACCOUNT_DRAWDOWN_PCT", MAX_ACCOUNT_DRAWDOWN_PCT)
@@ -3266,6 +3430,7 @@ class PaperTrader:
             self._notify_exit_filled(
                 symbol, kind, int(qty), float(price),
                 float(leg.get("pnl") or 0), when,
+                remaining_qty=max(0, int(trade.get("quantity") or 0) - exited),
             )
             return trade if closed else None
         except Exception:
@@ -3871,6 +4036,7 @@ class PaperTrader:
             self._notify_entry_filled(
                 symbol, side, leg_tag, quantity,
                 float(fill_price), float(stop), float(tp1), float(tp2),
+                trail_pct=float(trail_pct) if trail_pct is not None else self._trail_pct_for(),
             )
         return (
             f"submitted {side} {symbol} {quantity}@{fill_price} MKT "
@@ -4574,40 +4740,108 @@ class PaperTrader:
                     continue
         return total if seen else None
 
-    def _notify_entry_filled(self, symbol, side, strategy_tag, quantity, fill_price, stop_price, tp1_price, tp2_price) -> None:
-        """One Discord alert for a filled entry bracket. Best-effort."""
+    def _discord_mode_label(self) -> str:
+        """Paper/Live label for entry embed footers (paper accounts are DU*)."""
+        account = str(getattr(self, "account", "") or "")
+        if account.startswith("D"):
+            return "Paper"
+        if account.startswith("U"):
+            return "Live"
+        return "Paper/Live"
+
+    def _discord_thumbnail_url(self, side) -> str:
+        """Optional entry thumbnail: instance override, then env, then config."""
+        side_label = _discord_side_label(side)
+        attr = (
+            "discord_long_thumbnail_url" if side_label == "LONG" else "discord_short_thumbnail_url"
+        )
+        env_key = (
+            "DISCORD_LONG_THUMBNAIL_URL" if side_label == "LONG" else "DISCORD_SHORT_THUMBNAIL_URL"
+        )
+        configured = str(getattr(self, attr, "") or "").strip()
+        if configured:
+            return configured
+        from_env = str(os.getenv(env_key) or "").strip()
+        if from_env:
+            return from_env
+        fallback = DISCORD_LONG_THUMBNAIL_URL if side_label == "LONG" else DISCORD_SHORT_THUMBNAIL_URL
+        return str(fallback or "").strip()
+
+    def _dispatch_discord(self, text: str, embed: dict | None = None) -> bool:
+        """Send via _send_discord_text, tolerating one-arg test doubles."""
         try:
-            self._send_discord_text(
+            return bool(self._send_discord_text(text, embed))
+        except TypeError:
+            return bool(self._send_discord_text(text))
+
+    def _notify_entry_filled(self, symbol, side, strategy_tag, quantity, fill_price, stop_price, tp1_price, tp2_price, trail_pct=None) -> None:
+        """One Discord entry embed for a filled entry bracket. Best-effort."""
+        try:
+            adx15 = self._live_adx15(symbol)
+            atr15_pct = self._live_atr15_pct(symbol)
+            try:
+                from regime import display_regime
+
+                regime_label = display_regime(
+                    adx15, atr15_pct, float(getattr(self, "_trend_adx_min", 30.0))
+                )
+            except Exception:
+                regime_label = None
+            if trail_pct is None:
+                state = (getattr(self, "_scaled_positions", None) or {}).get(symbol) or {}
+                trail_pct = state.get("trail_pct_effective", state.get("trail_pct"))
+            embed = build_entry_embed(
+                symbol, side, strategy_tag, quantity,
+                fill_price, stop_price, tp1_price, tp2_price,
+                trail_pct=trail_pct,
+                regime_label=regime_label,
+                adx15=adx15,
+                atr15_pct=atr15_pct,
+                mode=self._discord_mode_label(),
+                thumbnail_url=self._discord_thumbnail_url(side),
+            )
+            self._dispatch_discord(
                 format_trade_entry_discord(
                     symbol, side, strategy_tag, quantity,
                     fill_price, stop_price, tp1_price, tp2_price,
-                )
+                ),
+                embed,
             )
         except Exception:
             log.debug("Entry Discord alert failed for %s", symbol, exc_info=True)
 
-    def _notify_exit_filled(self, symbol, kind, quantity, price, pnl, when=None) -> None:
-        """One Discord alert for a recorded exit leg. Best-effort."""
+    def _notify_exit_filled(self, symbol, kind, quantity, price, pnl, when=None, remaining_qty=None) -> None:
+        """One Discord exit embed for a recorded exit leg. Best-effort."""
         try:
-            self._send_discord_text(
+            daily_pnl = self._discord_daily_pnl(when)
+            embed = build_exit_embed(
+                symbol, kind, quantity, price, pnl,
+                daily_pnl=daily_pnl, remaining_qty=remaining_qty, timestamp=when,
+            )
+            self._dispatch_discord(
                 format_trade_exit_discord(
                     symbol, kind, quantity, price, pnl,
-                    daily_pnl=self._discord_daily_pnl(when),
-                )
+                    daily_pnl=daily_pnl,
+                ),
+                embed,
             )
         except Exception:
             log.debug("Exit Discord alert failed for %s %s", symbol, kind, exc_info=True)
 
     def _notify_safety_halt(self, detail: str) -> None:
-        """One Discord alert for a critical safety halt. Best-effort."""
+        """One Discord safety-halt embed for a critical halt. Best-effort."""
         try:
-            self._send_discord_text(format_safety_halt_discord(detail))
+            self._dispatch_discord(
+                format_safety_halt_discord(detail),
+                build_safety_halt_embed(detail),
+            )
         except Exception:
             log.debug("Safety-halt Discord alert failed", exc_info=True)
 
-    def _send_discord_text(self, text: str) -> bool:
-        """Best-effort plain-text Discord post for trade lifecycle events.
+    def _send_discord_text(self, text: str, embed: dict | None = None) -> bool:
+        """Best-effort Discord post for trade lifecycle events.
 
+        Posts a rich embed when one is supplied, else plain content.
         Never raises: a notification failure must not disturb bracket
         management. The webhook resolves from ``discord_webhook_url``
         (tests/embedders), then the ``DISCORD_WEBHOOK_URL`` env/config
@@ -4619,7 +4853,8 @@ class PaperTrader:
         try:
             import requests
 
-            response = requests.post(webhook, json={"content": str(text)}, timeout=5)
+            payload = {"embeds": [embed]} if embed else {"content": str(text)}
+            response = requests.post(webhook, json=payload, timeout=5)
             return int(response.status_code) < 400
         except Exception:
             log.debug("Discord notification failed", exc_info=True)
@@ -4767,6 +5002,9 @@ class PaperTrader:
                 float(state.get("stop_price_initial") or state.get("stop_price") or 0),
                 float(state.get("tp1_price") or 0),
                 float(state.get("tp2_price") or 0),
+                trail_pct=float(
+                    state.get("trail_pct_effective") or state.get("trail_pct") or 0
+                ),
             )
             try:
                 open_trade = self._open_journal_trade(symbol)
