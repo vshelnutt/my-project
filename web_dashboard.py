@@ -21,7 +21,7 @@ from jinja2 import Environment, FileSystemLoader, select_autoescape
 import eod_chart
 from config import FUTURE_MULTIPLIER, FUTURE_TICK, IB_PAPER_PORT, MAX_DAILY_LOSS_USD, SYMBOLS, TRADE_SYMBOLS
 from regime import display_regime
-from settings_store import ET, empty_state, load_settings, normalize_strategy_mode, read_state, request_flatten, save_settings
+from settings_store import ET, active_symbol_roots, empty_state, load_settings, normalize_strategy_mode, normalize_symbol_overrides, read_state, request_flatten, save_settings
 
 CT_ZONE = ZoneInfo("America/Chicago")
 
@@ -308,10 +308,23 @@ def _visible_state(state: dict) -> dict:
             )
         except (TypeError, ValueError):
             _trend_adx_min = 30.0
-        for row in state["symbols"].values():
+        # Per-symbol overrides + active gate (SYMBOL_OVERRIDES /
+        # ACTIVE_SYMBOLS): annotate each card row so the UI can show
+        # disabled symbols and their effective trend-ADX threshold.
+        _active_roots = set(active_symbol_roots(_settings))
+        _overrides = normalize_symbol_overrides(_settings.get("SYMBOL_OVERRIDES"))
+        for _name, row in state["symbols"].items():
             if isinstance(row, dict):
+                _root = SYMBOLS.get(str(_name))
+                _override = _overrides.get(_root or "") or {}
+                row["active"] = _root in _active_roots
+                row["symbol_override"] = dict(_override)
+                try:
+                    _row_trend_adx = float(_override.get("TREND_ADX_MIN", _trend_adx_min))
+                except (TypeError, ValueError):
+                    _row_trend_adx = _trend_adx_min
                 row["regime"] = display_regime(
-                    row.get("adx15"), row.get("atr15_pct"), _trend_adx_min
+                    row.get("adx15"), row.get("atr15_pct"), _row_trend_adx
                 )
                 if row.get("trend15") not in ("UP", "DOWN"):
                     row["trend15"] = None

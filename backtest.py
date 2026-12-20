@@ -5228,6 +5228,203 @@ def format_symbol_walkforward(rows: list[dict], meta: dict | None = None, info: 
     return "\n".join(lines)
 
 
+# --- Per-symbol parameter sweep (--sweep-symbol-params) ---
+# MES/M2K run at roughly 40% lower percentage volatility than MNQ, so
+# the MNQ-proven 0.30% bracket / 0.15% ATR floor may be too wide/strict
+# for them. The sweep varies MR bracket (stop = TP2, TP1 at half, one
+# runner, trail from settings) x ATR15% floor x Donchian ADX minimum
+# per symbol independently (mode both; trend legs keep the validated
+# TREND_* bracket inside simulate_portfolio). Promotion gates:
+SYMBOL_PARAM_BRACKETS = (0.18, 0.22, 0.25, 0.30)
+SYMBOL_PARAM_ATR_FLOORS = (0.08, 0.10, 0.12, 0.15)
+SYMBOL_PARAM_TREND_ADX = (25.0, 28.0, 30.0)
+SYMBOL_PARAM_MIN_IS_PF = 1.20
+SYMBOL_PARAM_MIN_OOS_PF = 1.25
+SYMBOL_PARAM_MIN_TRADES_PER_HALF = 15
+
+
+def symbol_param_cell_passes(periods: dict) -> bool:
+    """Strict both-halves promotion gate for one sweep cell's periods."""
+    periods = periods or {}
+    is_s = periods.get("is") or {}
+    oos_s = periods.get("oos") or {}
+    return (
+        int(is_s.get("trades") or 0) >= SYMBOL_PARAM_MIN_TRADES_PER_HALF
+        and int(oos_s.get("trades") or 0) >= SYMBOL_PARAM_MIN_TRADES_PER_HALF
+        and float(is_s.get("profit_factor") or 0.0) > SYMBOL_PARAM_MIN_IS_PF
+        and float(oos_s.get("profit_factor") or 0.0) > SYMBOL_PARAM_MIN_OOS_PF
+    )
+
+
+def rank_symbol_param_cells(cells: list[dict], top_n: int = 5) -> list[dict]:
+    """Passing cells ranked by OOS PF (then Full Net), at most ``top_n``."""
+    passing = [cell for cell in (cells or []) if symbol_param_cell_passes(cell.get("periods"))]
+    return sorted(
+        passing,
+        key=lambda cell: (
+            float(((cell.get("periods") or {}).get("oos") or {}).get("profit_factor") or 0.0),
+            float(((cell.get("periods") or {}).get("full") or {}).get("net_pnl") or 0.0),
+        ),
+        reverse=True,
+    )[:top_n]
+
+
+def run_symbol_param_sweep(
+    frames: dict[str, pd.DataFrame],
+    settings: dict,
+    *,
+    commission: float = DEFAULT_COMMISSION_PER_CONTRACT,
+    slippage_ticks: int = DEFAULT_SLIPPAGE_TICKS,
+    symbols=("SPY", "IWM"),
+) -> tuple[dict, dict]:
+    """Per-symbol bracket/ATR/ADX grid under current settings (read-only).
+
+    Steps are built once; each symbol (MES/SPY, M2K/IWM) replays
+    independently in mode ``both`` (shared-capacity portfolio restricted
+    to that symbol, protected guards = 2-strike + $750 daily cap from
+    settings). Returns ({root: {"cells", "passing", "total"}}, info)
+    with IS/OOS sliced at the chronological half-session boundary.
+    ``settings.json`` is never written.
+    """
+    from strategies.trend_following import build_symbol_series, donchian_signals
+
+    active = coerce_settings(settings)
+    steps_by_delta = build_sweep_steps(frames, active, deltas=(0.0,))
+    steps = steps_by_delta.get(0.0) or []
+    sessions = sorted({step.time.astimezone(CT).date() for step in steps})
+    half = len(sessions) // 2
+    is_sessions, oos_sessions = sessions[:half], sessions[half:]
+    guards = comparison_modes(active)[1]
+    base_kwargs = _portfolio_kwargs_from_settings(active)
+    results: dict[str, dict] = {}
+    for symbol in symbols:
+        root = SYMBOLS.get(symbol, symbol)
+        symbol_steps = _filter_steps_to_symbols(steps, (symbol,))
+        series = build_symbol_series(frames.get(symbol), symbol)
+        signals_by_adx = {
+            adx_min: donchian_signals(series, adx_min=float(adx_min))
+            for adx_min in SYMBOL_PARAM_TREND_ADX
+        }
+        cells: list[dict] = []
+        total = len(SYMBOL_PARAM_BRACKETS) * len(SYMBOL_PARAM_ATR_FLOORS) * len(SYMBOL_PARAM_TREND_ADX)
+        done = 0
+        for bracket in SYMBOL_PARAM_BRACKETS:
+            for atr_floor in SYMBOL_PARAM_ATR_FLOORS:
+                for adx_min in SYMBOL_PARAM_TREND_ADX:
+                    kwargs = dict(base_kwargs)
+                    kwargs.update(
+                        stop_pct=float(bracket),
+                        target_pct=float(bracket),
+                        atr15_min_pct=float(atr_floor),
+                    )
+                    result, _shield = simulate_portfolio(
+                        symbol_steps,
+                        signals_by_adx[float(adx_min)],
+                        active,
+                        guards,
+                        commission=commission,
+                        slippage_ticks=slippage_ticks,
+                        label=f"{root} stop/TP {bracket:g}% ATR>={atr_floor:g}% ADX>={adx_min:g}",
+                        **kwargs,
+                    )
+                    periods = walkforward_period_stats(result.trades, is_sessions)
+                    cells.append(
+                        {
+                            "root": root,
+                            "symbol": symbol,
+                            "bracket_pct": float(bracket),
+                            "atr_floor_pct": float(atr_floor),
+                            "trend_adx_min": float(adx_min),
+                            "periods": periods,
+                        }
+                    )
+                    done += 1
+                    if done % 12 == 0 or done == total:
+                        print(f"sweep {root}: {done}/{total} cells", flush=True)
+        results[root] = {
+            "cells": cells,
+            "passing": rank_symbol_param_cells(cells),
+            "total": total,
+        }
+    info = {
+        "sessions": sessions,
+        "is_sessions": is_sessions,
+        "oos_sessions": oos_sessions,
+        "boundary": oos_sessions[0] if oos_sessions else None,
+    }
+    return results, info
+
+
+def _cell_line(cell: dict) -> str:
+    periods = cell.get("periods") or {}
+    is_s, oos_s, full_s = periods.get("is") or {}, periods.get("oos") or {}, periods.get("full") or {}
+    return (
+        f"bracket {float(cell.get('bracket_pct') or 0):.2f}%  "
+        f"ATR>={float(cell.get('atr_floor_pct') or 0):.2f}%  "
+        f"ADX>={float(cell.get('trend_adx_min') or 0):g}  |  "
+        f"IS {_fmt_money(float(is_s.get('net_pnl') or 0.0))} PF {_wf_pf(is_s)} ({int(is_s.get('trades') or 0)}t)  "
+        f"OOS {_fmt_money(float(oos_s.get('net_pnl') or 0.0))} PF {_wf_pf(oos_s)} ({int(oos_s.get('trades') or 0)}t)  "
+        f"Full {_fmt_money(float(full_s.get('net_pnl') or 0.0))} PF {_wf_pf(full_s)}"
+    )
+
+
+def format_symbol_param_sweep(results: dict, meta: dict | None = None, info: dict | None = None) -> str:
+    """Top-5 passing parameter sets per symbol for --sweep-symbol-params."""
+    meta = meta or {}
+    info = info or {}
+    is_sessions = info.get("is_sessions") or []
+    oos_sessions = info.get("oos_sessions") or []
+    lines = [
+        "Per-symbol parameter sweep — MES/M2K independently, mode both, current settings otherwise (offline, read-only)",
+        "",
+    ]
+    if meta:
+        if meta.get("source"):
+            lines.append(f"Source: {meta.get('source')}")
+        if meta.get("bars_cache"):
+            lines.append(f"Bars cache: {meta['bars_cache']}")
+        lines.append(
+            f"Commission: ${float(meta.get('commission', DEFAULT_COMMISSION_PER_CONTRACT)):.2f}/contract/side"
+            f"    Slippage: {meta.get('slippage_ticks', DEFAULT_SLIPPAGE_TICKS)} tick adverse"
+        )
+        lines.append(
+            f"settings.json sha256: {str(meta.get('settings_sha256_before') or '')[:12]}"
+            f" (after: {str(meta.get('settings_sha256_after') or '')[:12]})"
+        )
+    if is_sessions and oos_sessions:
+        lines.append(
+            f"Sessions: {len(is_sessions) + len(oos_sessions)} total — "
+            f"IS {len(is_sessions)} ({min(is_sessions)} .. {max(is_sessions)}), "
+            f"OOS {len(oos_sessions)} ({min(oos_sessions)} .. {max(oos_sessions)}); "
+            f"boundary {info.get('boundary')}"
+        )
+    lines.append(
+        f"Promotion gates: IS PF > {SYMBOL_PARAM_MIN_IS_PF:g}, OOS PF > {SYMBOL_PARAM_MIN_OOS_PF:g}, "
+        f">= {SYMBOL_PARAM_MIN_TRADES_PER_HALF} trades per half. Ranked by OOS PF."
+    )
+    lines.append("Bracket = MR stop/TP2 (TP1 half, 1 runner); Donchian legs keep the validated trend bracket.")
+    for root in ("MES", "M2K"):
+        entry = (results or {}).get(root) or {}
+        passing = entry.get("passing") or []
+        lines.append("")
+        lines.append(f"{root} — {len(passing)} passing cell(s) of {entry.get('total', 0)} (top {len(passing)} by OOS PF):")
+        if passing:
+            for rank, cell in enumerate(passing, start=1):
+                lines.append(f"  {rank}. {_cell_line(cell)}")
+        else:
+            lines.append("  none — no parameter set clears both halves; symbol stays disabled under the strict rules.")
+            cells = entry.get("cells") or []
+            if cells:
+                best = max(
+                    cells,
+                    key=lambda c: float(((c.get("periods") or {}).get("oos") or {}).get("profit_factor") or 0.0),
+                )
+                lines.append(f"  best OOS PF regardless of gates: {_cell_line(best)}")
+    lines.append("")
+    lines.append("Read-only: settings.json is never written by this sweep.")
+    return "\n".join(lines)
+
+
 def _trend_period_stats(trades: list) -> dict:
     """IS (May-Sep) / OOS (Oct-Dec) / Full bucket stats for trend rows."""
     is_trades, oos_trades = [], []
@@ -7112,6 +7309,18 @@ def main(argv: list[str] | None = None) -> int:
         ),
     )
     parser.add_argument(
+        "--sweep-symbol-params",
+        action="store_true",
+        help=(
+            "Read-only per-symbol parameter sweep for MES and M2K independently "
+            "(mode both, protected guards incl. daily-loss cap and 2-strike): "
+            "MR bracket stop/TP2 x MIN_ATR15_PCT floor x TREND_ADX_MIN grid, "
+            "IS/OOS walk-forward halves, top 5 passing sets per symbol ranked "
+            "by OOS PF (gates IS PF and OOS PF with a minimum trades per half). "
+            "In-memory settings copies only; settings.json is left untouched"
+        ),
+    )
+    parser.add_argument(
         "--bars-cache",
         default=None,
         help="Override the backtest bar cache path (default: backtest_bars_cache.json in the repo root)",
@@ -7195,6 +7404,8 @@ def main(argv: list[str] | None = None) -> int:
         if args.symbol_breakdown:
             return 1
         if args.symbol_walkforward:
+            return 1
+        if args.sweep_symbol_params:
             return 1
         if args.sweep_core:
             print(format_sweep_core([], meta, total_combos=len(SWEEP_BRACKETS) * len(SWEEP_RSI_DELTAS) * len(SWEEP_MIN_STRETCHES), eligible_combos=0))
@@ -7356,6 +7567,40 @@ def main(argv: list[str] | None = None) -> int:
             }
         print()
         print(format_symbol_walkforward(wf_rows, meta, wf_info))
+        return 0
+
+    if args.sweep_symbol_params:
+        import hashlib
+
+        settings_path = ROOT / "settings.json"
+
+        def _settings_hash() -> str:
+            try:
+                return hashlib.sha256(settings_path.read_bytes()).hexdigest()
+            except OSError:
+                return ""
+
+        hash_before = _settings_hash()
+        sweep_results, sweep_info = run_symbol_param_sweep(
+            frames,
+            settings,
+            commission=args.commission,
+            slippage_ticks=args.slippage_ticks,
+        )
+        meta["settings_sha256_before"] = hash_before
+        meta["settings_sha256_after"] = _settings_hash()
+        cache_meta = _load_cache_meta(
+            Path(args.bars_cache) if args.bars_cache else BACKTEST_BARS_CACHE_PATH
+        )
+        if cache_meta.get("spliced_contracts"):
+            meta["spliced_contracts"] = cache_meta["spliced_contracts"]
+        elif cache_meta.get("contracts"):
+            meta["spliced_contracts"] = {
+                root: [{"local_symbol": label}]
+                for root, label in (cache_meta.get("contracts") or {}).items()
+            }
+        print()
+        print(format_symbol_param_sweep(sweep_results, meta, sweep_info))
         return 0
 
     if args.sweep_portfolio:

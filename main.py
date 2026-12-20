@@ -25,10 +25,10 @@ from data_fetcher import ET, connection_status, fetch_bars, front_contract_label
 from ib_loop import ensure_event_loop
 from macd_curl import scan_macd_curl
 from master_entry import MasterBook, advance_book, entry_views
-from settings_store import assemble_state, consume_flatten, load_settings, read_state, write_state
+from settings_store import assemble_state, consume_flatten, load_settings, read_state, symbol_is_active, symbol_override_for, write_state
 from regime import display_regime
 from signals import donchian_alerts, format_bar_time, format_status_table, scan
-from trader import PaperTrader, filter_alerts_by_mode, format_setup_score, normalize_strategy_mode, rank_signals, select_basket_candidates, select_best_signals
+from trader import PaperTrader, filter_alerts_by_active_symbols, filter_alerts_by_mode, format_setup_score, normalize_strategy_mode, rank_signals, select_basket_candidates, select_best_signals
 from trendline_bounce import scan_trendline
 
 
@@ -337,9 +337,23 @@ def _cycle(book: MasterBook, trader: PaperTrader) -> int:
     trend_live_alerts: list[dict] = []
     if strategy_mode in ("trend_only", "both"):
         try:
-            trend_frames = {symbol: fetch_bars(symbol, 1) for symbol in SYMBOLS}
+            # ACTIVE_SYMBOLS gate + per-symbol TREND_ADX_MIN overrides:
+            # inactive symbols skip the detector entirely; active ones
+            # use their SYMBOL_OVERRIDES row when present.
+            trend_frames = {
+                symbol: fetch_bars(symbol, 1)
+                for symbol in SYMBOLS
+                if symbol_is_active(settings, symbol)
+            }
+            adx_min_by_symbol = {
+                symbol: float(symbol_override_for(settings, symbol)["TREND_ADX_MIN"])
+                for symbol in trend_frames
+                if "TREND_ADX_MIN" in symbol_override_for(settings, symbol)
+            }
             for trend_alert in donchian_alerts(
-                trend_frames, adx_min=float(settings.get("TREND_ADX_MIN", 30.0))
+                trend_frames,
+                adx_min=float(settings.get("TREND_ADX_MIN", 30.0)),
+                adx_min_by_symbol=adx_min_by_symbol or None,
             ):
                 seen_ns = _TREND_SIGNAL_SEEN.get(str(trend_alert["symbol"]), 0)
                 if int(trend_alert["close_ns"]) <= seen_ns:
@@ -350,6 +364,8 @@ def _cycle(book: MasterBook, trader: PaperTrader) -> int:
         except Exception:
             logging.getLogger("scanner").warning("Trend Donchian scan failed", exc_info=True)
     candidates = filter_alerts_by_mode(list(qualifying) + trend_live_alerts, strategy_mode)
+    # Active-symbol gate (trader.process re-checks as defense in depth).
+    candidates = filter_alerts_by_active_symbols(candidates, settings)
     # Open-position side counts from the pre-scan snapshot so the basket
     # cap is visible before ordering; trader.process re-counts live
     # IBKR positions authoritatively and enforces the same cap.

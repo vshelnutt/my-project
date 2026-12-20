@@ -16,6 +16,7 @@ from pathlib import Path
 from zoneinfo import ZoneInfo
 
 from config import (
+    ACTIVE_SYMBOLS,
     ADX15_MAX_THRESHOLD,
     COOLDOWN_LOSS_MINUTES,
     COOLDOWN_WIN_MINUTES,
@@ -42,6 +43,7 @@ from config import (
     SESSION_WINDOWS,
     STOP_LOSS_PCT,
     STRATEGY_MODE,
+    SYMBOL_OVERRIDES,
     TAKE_PROFIT_PCT,
     TRAIL_PCT,
     TREND_ADX_MIN,
@@ -83,6 +85,8 @@ DEFAULTS = {
     "SESSION_WINDOWS": [list(pair) for pair in SESSION_WINDOWS],
     "ENABLE_EMA_SLOPE_FILTER": bool(ENABLE_EMA_SLOPE_FILTER),
     "ENABLE_DYNAMIC_TP2": bool(ENABLE_DYNAMIC_TP2),
+    "SYMBOL_OVERRIDES": {root: dict(row) for root, row in (SYMBOL_OVERRIDES or {}).items()},
+    "ACTIVE_SYMBOLS": list(ACTIVE_SYMBOLS),
     "DISCORD_WEBHOOK_URL": "",
 }
 
@@ -115,6 +119,8 @@ _ALIASES = {
     "SESSION_WINDOWS": ("session_windows", "entry_session_windows"),
     "ENABLE_EMA_SLOPE_FILTER": ("enable_ema_slope_filter",),
     "ENABLE_DYNAMIC_TP2": ("enable_dynamic_tp2", "dynamic_tp2"),
+    "SYMBOL_OVERRIDES": ("symbol_overrides",),
+    "ACTIVE_SYMBOLS": ("active_symbols",),
     "DISCORD_WEBHOOK_URL": ("discord_webhook_url", "discord_webhook"),
 }
 _HHMM_RE = re.compile(r"^([01]\d|2[0-3]):[0-5]\d$")
@@ -294,6 +300,140 @@ def _session_windows_value(raw_value, strict: bool) -> list:
             )
         cleaned.append([str(start).strip(), str(end).strip()])
     return cleaned
+
+
+# --- Per-symbol overrides + active-symbol gate ---
+# Roots are canonical; equity labels (SPY/QQQ/IWM) are accepted and
+# normalized to their CME root (MES/MNQ/M2K).
+FUTURE_ROOTS = ("MES", "MNQ", "M2K")
+_ROOT_BY_ANY = {
+    "MES": "MES", "MNQ": "MNQ", "M2K": "M2K",
+    "SPY": "MES", "QQQ": "MNQ", "IWM": "M2K",
+}
+# field -> (lo, hi) validation ranges for SYMBOL_OVERRIDES entries.
+SYMBOL_OVERRIDE_RANGES = {
+    "STOP_LOSS_PCT": (0.01, 2.0),
+    "TAKE_PROFIT_PCT": (0.01, 2.0),
+    "MIN_ATR15_PCT": (0.0, 2.0),
+    "TREND_ADX_MIN": (0.0, 100.0),
+}
+
+
+def root_for_symbol(value) -> str | None:
+    """CME root (MES/MNQ/M2K) for a root or equity label, or None."""
+    if value is None:
+        return None
+    return _ROOT_BY_ANY.get(str(value).strip().upper())
+
+
+def _active_symbols_value(raw_value, strict: bool) -> list:
+    """Normalize ACTIVE_SYMBOLS to root list; [] means all enabled."""
+    if raw_value is None:
+        return []
+    if isinstance(raw_value, str):
+        items = [part.strip() for part in raw_value.split(",")]
+    elif isinstance(raw_value, (list, tuple, set)):
+        items = list(raw_value)
+    else:
+        return _fail(strict, "ACTIVE_SYMBOLS must be a list of futures roots", [])
+    cleaned: list[str] = []
+    for item in items:
+        if item is None or (isinstance(item, str) and not item.strip()):
+            continue
+        root = root_for_symbol(item)
+        if root is None:
+            if strict:
+                raise ValueError(f"ACTIVE_SYMBOLS entry {item!r} is not MES/MNQ/M2K")
+            continue  # coerce: drop the bad entry, keep the valid roots
+        if root not in cleaned:
+            cleaned.append(root)
+    return cleaned
+
+
+def normalize_active_symbols(raw) -> list:
+    """Coerced ACTIVE_SYMBOLS ([] = all enabled)."""
+    return _active_symbols_value(raw, False)
+
+
+def _symbol_overrides_value(raw_value, strict: bool) -> dict:
+    """Normalize SYMBOL_OVERRIDES to {root: {field: float}}."""
+    if raw_value is None:
+        return {}
+    if not isinstance(raw_value, dict):
+        return _fail(strict, "SYMBOL_OVERRIDES must be an object keyed by futures root", {})
+    cleaned: dict[str, dict[str, float]] = {}
+    for key, entry in raw_value.items():
+        root = root_for_symbol(key)
+        if root is None:
+            if strict:
+                raise ValueError(f"SYMBOL_OVERRIDES key {key!r} is not MES/MNQ/M2K")
+            continue  # coerce: drop the bad root, keep the valid rows
+        if not isinstance(entry, dict):
+            if strict:
+                raise ValueError(f"SYMBOL_OVERRIDES[{root}] must be an object")
+            continue
+        row: dict[str, float] = {}
+        for field, value in entry.items():
+            canonical = str(field).strip().upper()
+            # Accept the lowercase spellings of the override fields too.
+            canonical = {
+                "STOP_PCT": "STOP_LOSS_PCT",
+                "TARGET_PCT": "TAKE_PROFIT_PCT",
+            }.get(canonical, canonical)
+            if canonical not in SYMBOL_OVERRIDE_RANGES:
+                if strict:
+                    raise ValueError(
+                        f"SYMBOL_OVERRIDES[{root}] field {field!r} is not supported"
+                    )
+                continue
+            lo, hi = SYMBOL_OVERRIDE_RANGES[canonical]
+            try:
+                number = float(value)
+            except (TypeError, ValueError):
+                if strict:
+                    raise ValueError(f"SYMBOL_OVERRIDES[{root}].{canonical} must be a number")
+                continue
+            if not math.isfinite(number) or number < lo or number > hi:
+                if strict:
+                    raise ValueError(
+                        f"SYMBOL_OVERRIDES[{root}].{canonical} must be between {lo} and {hi}"
+                    )
+                continue
+            row[canonical] = round(float(number), 4)
+        cleaned[root] = row
+    return cleaned
+
+
+def normalize_symbol_overrides(raw) -> dict:
+    """Coerced SYMBOL_OVERRIDES ({root: {field: float}})."""
+    return _symbol_overrides_value(raw, False)
+
+
+def active_symbol_roots(settings: dict | None) -> list:
+    """Enabled roots for a settings dict; all three when gate is empty."""
+    active = normalize_active_symbols((settings or {}).get("ACTIVE_SYMBOLS"))
+    if not active and isinstance(settings, dict):
+        active = normalize_active_symbols(settings.get("active_symbols"))
+    return list(active) if active else list(FUTURE_ROOTS)
+
+
+def symbol_override_for(settings: dict | None, symbol) -> dict:
+    """Override row for an equity symbol or root ({} when none)."""
+    root = root_for_symbol(symbol)
+    if root is None or not isinstance(settings, dict):
+        return {}
+    overrides = normalize_symbol_overrides(
+        settings.get("SYMBOL_OVERRIDES") or settings.get("symbol_overrides")
+    )
+    return dict(overrides.get(root) or {})
+
+
+def symbol_is_active(settings: dict | None, symbol) -> bool:
+    """True when ``symbol`` (equity label or root) passes ACTIVE_SYMBOLS."""
+    root = root_for_symbol(symbol)
+    if root is None:
+        return False
+    return root in active_symbol_roots(settings)
 
 
 def _number(raw: dict, key: str, lo: float, hi: float, default: float, strict: bool) -> float:
@@ -535,6 +675,19 @@ def interpret_settings(raw: dict | None, *, strict: bool) -> dict:
         strict,
     )
 
+    # Per-symbol overrides + active gate: absent keys default to
+    # no-overrides / all-enabled in both modes (rollout-safe for older
+    # settings files, same rule as STRATEGY_MODE); present-but-invalid
+    # values fail strict validation.
+    raw_overrides, overrides_present = _pick(
+        source, "SYMBOL_OVERRIDES", *_ALIASES["SYMBOL_OVERRIDES"]
+    )
+    symbol_overrides = (
+        _symbol_overrides_value(raw_overrides, strict) if overrides_present else {}
+    )
+    raw_active, active_present = _pick(source, "ACTIVE_SYMBOLS", *_ALIASES["ACTIVE_SYMBOLS"])
+    active_symbols = _active_symbols_value(raw_active, strict) if active_present else []
+
     raw_webhook, _ = _pick(source, "DISCORD_WEBHOOK_URL", *_ALIASES["DISCORD_WEBHOOK_URL"])
     webhook = _webhook_value(raw_webhook, strict)
 
@@ -564,6 +717,8 @@ def interpret_settings(raw: dict | None, *, strict: bool) -> dict:
         "SESSION_WINDOWS": session_windows,
         "ENABLE_EMA_SLOPE_FILTER": bool(enable_ema_slope),
         "ENABLE_DYNAMIC_TP2": bool(enable_dynamic_tp2),
+        "SYMBOL_OVERRIDES": symbol_overrides,
+        "ACTIVE_SYMBOLS": active_symbols,
         "DISCORD_WEBHOOK_URL": webhook,
     }
     for canonical, aliases in _ALIASES.items():
@@ -620,6 +775,8 @@ _CANONICAL_KEYS = {
     "SESSION_WINDOWS",
     "ENABLE_EMA_SLOPE_FILTER",
     "ENABLE_DYNAMIC_TP2",
+    "SYMBOL_OVERRIDES",
+    "ACTIVE_SYMBOLS",
     "DISCORD_WEBHOOK_URL",
 }
 

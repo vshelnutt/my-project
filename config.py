@@ -163,6 +163,22 @@ STRATEGY_MODE = "mr_only"
 # Minimum last-completed 15m ADX(14) for trend (Donchian) entries; the
 # backtest tightening grid's sole both-halves passer sat at 30.
 TREND_ADX_MIN = 30.0
+# Per-symbol overrides (settings.json SYMBOL_OVERRIDES, keyed by CME root
+# MES/MNQ/M2K) and the active-symbol gate (ACTIVE_SYMBOLS, roots; empty
+# or absent = all three trade). Override fields: STOP_LOSS_PCT /
+# TAKE_PROFIT_PCT (MR bracket; TP1 stays at half target), MIN_ATR15_PCT
+# (MR vol floor), TREND_ADX_MIN (Donchian gate). Trend legs always keep
+# the validated TREND_* bracket; overrides never change it. Code
+# defaults here are empty/all so behavior is unchanged until
+# settings.json opts in (see the 2026-12-19 promotion in AGENTS.md).
+SYMBOL_OVERRIDES = {}
+ACTIVE_SYMBOLS = []
+SYMBOL_OVERRIDE_FIELDS = (
+    "STOP_LOSS_PCT",
+    "TAKE_PROFIT_PCT",
+    "MIN_ATR15_PCT",
+    "TREND_ADX_MIN",
+)
 
 # --- Paper trading. Disabled by default. ---
 # settings.json is the live switch. This constant is only the default.

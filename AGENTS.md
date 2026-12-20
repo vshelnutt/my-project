@@ -99,7 +99,10 @@ default 3; **1 = global lock**), `MAX_CONCURRENT_SAME_SIDE=1`,
 `COOLDOWN_LOSS_MINUTES=20`, `COOLDOWN_WIN_MINUTES=5`,
 `MAX_DAILY_LOSS_USD=750` ($750 daily-loss kill; legacy `MAX_DAILY_LOSS`
 alias carries the same value), `STRATEGY_MODE=both` (code fallback
-`mr_only`; dashboard header toggle saves live), `TREND_ADX_MIN=30`.
+`mr_only`; dashboard header toggle saves live), `TREND_ADX_MIN=30`,
+`ACTIVE_SYMBOLS=["MNQ"]` (2026-12-19 promotion: MES/M2K failed the
+strict both-halves sweep gates — see Backtester — so Monday paper
+trades MNQ only; `SYMBOL_OVERRIDES={}` ready in settings/code).
 
 Symbols/ticks/multipliers: MES tick 0.25 × $5/pt, MNQ tick 0.25 × $2/pt,
 M2K tick 0.10 × $5/pt. Front month rolls when expiry is within
@@ -382,6 +385,19 @@ or `--fetch-ibkr` is passed, so a down gateway can never hang a run.
   in both halves on a real IS sample, but IS trade counts are thin
   (sparse substitute-contract Dec–Apr data) — forward paper evidence
   still governs any MNQ-only restriction; no live change made.
+- `--sweep-symbol-params`: per-symbol grid (MES, M2K independently,
+  mode both, protected guards incl. $750 cap + 2-strike) over MR
+  bracket stop/TP2 {0.18, 0.22, 0.25, 0.30}% × ATR floor {0.08, 0.10,
+  0.12, 0.15}% × TREND_ADX_MIN {25, 28, 30} (48 cells/symbol; trend
+  legs keep the validated TREND_* bracket). Promotion gates IS
+  PF>1.20 + OOS PF>1.25 + ≥15 trades/half, ranked by OOS PF. First
+  run (2026-12-19, same 241-session split): **zero passing cells for
+  both symbols** — MES best-OOS cell (0.25%/0.15%/28) IS +$757 PF 1.55
+  on 9t (fails count) / OOS +$1,487 PF 1.20 (fails PF); M2K best
+  (0.18%/0.08%/30) IS −$49 PF 0.89 (8t) / OOS +$1,133 PF 1.26 (75t).
+  Per the strict rules MES/M2K stay disabled (`ACTIVE_SYMBOLS=["MNQ"]`
+  in settings.json) with the override mechanism ready; revisit only
+  with fresh forward data, not a wider in-sample grid.
 
 - `--fetch-ibkr` pulls `--days` calendar days of `useRTH=False` 1m bars on
   read-only client 99 (7-day chunks) into gitignored
@@ -543,7 +559,8 @@ concurrency toggle offers 1 Global / per-index caps.
   `test_operational_upgrades.py` (SKIP_STALE_DATA guard + ordering,
   bracket-integrity watchdog, skip/slippage telemetry, EOD recap
   section, symbol-breakdown + symbol-walkforward aggregation,
-  `backtest.py --help` render regression).
+  `backtest.py --help` render regression, SYMBOL_OVERRIDES /
+  ACTIVE_SYMBOLS settings+trader+dashboard wiring, sweep gates).
 - Known wrinkle resolved: `test_pnl_and_reconcile`'s CT-day test stamps from
   the real clock; the fix (`_subscribe_pnl(now)` stamping the resolved
   instant) is committed in `trader.py` (2026-12-19), so fresh checkouts pass
@@ -632,6 +649,20 @@ concurrency toggle offers 1 Global / per-index caps.
   border, regime pill, ADX/ATR/trend/RSI metrics line, position bracket
   grid or waiting banner, rules legend). Restart dashboard + scanner
   Monday to pick up the card code (cap value reloads live).
+- Per-symbol overrides + MNQ-only Monday gate shipped (2026-12-19,
+  tests 471 passed): `SYMBOL_OVERRIDES` (root-keyed STOP/TP2, ATR
+  floor, TREND_ADX_MIN) + `ACTIVE_SYMBOLS` wired through config,
+  settings_store (canonical keys + aliases, strict/coerce),
+  signals (`donchian_alerts(adx_min_by_symbol)`), trader (MR bracket
+  + ATR floor per symbol, trend bracket untouched, active filter in
+  main + process, snapshot exposure), main (inactive symbols skip
+  the Donchian detector), dashboard (card `active`/`symbol_override`
+  annotation, per-symbol regime ADX floor, saves preserve keys).
+  Sweep proof below: NO MES/M2K cell passed (IS PF>1.20 + OOS PF>1.25
+  + ≥15 trades/half), so `settings.json` now carries
+  `ACTIVE_SYMBOLS=["MNQ"]` only — every other Monday value identical
+  (diff = new keys only). Restart dashboard + scanner Monday to pick
+  up the code; the ACTIVE_SYMBOLS value itself reloads each cycle.
 - Operational upgrades shipped with `settings.json` UNTOUCHED
   (2026-12-19, tests 454 passed; hash `11fd37c9…` before/after):
   SKIP_STALE_DATA 90s guard (code constant, auto-resume), bracket-
@@ -656,7 +687,9 @@ concurrency toggle offers 1 Global / per-index caps.
   same-direction loss, `SKIP_BASKET_RANK` on simultaneous same-direction
   setups (slope token stays dark while the filter is off),
   `SKIP_STALE_DATA` if a symbol's 1m feed stalls >90s inside a window
-  (entries resume on the next fresh bar), and any `BRACKET_WATCHDOG`
+  (entries resume on the next fresh bar), NO MES/M2K entries at all
+  (`ACTIVE_SYMBOLS=["MNQ"]` — scanner log shows the active-filter
+  line; cards show MES/M2K inactive), and any `BRACKET_WATCHDOG`
   missing-stop warning + Discord alert; confirm the EOD recap carries
   the Regime Gates & Slippage section;
   (3) judge the promoted config on forward paper evidence only — no

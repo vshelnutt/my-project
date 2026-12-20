@@ -98,6 +98,10 @@ class SettingsTests(unittest.TestCase):
                 "ENABLE_DYNAMIC_TP2",
                 "enable_dynamic_tp2",
                 "dynamic_tp2",
+                "SYMBOL_OVERRIDES",
+                "symbol_overrides",
+                "ACTIVE_SYMBOLS",
+                "active_symbols",
                 "DISCORD_WEBHOOK_URL",
                 "discord_webhook_url",
                 "discord_webhook",
@@ -136,6 +140,8 @@ class SettingsTests(unittest.TestCase):
         self.assertEqual(loaded["SESSION_WINDOWS"], [])
         self.assertTrue(loaded["ENABLE_EMA_SLOPE_FILTER"])
         self.assertTrue(loaded["ENABLE_DYNAMIC_TP2"])
+        self.assertEqual(loaded["SYMBOL_OVERRIDES"], {})
+        self.assertEqual(loaded["ACTIVE_SYMBOLS"], [])  # empty = all enabled
         self.assertEqual(loaded["EMA_SLOPE_ATR_MULTIPLIER"], 0.2)
         self.assertEqual(loaded["ema_slope_atr_multiplier"], 0.2)
         self.assertEqual(loaded["slope_atr_multiplier"], 0.2)

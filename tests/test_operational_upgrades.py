@@ -664,6 +664,248 @@ class SymbolWalkforwardTests(unittest.TestCase):
         self.assertIn("15%", output)
 
 
+class SymbolOverrideSettingsTests(unittest.TestCase):
+    def test_normalize_roots_aliases_and_fields(self):
+        from settings_store import normalize_active_symbols, normalize_symbol_overrides
+
+        self.assertEqual(normalize_active_symbols(["SPY", "MNQ", "MNQ"]), ["MES", "MNQ"])
+        self.assertEqual(normalize_active_symbols("MES, m2k"), ["MES", "M2K"])
+        self.assertEqual(normalize_active_symbols([]), [])
+        self.assertEqual(normalize_active_symbols(None), [])
+        overrides = normalize_symbol_overrides(
+            {
+                "SPY": {"stop_pct": 0.22, "TAKE_PROFIT_PCT": 0.25, "MIN_ATR15_PCT": 0.10},
+                "M2K": {"TREND_ADX_MIN": 28},
+                "BOGUS": {"STOP_LOSS_PCT": 0.2},
+            }
+        )
+        self.assertEqual(overrides["MES"]["STOP_LOSS_PCT"], 0.22)
+        self.assertEqual(overrides["MES"]["TAKE_PROFIT_PCT"], 0.25)
+        self.assertEqual(overrides["M2K"], {"TREND_ADX_MIN": 28.0})
+        self.assertNotIn("BOGUS", overrides)
+
+    def test_strict_rejects_bad_override_and_active(self):
+        from settings_store import load_settings, validate_settings
+
+        with tempfile.TemporaryDirectory() as tmp:
+            base = load_settings(Path(tmp) / "settings.json")
+        with self.assertRaises(ValueError):
+            validate_settings({**base, "SYMBOL_OVERRIDES": {"XX": {"STOP_LOSS_PCT": 0.2}}})
+        with self.assertRaises(ValueError):
+            validate_settings({**base, "SYMBOL_OVERRIDES": {"MES": {"STOP_LOSS_PCT": 9.9}}})
+        with self.assertRaises(ValueError):
+            validate_settings({**base, "SYMBOL_OVERRIDES": {"MES": {"NOPE": 1.0}}})
+        with self.assertRaises(ValueError):
+            validate_settings({**base, "ACTIVE_SYMBOLS": ["DOG"]})
+        cleaned = validate_settings(
+            {
+                **base,
+                "SYMBOL_OVERRIDES": {"MES": {"STOP_LOSS_PCT": 0.22, "TAKE_PROFIT_PCT": 0.22, "MIN_ATR15_PCT": 0.1, "TREND_ADX_MIN": 28.0}},
+                "ACTIVE_SYMBOLS": ["MNQ", "MES"],
+            }
+        )
+        self.assertEqual(cleaned["ACTIVE_SYMBOLS"], ["MNQ", "MES"])
+        self.assertEqual(cleaned["SYMBOL_OVERRIDES"]["MES"]["MIN_ATR15_PCT"], 0.1)
+
+    def test_save_preserves_overrides_on_unrelated_update(self):
+        from settings_store import load_settings, save_settings
+
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "settings.json"
+            save_settings(
+                {
+                    "SYMBOL_OVERRIDES": {"MES": {"STOP_LOSS_PCT": 0.22, "TAKE_PROFIT_PCT": 0.22, "MIN_ATR15_PCT": 0.1, "TREND_ADX_MIN": 28.0}},
+                    "ACTIVE_SYMBOLS": ["MNQ"],
+                },
+                path=path,
+            )
+            save_settings({"RSI_OVERSOLD": 31}, path=path)
+            loaded = load_settings(path)
+            self.assertEqual(loaded["RSI_OVERSOLD"], 31)
+            self.assertEqual(loaded["ACTIVE_SYMBOLS"], ["MNQ"])
+            self.assertEqual(loaded["SYMBOL_OVERRIDES"]["MES"]["STOP_LOSS_PCT"], 0.22)
+
+    def test_helpers_active_and_override_lookup(self):
+        from settings_store import active_symbol_roots, symbol_is_active, symbol_override_for
+
+        settings = {
+            "ACTIVE_SYMBOLS": ["MNQ"],
+            "SYMBOL_OVERRIDES": {"MES": {"STOP_LOSS_PCT": 0.22}},
+        }
+        self.assertEqual(active_symbol_roots(settings), ["MNQ"])
+        self.assertTrue(symbol_is_active(settings, "QQQ"))
+        self.assertTrue(symbol_is_active(settings, "MNQ"))
+        self.assertFalse(symbol_is_active(settings, "SPY"))
+        self.assertEqual(active_symbol_roots({}), ["MES", "MNQ", "M2K"])
+        self.assertEqual(symbol_override_for(settings, "SPY"), {"STOP_LOSS_PCT": 0.22})
+        self.assertEqual(symbol_override_for(settings, "QQQ"), {})
+
+
+class SymbolOverrideTraderTests(unittest.TestCase):
+    def test_filter_alerts_by_active_symbols(self):
+        from trader import filter_alerts_by_active_symbols
+
+        alerts = [{"symbol": "SPY"}, {"symbol": "QQQ"}, {"symbol": "IWM"}, {"note": "x"}]
+        kept = filter_alerts_by_active_symbols(alerts, {"ACTIVE_SYMBOLS": ["MNQ"]})
+        self.assertEqual([a.get("symbol") for a in kept], ["QQQ", None])
+        self.assertEqual(len(filter_alerts_by_active_symbols(alerts, {})), 4)
+        self.assertEqual(len(filter_alerts_by_active_symbols(alerts, None)), 4)
+
+    def test_bracket_pcts_override_mr_only_not_trend(self):
+        from trader import bracket_pcts_for_alert
+
+        override = {"STOP_LOSS_PCT": 0.22, "TAKE_PROFIT_PCT": 0.22}
+        mr = bracket_pcts_for_alert(
+            {"strategy": "MR"}, 0.30, 0.30, 0.0, symbol_override=override
+        )
+        self.assertEqual(mr, (0.22, 0.22, 0.0))
+        trend = bracket_pcts_for_alert(
+            {"strategy": "TREND_DONCHIAN"}, 0.30, 0.30, 0.0, symbol_override=override
+        )
+        self.assertEqual(trend, (0.40, 0.60, 0.30))
+        plain = bracket_pcts_for_alert({"strategy": "MR"}, 0.30, 0.30, 0.0)
+        self.assertEqual(plain, (0.30, 0.30, 0.0))
+
+    def test_atr_floor_override_relaxes_mes_gate(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            trader = _trader(tmp)
+            trader._max_shares = 1  # sentinel past the regime gates
+            trader._min_atr15_pct = 0.15
+            trader._atr15_pct_hints = {"SPY": 0.12}
+            moment = at(10, 0)
+            blocked = trader._consider("SPY", "BUY", _alert(moment), moment, 0.0)
+            self.assertIn("SKIP_LOW_ATR_REGIME", blocked)
+            trader._symbol_overrides = {"MES": {"MIN_ATR15_PCT": 0.10}}
+            passed = trader._consider("SPY", "BUY", _alert(moment), moment, 0.0)
+            self.assertNotIn("SKIP_LOW_ATR_REGIME", passed)
+            self.assertIn("exactly 3", passed)
+            self.assertEqual(trader.ib.trades, [])
+
+    def test_snapshot_exposes_active_and_overrides(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            trader = PaperTrader(
+                journal_path=Path(tmp) / "trade_journal.json",
+                cooldown_path=Path(tmp) / "cooldown_state.json",
+            )
+            trader._active_roots = ["MNQ"]
+            trader._symbol_overrides = {"MES": {"STOP_LOSS_PCT": 0.22}}
+            snap = trader.snapshot()
+            self.assertEqual(snap["active_symbols"], ["MNQ"])
+            self.assertEqual(snap["symbol_overrides"], {"MES": {"STOP_LOSS_PCT": 0.22}})
+
+
+class DonchianAdxOverrideTests(unittest.TestCase):
+    def test_per_symbol_adx_min_passed_to_detector(self):
+        from unittest import mock
+
+        import signals as signals_mod
+
+        calls = []
+
+        def fake_series(frame, symbol):
+            return {
+                "close1": pd.Series([100.0] * 60),
+                "high1": pd.Series([101.0] * 60),
+                "low1": pd.Series([99.0] * 60),
+                "adx15": [35.0],
+                "atr15_pct": [0.2],
+            }
+
+        def fake_signals(bundle, adx_min=30.0):
+            calls.append(float(adx_min))
+            return [
+                {
+                    "direction": "LONG",
+                    "reference_price": 100.0,
+                    "time": at(10, 0),
+                    "close_ns": 1,
+                }
+            ]
+
+        frame = pd.DataFrame({"date": pd.date_range("2026-12-14", periods=60, freq="min", tz="UTC")})
+        with (
+            mock.patch.object(signals_mod, "build_symbol_series", fake_series),
+            mock.patch.object(signals_mod, "donchian_signals", fake_signals),
+        ):
+            alerts = signals_mod.donchian_alerts(
+                {"SPY": frame, "QQQ": frame},
+                adx_min=30.0,
+                adx_min_by_symbol={"MES": 25.0},
+            )
+        self.assertEqual(calls, [25.0, 30.0])  # SPY via root MES override, QQQ global
+        self.assertEqual(len(alerts), 2)
+        spy_alert = next(a for a in alerts if a["symbol"] == "SPY")
+        self.assertIn("ADX15>= 25", spy_alert["note"])
+
+
+class SymbolParamSweepGateTests(unittest.TestCase):
+    def _periods(self, is_pf, oos_pf, is_n=20, oos_n=20):
+        return {
+            "is": {"trades": is_n, "profit_factor": is_pf, "net_pnl": 100.0},
+            "oos": {"trades": oos_n, "profit_factor": oos_pf, "net_pnl": 200.0},
+            "full": {"trades": is_n + oos_n, "profit_factor": 1.5, "net_pnl": 300.0},
+        }
+
+    def test_gate_boundaries_are_strict(self):
+        from backtest import symbol_param_cell_passes
+
+        self.assertTrue(symbol_param_cell_passes(self._periods(1.21, 1.26)))
+        self.assertFalse(symbol_param_cell_passes(self._periods(1.20, 1.26)))
+        self.assertFalse(symbol_param_cell_passes(self._periods(1.21, 1.25)))
+        self.assertFalse(symbol_param_cell_passes(self._periods(1.21, 1.26, is_n=14)))
+        self.assertFalse(symbol_param_cell_passes(self._periods(1.21, 1.26, oos_n=14)))
+
+    def test_rank_passing_by_oos_pf_top5(self):
+        from backtest import rank_symbol_param_cells
+
+        cells = [
+            {"bracket_pct": 0.18, "periods": self._periods(1.3, 1.4)},
+            {"bracket_pct": 0.22, "periods": self._periods(1.3, 2.1)},
+            {"bracket_pct": 0.25, "periods": self._periods(1.1, 3.0)},  # IS gate fails
+            {"bracket_pct": 0.30, "periods": self._periods(1.4, 1.8)},
+        ]
+        ranked = rank_symbol_param_cells(cells)
+        self.assertEqual([c["bracket_pct"] for c in ranked], [0.22, 0.30, 0.18])
+        self.assertEqual(rank_symbol_param_cells(cells, top_n=2)[0]["bracket_pct"], 0.22)
+
+
+class DashboardOverrideAnnotationTests(unittest.TestCase):
+    def test_visible_state_annotates_active_and_override(self):
+        from unittest import mock
+
+        import web_dashboard
+        from settings_store import coerce_settings
+
+        settings = coerce_settings({})
+        settings.update(
+            {
+                "ACTIVE_SYMBOLS": ["MNQ"],
+                "SYMBOL_OVERRIDES": {"MES": {"TREND_ADX_MIN": 25.0}},
+                "TREND_ADX_MIN": 30.0,
+            }
+        )
+        synthetic = {
+            "timestamp": "2026-12-22 10:15:00 ET",
+            "settings": settings,
+            "symbols": {
+                "SPY": {"rsi": {"1": 50.0}, "price": {"1": 6000.0}, "adx15": 27.0, "atr15_pct": 0.5, "trend15": "UP"},
+                "QQQ": {"rsi": {"1": 50.0}, "price": {"1": 25000.0}, "adx15": 27.0, "atr15_pct": 0.5, "trend15": "UP"},
+            },
+            "paper": {"positions": [], "fills": []},
+            "recent_alerts": [],
+            "active_alerts": [],
+        }
+        with mock.patch.object(web_dashboard, "load_settings", return_value=dict(settings)):
+            state = web_dashboard._visible_state(dict(synthetic))
+        self.assertFalse(state["symbols"]["SPY"]["active"])
+        self.assertTrue(state["symbols"]["QQQ"]["active"])
+        self.assertEqual(state["symbols"]["SPY"]["symbol_override"], {"TREND_ADX_MIN": 25.0})
+        # SPY regime uses its 25.0 override floor (ADX 27 -> STRONG TREND);
+        # QQQ keeps the global 30.0 (ADX 27 -> TRANSITION ZONE).
+        self.assertEqual(state["symbols"]["SPY"]["regime"], "STRONG TREND")
+        self.assertEqual(state["symbols"]["QQQ"]["regime"], "TRANSITION ZONE")
+
+
 if __name__ == "__main__":
     unittest.main()
 

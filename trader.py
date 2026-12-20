@@ -139,7 +139,7 @@ from data_fetcher import ET, contract_label, resolve_front_contract
 from ib_loop import ensure_event_loop
 from indicators import ema_last, ema_slope_blocked
 from nightly_review import TRACKED_SKIP_TOKENS, normalize_skip_counts, skip_token_for_line, summarize_slippage
-from settings_store import ROOT, coerce_settings, hhmm_minutes, load_settings, normalize_strategy_mode
+from settings_store import ROOT, active_symbol_roots, coerce_settings, hhmm_minutes, load_settings, normalize_strategy_mode, normalize_symbol_overrides, symbol_override_for
 from strategies.trend_following import TREND_STOP_PCT, TREND_TARGET_PCT, TREND_TRAIL_PCT
 
 log = logging.getLogger("scanner.trader")
@@ -794,16 +794,43 @@ def filter_alerts_by_mode(alerts, mode) -> list[dict]:
     ]
 
 
-def bracket_pcts_for_alert(alert: dict, stop_pct, target_pct, trail_pct) -> tuple[float, float, float]:
+def bracket_pcts_for_alert(alert: dict, stop_pct, target_pct, trail_pct, symbol_override: dict | None = None) -> tuple[float, float, float]:
     """(stop %, target %, trail %) for one alert's strategy leg.
 
     Trend (Donchian) legs use the validated trend bracket (stop 0.40%,
-    target 0.60% with TP1 at half, runner trail 0.30%); MR legs use the
-    configured settings bracket unchanged.
+    target 0.60% with TP1 at half, runner trail 0.30%) — per-symbol
+    overrides never change it. MR legs use the configured settings
+    bracket, with STOP_LOSS_PCT / TAKE_PROFIT_PCT replaced by the
+    symbol's SYMBOL_OVERRIDES row when present (TP1 stays at half the
+    target via scaled_bracket_prices).
     """
     if alert_strategy(alert) == TREND_DONCHIAN_STRATEGY:
         return float(TREND_STOP_PCT), float(TREND_TARGET_PCT), float(TREND_TRAIL_PCT)
-    return float(stop_pct), float(target_pct), float(trail_pct)
+    override = symbol_override or {}
+    return (
+        float(override.get("STOP_LOSS_PCT", stop_pct)),
+        float(override.get("TAKE_PROFIT_PCT", target_pct)),
+        float(trail_pct),
+    )
+
+
+def filter_alerts_by_active_symbols(alerts, settings: dict | None) -> list[dict]:
+    """Alerts whose symbol passes ACTIVE_SYMBOLS (empty/absent = all).
+
+    Defense in depth behind main.py's identical filter (mirrors the
+    STRATEGY_MODE double gate): inactive-symbol alerts never reach
+    basket ranking or _consider. Alerts without a symbol pass through
+    (intent parsing downstream rejects them as before).
+    """
+    roots = set(active_symbol_roots(settings))
+    if len(roots) >= 3:
+        return list(alerts or [])
+    kept: list[dict] = []
+    for alert in alerts or []:
+        root = SYMBOLS.get(str(alert.get("symbol") or "")) if isinstance(alert, dict) else None
+        if root is None or root in roots:
+            kept.append(alert)
+    return kept
 
 
 def intent_from_alert(alert: dict) -> tuple[str, str] | None:
@@ -1758,6 +1785,10 @@ class PaperTrader:
         # Last completed 15m ATR(14) percent hints, same feeders, for
         # the SKIP_LOW_ATR_REGIME minimum-volatility floor.
         self._atr15_pct_hints: dict[str, float] = {}
+        # Per-symbol overrides + active gate (refreshed from settings
+        # each process() cycle; defaults = no overrides, all active).
+        self._symbol_overrides: dict[str, dict] = {}
+        self._active_roots: list[str] = ["MES", "MNQ", "M2K"]
         # Latest 1m bar-open timestamps per symbol (fed by main.py from
         # the scan rows and by process() from alerts) for the
         # SKIP_STALE_DATA guard. ``bar_time_provider`` (callable/dict)
@@ -1878,6 +1909,8 @@ class PaperTrader:
         if not math.isfinite(self._min_atr15_pct) or self._min_atr15_pct < 0:
             self._min_atr15_pct = float(MIN_ATR15_PCT)
         self._session_windows = session_windows_from(active)
+        self._symbol_overrides = normalize_symbol_overrides(active.get("SYMBOL_OVERRIDES"))
+        self._active_roots = active_symbol_roots(active)
 
         current = now or datetime.now(ET)
         self._roll_halt_day(current)
@@ -2029,6 +2062,16 @@ class PaperTrader:
                 mode_now, len(alerts) - len(filtered_alerts),
             )
         alerts = filtered_alerts
+        # Active-symbol gate (defense in depth behind main.py): alerts
+        # for symbols outside ACTIVE_SYMBOLS never reach the basket.
+        active_filtered = filter_alerts_by_active_symbols(alerts, active)
+        if len(active_filtered) != len(alerts):
+            log.info(
+                "ACTIVE_SYMBOLS=%s: filtered %d alert(s) before basket",
+                ",".join(getattr(self, "_active_roots", []) or []),
+                len(alerts) - len(active_filtered),
+            )
+        alerts = active_filtered
         open_counts = self._open_side_counts()
         alerts, basket_skipped = select_basket_candidates(
             alerts,
@@ -2198,6 +2241,11 @@ class PaperTrader:
             "daily_slippage": summarize_slippage(
                 getattr(self, "_trades", []) or [], day=self._ct_today()
             ),
+            "active_symbols": list(getattr(self, "_active_roots", []) or []),
+            "symbol_overrides": {
+                root: dict(row)
+                for root, row in (getattr(self, "_symbol_overrides", None) or {}).items()
+            },
             "stale_bar_max_age_seconds": float(STALE_BAR_MAX_AGE_SECONDS),
             "tracked_skip_tokens": list(TRACKED_SKIP_TOKENS),
         }
@@ -3302,8 +3350,15 @@ class PaperTrader:
         tick = FUTURE_TICK.get(root, 0.01)
         strategy_tag = alert_strategy(alert)
         is_trend = strategy_tag == TREND_DONCHIAN_STRATEGY
+        # Per-symbol override row (process()-refreshed; {} in direct
+        # _consider tests unless seeded). MR bracket + ATR floor only;
+        # trend legs keep the validated trend bracket/gates.
+        symbol_override = dict(
+            (getattr(self, "_symbol_overrides", None) or {}).get(root) or {}
+        )
         stop_pct_leg, target_pct_leg, trail_pct_leg = bracket_pcts_for_alert(
-            alert, self._stop_pct, self._target_pct, self._trail_pct
+            alert, self._stop_pct, self._target_pct, self._trail_pct,
+            symbol_override=symbol_override,
         )
         if reference:
             # Entry is a MARKET order, so there is no limit offset to
@@ -3378,7 +3433,12 @@ class PaperTrader:
         )
         atr_reason = None if is_trend else low_atr_regime_reason(
             self._live_atr15_pct(symbol, alert),
-            getattr(self, "_min_atr15_pct", float(MIN_ATR15_PCT)),
+            float(
+                symbol_override.get(
+                    "MIN_ATR15_PCT",
+                    getattr(self, "_min_atr15_pct", float(MIN_ATR15_PCT)),
+                )
+            ),
         )
         # Stale-data guard (SKIP_STALE_DATA): only during active entry
         # windows — the MR session windows when configured, else the

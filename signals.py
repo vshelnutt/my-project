@@ -408,7 +408,11 @@ def scan(now=None, settings: dict | None = None) -> tuple[list[dict], list[dict]
     return rows, alerts
 
 
-def donchian_alerts(frames_1m_by_symbol: dict, adx_min: float = 30.0) -> list[dict]:
+def donchian_alerts(
+    frames_1m_by_symbol: dict,
+    adx_min: float = 30.0,
+    adx_min_by_symbol: dict | None = None,
+) -> list[dict]:
     """Latest T3 Donchian breakout alert per symbol from live 1m frames.
 
     Runs the offline ``strategies.trend_following`` detector over each
@@ -420,14 +424,22 @@ def donchian_alerts(frames_1m_by_symbol: dict, adx_min: float = 30.0) -> list[di
     shared guardrail confluence check passes by design (the detector's
     TRENDING + ADX gates are this leg's entry proof, not the MR
     confluence latch).
+
+    ``adx_min_by_symbol`` carries per-symbol TREND_ADX_MIN overrides
+    (keyed by equity label or CME root, from settings SYMBOL_OVERRIDES);
+    symbols without an entry fall back to ``adx_min``.
     """
     alerts: list[dict] = []
+    overrides = adx_min_by_symbol or {}
     for symbol, frame in (frames_1m_by_symbol or {}).items():
         if frame is None or getattr(frame, "empty", True):
             continue
+        symbol_adx_min = float(
+            overrides.get(symbol, overrides.get(SYMBOLS.get(symbol, ""), adx_min))
+        )
         try:
             bundle = build_symbol_series(frame, symbol)
-            signals = donchian_signals(bundle, adx_min=float(adx_min))
+            signals = donchian_signals(bundle, adx_min=symbol_adx_min)
         except Exception:
             log.debug("Donchian signal build failed for %s", symbol, exc_info=True)
             continue
@@ -453,7 +465,7 @@ def donchian_alerts(frames_1m_by_symbol: dict, adx_min: float = 30.0) -> list[di
                 "timeframe": 5,
                 "note": (
                     f"TREND_DONCHIAN T3 20-bar Donchian breakout "
-                    f"(ADX15>= {float(adx_min):g})"
+                    f"(ADX15>= {symbol_adx_min:g})"
                 ),
                 "reference_price": float(latest["reference_price"]),
                 "bar_time": latest["time"],

@@ -7,9 +7,9 @@
   "TAKE_PROFIT_PCT": 0.3,
   "TRAIL_PCT": 0.0,
   "MAX_DAILY_LOSS_USD": 750.0,
-  "MAX_DAILY_LOSS": 750.0,
   "STRATEGY_MODE": "both",
   "TREND_ADX_MIN": 30.0,
+  "MAX_ACCOUNT_DRAWDOWN_PCT": 15.0,
   "MAX_CONCURRENT_POSITIONS": 2,
   "MAX_CONCURRENT_SAME_SIDE": 1,
   "COOLDOWN_LOSS_MINUTES": 20,
@@ -33,12 +33,18 @@
   ],
   "ENABLE_EMA_SLOPE_FILTER": false,
   "ENABLE_DYNAMIC_TP2": false,
+  "SYMBOL_OVERRIDES": {},
+  "ACTIVE_SYMBOLS": [
+    "MNQ"
+  ],
   "DISCORD_WEBHOOK_URL": "",
   "order_qty": 3,
   "stop_pct": 0.3,
   "target_pct": 0.3,
   "trail_pct": 0.0,
   "trailing_pct": 0.0,
+  "max_account_drawdown_pct": 15.0,
+  "MAX_DAILY_LOSS": 750.0,
   "max_daily_loss_usd": 750.0,
   "max_daily_loss": 750.0,
   "strategy_mode": "both",
@@ -91,6 +97,10 @@
   "enable_ema_slope_filter": false,
   "enable_dynamic_tp2": false,
   "dynamic_tp2": false,
+  "symbol_overrides": {},
+  "active_symbols": [
+    "MNQ"
+  ],
   "discord_webhook_url": "",
   "discord_webhook": ""
 }
