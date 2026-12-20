@@ -71,6 +71,11 @@ from backtest import (
     _trade_bucket_stats,
     _pattern_stats,
     _trade_leg_pattern,
+    SESSION_SCHEDULES,
+    _clock,
+    _session_schedule_settings,
+    format_session_hours_check,
+    run_session_hours_check,
     contract_roll_instant,
     format_promoted_diagnostic,
     format_promoted_validation,
@@ -1925,6 +1930,140 @@ class SweepCoreMainTests(unittest.TestCase):
         self.assertIn("Max DD", text)
         after = settings_path.read_bytes() if settings_path.exists() else None
         self.assertEqual(before, after)
+
+
+class SessionHoursCheckTests(unittest.TestCase):
+    """--session-hours-check: overrideable clock, schedule pins, runner smoke."""
+
+    def _frame(self, stamps_ct):
+        stamps = pd.DatetimeIndex(stamps_ct).tz_localize("America/Chicago").tz_convert("UTC")
+        return pd.DataFrame(
+            {
+                "date": stamps,
+                "open": 6000.0,
+                "high": 6000.5,
+                "low": 5999.5,
+                "close": 6000.0,
+            }
+        )
+
+    def test_clock_defaults_legacy_and_override_widens(self):
+        frame = self._frame(
+            [
+                "2026-05-31 20:00",  # Sunday evening CT (weekend)
+                "2026-06-01 01:59",  # Monday 02:00 close, overnight
+                "2026-06-01 09:00",  # Monday RTH
+                "2026-06-02 16:30",  # Tuesday evening, after RTH clock
+            ]
+        )
+        frames = {"QQQ": frame}
+        default = [stamp.tz_convert("America/Chicago") for stamp in _clock(frames)]
+        self.assertEqual(len(default), 1)
+        self.assertEqual((default[0].hour, default[0].minute), (9, 1))
+        wide = [stamp.tz_convert("America/Chicago") for stamp in _clock(frames, 0, 1439, True)]
+        self.assertEqual(len(wide), 4)
+        london = [stamp.tz_convert("America/Chicago") for stamp in _clock(frames, 120, 915, False)]
+        self.assertEqual(
+            [(s.hour, s.minute) for s in london],
+            [(2, 0), (9, 1)],
+        )
+
+    def test_schedule_specs_pin_windows_and_halt_exclusion(self):
+        self.assertEqual([s["key"] for s in SESSION_SCHEDULES], ["S1", "S2", "S3"])
+        by_key = {s["key"]: s for s in SESSION_SCHEDULES}
+        self.assertIsNone(by_key["S1"]["session_windows"])
+        self.assertIsNone(by_key["S1"]["trend_windows"])
+        self.assertFalse(by_key["S1"]["globex_day"])
+        self.assertEqual(
+            by_key["S2"]["mr_windows"],
+            ((120, 300), (530, 690), (810, 885)),
+        )
+        self.assertEqual(by_key["S2"]["mr_windows"], by_key["S2"]["trend_windows"])
+        self.assertTrue(by_key["S3"]["globex_day"])
+        self.assertTrue(by_key["S3"]["include_weekends"])
+        for spec in SESSION_SCHEDULES:
+            for windows in (spec.get("mr_windows"), spec.get("trend_windows")):
+                if not windows:
+                    continue
+                for start, end in windows:
+                    self.assertFalse(start <= 16 * 60 + 30 <= end)
+
+    def test_schedule_settings_copy_overrides_without_mutating_input(self):
+        import copy
+
+        from backtest import coerce_settings
+
+        pinned = coerce_settings(
+            {
+                "SESSION_WINDOWS": [["08:50", "11:30"], ["13:30", "14:45"]],
+                "RTH_START_CT": "08:45",
+                "RTH_END_CT": "14:55",
+                "session_windows": [["08:50", "11:30"], ["13:30", "14:45"]],
+                "MR_REQUIRE_3INDEX_CONFLUENCE": True,
+            }
+        )
+        before = copy.deepcopy(pinned)
+        by_key = {s["key"]: s for s in SESSION_SCHEDULES}
+        s1 = _session_schedule_settings(pinned, by_key["S1"])
+        self.assertEqual(s1["SESSION_WINDOWS"], [["08:50", "11:30"], ["13:30", "14:45"]])
+        self.assertEqual(s1["RTH_START_CT"], "08:45")
+        self.assertEqual(s1["RTH_END_CT"], "14:55")
+        s2 = _session_schedule_settings(pinned, by_key["S2"])
+        self.assertEqual(
+            s2["SESSION_WINDOWS"],
+            [["02:00", "05:00"], ["08:50", "11:30"], ["13:30", "14:45"]],
+        )
+        self.assertEqual((s2["RTH_START_CT"], s2["RTH_END_CT"]), ("00:00", "23:59"))
+        self.assertTrue(s2["MR_REQUIRE_3INDEX_CONFLUENCE"])
+        s3 = _session_schedule_settings(pinned, by_key["S3"])
+        self.assertEqual(s3["SESSION_WINDOWS"], [["00:00", "15:59"], ["17:00", "23:59"]])
+        self.assertEqual(pinned, before)
+
+    def test_run_session_hours_check_smoke(self):
+        import copy
+        import math as _math
+
+        from settings_store import load_settings
+
+        minutes = pd.date_range(
+            "2026-06-01 00:00",
+            "2026-06-02 18:00",
+            freq="1min",
+            tz="America/Chicago",
+        )
+        close = pd.Series(
+            [6000.0 + 5.0 * _math.sin(i / 50.0) for i in range(len(minutes))]
+        )
+        frames = {
+            symbol: pd.DataFrame(
+                {
+                    "date": minutes.tz_convert("UTC"),
+                    "open": close,
+                    "high": close + 0.5,
+                    "low": close - 0.5,
+                    "close": close,
+                }
+            )
+            for symbol in TRADE_SYMBOLS
+        }
+        settings = load_settings()
+        before = copy.deepcopy(settings)
+        rows, info = run_session_hours_check(frames, settings)
+        self.assertEqual(settings, before)
+        self.assertEqual([row["key"] for row in rows], ["S1", "S2", "S3"])
+        self.assertGreater(rows[1]["steps"], rows[0]["steps"])
+        self.assertGreater(rows[2]["steps"], rows[1]["steps"])
+        for row in rows:
+            for period in ("is", "oos", "full"):
+                self.assertIn(period, row["periods"])
+            self.assertIn("mr", row["legs"])
+            self.assertIn("donchian", row["legs"])
+        self.assertEqual(info["boundary"], date(2026, 7, 3))
+        text = format_session_hours_check(rows, info, {})
+        self.assertIn("Check A", text)
+        self.assertIn("Check B", text)
+        self.assertIn("MR_REQUIRE_3INDEX_CONFLUENCE=true", text)
+        self.assertIn("S3 Full 24h Globex", text)
 
 
 if __name__ == "__main__":

@@ -63,6 +63,13 @@ bars act only as cross-market confirmation (same-direction TTF RSI
 extremity + 1m EMA9 leg on the signal bar), comparing flat-3 baselines
 under 3-index / 2-of-3 filters against 4- and 6-contract size boosts
 on 3-index alignment. It never writes ``settings.json``.
+``--session-hours-check`` is a read-only MNQ combined (both legs,
+Variant B strict 3-index MR gate on) entry-hour comparison: Check A
+replays the live NY windows exactly, Check B widens S2 (NY + London
+02:00-05:00 CT) and S3 (full Globex excl. the 16:00-17:00 CT halt)
+via an overrideable replay clock/entry windows, reporting IS/OOS/
+Full Net/PF/trades/Max DD combined and per MR/Donchian leg. It never
+writes ``settings.json``.
 
 Data stays on disk. ``auto`` reads ``backtest_bars_cache.json`` (real
 24-hour Globex + RTH 1m bars, ``useRTH=False``) when present, else
@@ -891,7 +898,20 @@ def _closing_bar(frame: pd.DataFrame | None, as_of) -> Bar | None:
     return Bar(float(last["open"]), float(last["high"]), float(last["low"]), float(last["close"]))
 
 
-def _clock(frames: dict[str, pd.DataFrame]) -> list[pd.Timestamp]:
+def _clock(
+    frames: dict[str, pd.DataFrame],
+    start_min: int = REPLAY_START_MIN,
+    end_min: int = REPLAY_END_MIN,
+    include_weekends: bool = False,
+) -> list[pd.Timestamp]:
+    """Replay-clock close stamps (CT minute bounds, inclusive).
+
+    Defaults reproduce the legacy RTH clock exactly (08:30-15:15 CT,
+    Monday-Friday). ``--session-hours-check`` widens the bounds (and,
+    for full Globex, includes weekend-evening minutes) so overnight
+    schedules replay from the same cached 24h bars; indicator/latch
+    state then advances only on the minutes inside the wider clock.
+    """
     stamps: set[int] = set()
     for frame in frames.values():
         if frame is None or frame.empty:
@@ -901,7 +921,7 @@ def _clock(frames: dict[str, pd.DataFrame]) -> list[pd.Timestamp]:
         for stamp in closes:
             ct = stamp.tz_convert(CT)
             minute = ct.hour * 60 + ct.minute
-            if REPLAY_START_MIN <= minute <= REPLAY_END_MIN and ct.weekday() < 5:
+            if int(start_min) <= minute <= int(end_min) and (include_weekends or ct.weekday() < 5):
                 stamps.add(int(stamp.value))
     return [pd.Timestamp(value, tz="UTC") for value in sorted(stamps)]
 
@@ -932,13 +952,22 @@ def _frames_as_of_windowed(
     return frames_as_of(frame_1m.iloc[start:end], as_of)
 
 
-def build_steps(frames: dict[str, pd.DataFrame], settings: dict) -> list[Step]:
-    """Walk the RTH clock once and record qualifying alerts at each close.
+def build_steps(
+    frames: dict[str, pd.DataFrame],
+    settings: dict,
+    *,
+    clock_start_min: int = REPLAY_START_MIN,
+    clock_end_min: int = REPLAY_END_MIN,
+    include_weekends: bool = False,
+) -> list[Step]:
+    """Walk the replay clock once and record qualifying alerts at each close.
 
     Indicator state does not depend on which guards later accept the trade,
     so one pass feeds every ablation and every optimizer cell. Indicator
     reads use the trailing ``REPLAY_WARMUP_1M_BARS`` window (see
     ``_frames_as_of_windowed``), mirroring the live 2-day subscription.
+    Clock bounds default to the legacy RTH clock; the session-hours
+    diagnostic widens them for London/Globex schedules.
     """
     active = coerce_settings(settings)
     book = _ReplayBook(path=Path(f"/tmp/backtest-book-{os.getpid()}.json"))
@@ -947,7 +976,7 @@ def build_steps(frames: dict[str, pd.DataFrame], settings: dict) -> list[Step]:
         for symbol, frame in frames.items()
     }
     steps: list[Step] = []
-    clock = _clock(frames)
+    clock = _clock(frames, clock_start_min, clock_end_min, include_weekends)
     clock_ns = np.array([int(stamp.value) for stamp in clock], dtype=np.int64)
     regime_by_symbol = {
         symbol: _regime_clock_series(frame, clock_ns) for symbol, frame in frames.items()
@@ -1237,9 +1266,21 @@ class _FastReadings:
     Heikin-Ashi helper refuses those), where callers use ``build_steps``.
     """
 
-    def __init__(self, frames: dict[str, pd.DataFrame]):
+    def __init__(
+        self,
+        frames: dict[str, pd.DataFrame],
+        *,
+        clock_start_min: int | None = None,
+        clock_end_min: int | None = None,
+        include_weekends: bool = False,
+    ):
         self.frames = frames
-        self.clock = _clock(frames)
+        self.clock = _clock(
+            frames,
+            REPLAY_START_MIN if clock_start_min is None else int(clock_start_min),
+            REPLAY_END_MIN if clock_end_min is None else int(clock_end_min),
+            include_weekends,
+        )
         if not self.clock:
             raise ValueError("no replay clock minutes")
         self.clock_ct = [_to_ct(stamp) for stamp in self.clock]
@@ -1647,19 +1688,44 @@ class _FastReadings:
         return steps
 
 
-def build_steps_fast(frames: dict[str, pd.DataFrame], settings: dict) -> list[Step]:
+def build_steps_fast(
+    frames: dict[str, pd.DataFrame],
+    settings: dict,
+    *,
+    clock_start_min: int | None = None,
+    clock_end_min: int | None = None,
+    include_weekends: bool = False,
+) -> list[Step]:
     """``build_steps`` equivalent over precomputed full-history readings (sweep path)."""
-    return _FastReadings(frames).steps_for(settings)
+    return _FastReadings(
+        frames,
+        clock_start_min=clock_start_min,
+        clock_end_min=clock_end_min,
+        include_weekends=include_weekends,
+    ).steps_for(settings)
 
 
 def build_sweep_steps(
     frames: dict[str, pd.DataFrame],
     base_settings: dict,
     deltas=None,
+    *,
+    clock_start_min: int | None = None,
+    clock_end_min: int | None = None,
+    include_weekends: bool = False,
 ) -> dict[float, list[Step]]:
-    """Steps per sweep RSI delta; fast readings once, slow replay only as fallback."""
+    """Steps per sweep RSI delta; fast readings once, slow replay only as fallback.
+
+    Clock bounds default to the legacy RTH clock; the session-hours
+    diagnostic widens them per schedule (both fast and fallback paths).
+    """
     try:
-        readings: _FastReadings | None = _FastReadings(frames)
+        readings: _FastReadings | None = _FastReadings(
+            frames,
+            clock_start_min=clock_start_min,
+            clock_end_min=clock_end_min,
+            include_weekends=include_weekends,
+        )
     except Exception as exc:
         print(f"fast sweep readings unavailable ({exc}); falling back to per-level replay", flush=True)
         readings = None
@@ -1668,7 +1734,15 @@ def build_sweep_steps(
     for delta in levels:
         delta_settings = sweep_settings(base_settings, float(delta))
         steps_by_delta[float(delta)] = (
-            readings.steps_for(delta_settings) if readings is not None else build_steps(frames, delta_settings)
+            readings.steps_for(delta_settings)
+            if readings is not None
+            else build_steps(
+                frames,
+                delta_settings,
+                clock_start_min=REPLAY_START_MIN if clock_start_min is None else int(clock_start_min),
+                clock_end_min=REPLAY_END_MIN if clock_end_min is None else int(clock_end_min),
+                include_weekends=include_weekends,
+            )
         )
     return steps_by_delta
 
@@ -4571,6 +4645,7 @@ def simulate_portfolio(
     confluence_min_indexes: int | None = None,
     confluence_boost_splits: tuple[int, int, int] | None = None,
     confluence_tag: bool = False,
+    globex_day: bool = False,
 ) -> tuple[RunResult, dict]:
     """One shared-account replay of MR steps + trend signals.
 
@@ -4589,6 +4664,16 @@ def simulate_portfolio(
     instead of the live 1/1/1 x3; ``confluence_tag`` only records the
     alignment count on each closed MR trade. All default off, so
     existing replays are unchanged.
+
+    ``globex_day`` (session-hours diagnostic only) anchors the
+    trading day at the 17:00 CT Globex reopen instead of CT midnight:
+    daily-loss resets and pending expiry roll at 17:00, and open
+    positions flatten on the last step before the 16:00-17:00 CT
+    maintenance halt (no step prints inside the halt in the cache)
+    instead of the legacy 15:15/day-change flatten. Pending entries
+    signalled just before the halt expire at the rollover rather
+    than filling across it. The 2-strike counter inside
+    ``decide_entry`` keeps its live CT-calendar buckets either way.
     """
     from strategies.trend_following import TREND_STOP_PCT, TREND_TARGET_PCT, TREND_TRAIL_PCT
 
@@ -4614,6 +4699,12 @@ def simulate_portfolio(
     shield_latched = False
     shield_trips = 0
 
+    def _replay_day(moment: datetime):
+        ct_moment = moment.astimezone(CT) if moment.tzinfo else moment.replace(tzinfo=CT)
+        if globex_day:
+            return (ct_moment - timedelta(hours=17)).date()
+        return ct_moment.date()
+
     def _remember(events: list[tuple[datetime, float]]) -> None:
         nonlocal daily_realized, cash_total
         for moment, cash in events:
@@ -4634,7 +4725,7 @@ def simulate_portfolio(
         )
 
     for index, step in enumerate(steps):
-        day = step.time.astimezone(CT).date()
+        day = _replay_day(step.time)
         if current_day != day:
             current_day = day
             daily_realized = 0.0
@@ -4899,8 +4990,11 @@ def simulate_portfolio(
                     counts[direction] += 1
 
         nxt = steps[index + 1] if index + 1 < len(steps) else None
-        nxt_day = nxt.time.astimezone(CT).date() if nxt is not None else None
-        session_over = nxt_day != day or _minute_of(step.time) >= REPLAY_END_MIN
+        nxt_day = _replay_day(nxt.time) if nxt is not None else None
+        if globex_day:
+            session_over = nxt_day != day
+        else:
+            session_over = nxt_day != day or _minute_of(step.time) >= REPLAY_END_MIN
         if session_over:
             for symbol, pos in list(positions.items()):
                 bar = step.bars.get(symbol)
@@ -5445,6 +5539,321 @@ def format_test_confluence(rows: list[dict], info: dict | None = None, meta: dic
         "slices exactly. D/E exceed the live qty lock (REQUIRED_ORDER_QTY=3; the live trader refuses "
         "qty!=3) — offline what-ifs only, prices/slippage/commission scale with contracts. "
         "In-sample diagnostic on the cached history; not live evidence and no live retune from it."
+    )
+    lines.append("Read-only: settings.json is never written by this report.")
+    return "\n".join(lines)
+
+
+# --- Session-hours diagnostic (--session-hours-check). ---
+# Read-only MNQ combined (mode "both") comparison under the CURRENT
+# settings values in an in-memory copy pinned to ACTIVE_SYMBOLS=["MNQ"],
+# STRATEGY_MODE="both", MR_REQUIRE_3INDEX_CONFLUENCE=true. Check A is
+# Schedule 1 replayed exactly as live (MR SESSION_WINDOWS from
+# settings, trend legs on the RTH fallback, legacy RTH clock/flatten);
+# Check B only widens the entry clock/windows: Schedule 2 adds the
+# 02:00-05:00 CT London-open window, Schedule 3 admits every hour
+# except the 16:00-17:00 CT CME halt on a 17:00-anchored Globex day.
+# Bracket/gates/guards and the Variant B confluence gate (MR legs
+# only, Donchian untouched) are held constant; settings.json is
+# never written and its SESSION_WINDOWS stay untouched.
+SESSION_SCHEDULES = (
+    {
+        "key": "S1",
+        "label": "S1 Current NY Winner",
+        "clock_start_min": REPLAY_START_MIN,
+        "clock_end_min": REPLAY_END_MIN,
+        "include_weekends": False,
+        "session_windows": None,
+        "rth_start": None,
+        "rth_end": None,
+        "mr_windows": None,
+        "trend_windows": None,
+        "globex_day": False,
+    },
+    {
+        "key": "S2",
+        "label": "S2 NY + London Open (02:00-05:00 CT)",
+        "clock_start_min": 2 * 60,
+        "clock_end_min": REPLAY_END_MIN,
+        "include_weekends": False,
+        "session_windows": [["02:00", "05:00"], ["08:50", "11:30"], ["13:30", "14:45"]],
+        "rth_start": "00:00",
+        "rth_end": "23:59",
+        "mr_windows": ((2 * 60, 5 * 60), (8 * 60 + 50, 11 * 60 + 30), (13 * 60 + 30, 14 * 60 + 45)),
+        "trend_windows": ((2 * 60, 5 * 60), (8 * 60 + 50, 11 * 60 + 30), (13 * 60 + 30, 14 * 60 + 45)),
+        "globex_day": False,
+    },
+    {
+        "key": "S3",
+        "label": "S3 Full 24h Globex (excl. 16:00-17:00 CT halt)",
+        "clock_start_min": 0,
+        "clock_end_min": 23 * 60 + 59,
+        "include_weekends": True,
+        "session_windows": [["00:00", "15:59"], ["17:00", "23:59"]],
+        "rth_start": "00:00",
+        "rth_end": "23:59",
+        "mr_windows": ((0, 15 * 60 + 59), (17 * 60, 23 * 60 + 59)),
+        "trend_windows": ((0, 15 * 60 + 59), (17 * 60, 23 * 60 + 59)),
+        "globex_day": True,
+    },
+)
+_SESSION_WINDOW_ALIASES = ("session_windows", "entry_session_windows")
+_RTH_START_ALIASES = ("rth_start_ct", "entry_window_start", "rth_entry_start")
+_RTH_END_ALIASES = ("rth_end_ct", "entry_window_end", "rth_entry_end")
+
+
+def _session_schedule_settings(pinned: dict, spec: dict) -> dict:
+    """In-memory settings copy for one session schedule (input untouched)."""
+    active = dict(pinned or {})
+    if spec.get("session_windows") is not None:
+        active["SESSION_WINDOWS"] = [list(pair) for pair in spec["session_windows"]]
+        for alias in _SESSION_WINDOW_ALIASES:
+            active.pop(alias, None)
+    if spec.get("rth_start") is not None:
+        active["RTH_START_CT"] = str(spec["rth_start"])
+        for alias in _RTH_START_ALIASES:
+            active.pop(alias, None)
+    if spec.get("rth_end") is not None:
+        active["RTH_END_CT"] = str(spec["rth_end"])
+        for alias in _RTH_END_ALIASES:
+            active.pop(alias, None)
+    return coerce_settings(active)
+
+
+def _session_leg_periods(trades: list, boundary) -> dict:
+    """IS/OOS/Full bucket stats split by MR vs Donchian source."""
+    mr = [t for t in (trades or []) if str(t.get("source") or "mr") != "trend"]
+    donchian = [t for t in (trades or []) if str(t.get("source") or "mr") == "trend"]
+    return {
+        "mr": confluence_period_stats(mr, boundary=boundary),
+        "donchian": confluence_period_stats(donchian, boundary=boundary),
+    }
+
+
+def run_session_hours_check(
+    frames: dict[str, pd.DataFrame],
+    settings: dict,
+    *,
+    commission: float = DEFAULT_COMMISSION_PER_CONTRACT,
+    slippage_ticks: int = DEFAULT_SLIPPAGE_TICKS,
+) -> tuple[list[dict], dict]:
+    """Check A + Check B MNQ session-hours comparison (read-only, offline).
+
+    One shared-capacity replay per schedule under the CURRENT settings
+    values in an in-memory copy pinned to MNQ-only / mode both with
+    ``MR_REQUIRE_3INDEX_CONFLUENCE=true`` (``confluence_min_indexes=3``,
+    MR legs only). Steps are rebuilt per schedule clock (alerts
+    restricted to MNQ; MES/M2K rows stay for alignment reads) and the
+    QQQ T3 Donchian signals at ``TREND_ADX_MIN`` are generated once
+    from the full frame, then window-filtered inside the replay.
+    Returns (schedule rows, info); ``settings.json`` is never written.
+    """
+    from dataclasses import replace as _dc_replace
+
+    from strategies.trend_following import build_symbol_series, donchian_signals
+
+    active = coerce_settings(settings)
+    pinned = dict(active)
+    pinned["ACTIVE_SYMBOLS"] = ["MNQ"]
+    pinned["STRATEGY_MODE"] = "both"
+    pinned["MR_REQUIRE_3INDEX_CONFLUENCE"] = True
+    pinned = coerce_settings(pinned)
+    boundary = CONFLUENCE_WF_BOUNDARY
+    adx_min = float(pinned.get("TREND_ADX_MIN", 30.0) or 30.0)
+    series = build_symbol_series(frames.get("QQQ"), "QQQ")
+    trend_signals = donchian_signals(series, adx_min=adx_min)
+    trend_signals.sort(key=lambda row: (int(row["close_ns"]), str(row["symbol"])))
+    guards = _confluence_guard_mode(pinned)
+    rows: list[dict] = []
+    for spec in SESSION_SCHEDULES:
+        sched = _session_schedule_settings(pinned, spec)
+        steps_by_delta = build_sweep_steps(
+            frames,
+            sched,
+            deltas=(0.0,),
+            clock_start_min=int(spec["clock_start_min"]),
+            clock_end_min=int(spec["clock_end_min"]),
+            include_weekends=bool(spec["include_weekends"]),
+        )
+        steps = steps_by_delta.get(0.0) or []
+        mnq_steps = [
+            _dc_replace(
+                step,
+                alerts=[a for a in (step.alerts or []) if a.get("symbol") == "QQQ"],
+            )
+            for step in steps
+        ]
+        kwargs = _portfolio_kwargs_from_settings(sched)
+        if spec.get("mr_windows") is not None:
+            kwargs["mr_entry_windows"] = tuple(
+                (int(start), int(end)) for start, end in spec["mr_windows"]
+            )
+        kwargs["trend_entry_windows"] = (
+            tuple((int(start), int(end)) for start, end in spec["trend_windows"])
+            if spec.get("trend_windows") is not None
+            else None
+        )
+        result, shield = simulate_portfolio(
+            mnq_steps,
+            trend_signals,
+            sched,
+            guards,
+            commission=commission,
+            slippage_ticks=slippage_ticks,
+            label=str(spec["label"]),
+            confluence_min_indexes=3,
+            confluence_tag=True,
+            globex_day=bool(spec["globex_day"]),
+            **kwargs,
+        )
+        rows.append(
+            {
+                "key": str(spec["key"]),
+                "label": str(spec["label"]),
+                "spec": dict(spec),
+                "result": result,
+                "periods": confluence_period_stats(result.trades, boundary=boundary),
+                "legs": _session_leg_periods(result.trades, boundary),
+                "full_max_drawdown": float(result.max_drawdown),
+                "full_worst_day_loss": float(result.worst_day_loss),
+                "blocks": dict(result.blocks),
+                "steps": len(steps),
+                "sessions": sorted({step.time.astimezone(CT).date() for step in steps}),
+                "shield": dict(shield),
+            }
+        )
+        print(
+            f"session schedule {spec['key']}: {len(steps)} steps, "
+            f"{len(result.trades)} trades",
+            flush=True,
+        )
+    info = {
+        "boundary": boundary,
+        "trend_signals": len(trend_signals),
+        "trend_adx_min": adx_min,
+        "stop_pct": float(pinned.get("STOP_LOSS_PCT", 0.30)),
+        "target_pct": float(pinned.get("TAKE_PROFIT_PCT", 0.30)),
+        "trail_pct": float(pinned.get("TRAIL_PCT", 0.0)),
+        "adx_max": float(pinned.get("ADX15_MAX_THRESHOLD", 0.0) or 0.0),
+        "atr15_min_pct": float(pinned.get("MIN_ATR15_PCT", 0.0) or 0.0),
+        "ema_slope_filter": bool(pinned.get("ENABLE_EMA_SLOPE_FILTER", False)),
+        "max_daily_loss": float(pinned.get("MAX_DAILY_LOSS", 0.0) or 0.0),
+        "session_windows": [list(pair) for pair in (pinned.get("SESSION_WINDOWS") or [])],
+    }
+    return rows, info
+
+
+def _session_stats_cells(row: dict, period_key: str) -> tuple[str, str, str, str]:
+    """(trades, net, PF, maxDD) cells; Full DD is cashflow peak-to-valley."""
+    stats = ((row.get("periods") or {}).get(period_key) or {})
+    if period_key == "full":
+        max_dd = float(row.get("full_max_drawdown") or 0.0)
+    else:
+        max_dd = float(stats.get("max_drawdown") or 0.0)
+    trades_n = int(stats.get("trades") or 0)
+    pf = "n/a" if trades_n == 0 else _fmt_ratio(float(stats.get("profit_factor") or 0.0))
+    return (
+        str(trades_n),
+        _fmt_money(float(stats.get("net_pnl") or 0.0)),
+        pf,
+        _fmt_money(-max_dd),
+    )
+
+
+def format_session_hours_check(rows: list[dict], info: dict | None = None, meta: dict | None = None) -> str:
+    """Check A (combined MNQ both, Variant B on) + Check B (3 schedules)."""
+    info = info or {}
+    meta = meta or {}
+    lines = [
+        "MNQ combined session-hours check — mode both, MR_REQUIRE_3INDEX_CONFLUENCE=true (offline, read-only)",
+        "",
+    ]
+    if meta:
+        if meta.get("source"):
+            lines.append(f"Source: {meta.get('source')}")
+        if meta.get("bars_cache"):
+            lines.append(f"Bars cache: {meta['bars_cache']}")
+        lines.append(
+            f"Commission: ${float(meta.get('commission', DEFAULT_COMMISSION_PER_CONTRACT)):.2f}/contract/side"
+            f"    Slippage: {meta.get('slippage_ticks', DEFAULT_SLIPPAGE_TICKS)} tick adverse"
+        )
+        lines.append(
+            f"settings.json sha256: {str(meta.get('settings_sha256_before') or '')[:12]}"
+            f" (after: {str(meta.get('settings_sha256_after') or '')[:12]})"
+        )
+    boundary = info.get("boundary") or CONFLUENCE_WF_BOUNDARY
+    lines.append(f"IS/OOS boundary (CT close date): {boundary.isoformat()} (IS < boundary <= OOS)")
+    lines.append(
+        f"Live settings in-memory (never written): MNQ only, mode both, strict 3-index MR gate on "
+        f"(Donchian untouched), flat 3 contracts; MR bracket stop {float(info.get('stop_pct') or 0):g}% / "
+        f"target {float(info.get('target_pct') or 0):g}% / trail {float(info.get('trail_pct') or 0):g}%, "
+        f"trend bracket validated TREND_* at TREND_ADX_MIN {float(info.get('trend_adx_min') or 0):g} "
+        f"({int(info.get('trend_signals') or 0)} QQQ signals generated, window-filtered per schedule), "
+        f"ADX15 max {float(info.get('adx_max') or 0):g}, ATR15% min {float(info.get('atr15_min_pct') or 0):g}%, "
+        f"EMA-slope filter {'on' if info.get('ema_slope_filter') else 'off'}, "
+        f"daily-loss cap ${float(info.get('max_daily_loss') or 0):,.0f}, "
+        f"live NY SESSION_WINDOWS {info.get('session_windows') or 'n/a'}."
+    )
+    lines.append("")
+    lines.append("Check A — exact combined MNQ (both legs, Variant B on) under Schedule 1 (current live hours):")
+    headers = ("Schedule", "Period", "Trades", "Net PnL", "PF", "Max DD")
+    body = []
+    for row in rows or []:
+        if str(row.get("key") or "") != "S1":
+            continue
+        for period_key, period_label in (("is", "IS"), ("oos", "OOS"), ("full", "Full")):
+            trades_n, net, pf, max_dd = _session_stats_cells(row, period_key)
+            body.append((str(row.get("label") or ""), period_label, trades_n, net, pf, max_dd))
+    lines.extend(_validation_table(headers, body))
+    lines.append(
+        "Full Max DD = cashflow peak-to-valley; IS/OOS Max DD = closed-trade equity drawdown."
+    )
+    lines.append("")
+    lines.append("Check B — MNQ entry-hour schedules (only clock/entry windows change; guards/brackets held constant):")
+    body = []
+    for row in rows or []:
+        for period_key, period_label in (("is", "IS"), ("oos", "OOS"), ("full", "Full")):
+            trades_n, net, pf, max_dd = _session_stats_cells(row, period_key)
+            body.append((str(row.get("label") or ""), period_label, trades_n, net, pf, max_dd))
+    lines.extend(_validation_table(headers, body))
+    lines.append("")
+    lines.append("Per-leg split (MR = strict 3-index gated; Donchian = T3 trend leg):")
+    leg_headers = ("Schedule", "Leg", "Period", "Trades", "Net PnL", "PF", "Max DD")
+    leg_body = []
+    for row in rows or []:
+        legs = row.get("legs") or {}
+        for leg_key, leg_label in (("mr", "MR"), ("donchian", "Donchian")):
+            periods = legs.get(leg_key) or {}
+            for period_key, period_label in (("is", "IS"), ("oos", "OOS"), ("full", "Full")):
+                stats = periods.get(period_key) or {}
+                trades_n = int(stats.get("trades") or 0)
+                pf = "n/a" if trades_n == 0 else _fmt_ratio(float(stats.get("profit_factor") or 0.0))
+                leg_body.append(
+                    (
+                        str(row.get("label") or ""),
+                        leg_label,
+                        period_label,
+                        str(trades_n),
+                        _fmt_money(float(stats.get("net_pnl") or 0.0)),
+                        pf,
+                        _fmt_money(-float(stats.get("max_drawdown") or 0.0)),
+                    )
+                )
+    lines.extend(_validation_table(leg_headers, leg_body))
+    lines.append("Leg Max DD = closed-trade equity drawdown within the leg bucket.")
+    lines.append("")
+    lines.append("Schedule mechanics: S1 = live windows verbatim (MR SESSION_WINDOWS, trend RTH fallback "
+                 "08:45-14:55, legacy 08:30-15:15 clock/flatten). S2 widens both legs to "
+                 "02:00-05:00 + 08:50-11:30 + 13:30-14:45 CT on a 02:00-15:15 clock (legacy flatten). "
+                 "S3 admits all hours except 16:00-17:00 CT on a full-day clock with the trading day "
+                 "anchored at 17:00 CT (flatten on the last step before the halt; pending entries "
+                 "expire at the rollover instead of filling across it).")
+    lines.append(
+        "Held constant across schedules: opening blackout 08:30-08:50 CT, CT-calendar 2-strike, "
+        "cooldowns, same-side cap 1, $750 daily-loss kill, 15% drawdown shield, flat 3 contracts. "
+        "Early-cache caveat: M2K bars start 2026-03-23 in the spliced cache, so strict 3-index MR "
+        "alignment is near-impossible before then and IS MR counts stay thin. In-sample diagnostic "
+        "on cached history; not live evidence and no live retune from it."
     )
     lines.append("Read-only: settings.json is never written by this report.")
     return "\n".join(lines)
@@ -7768,6 +8177,19 @@ def main(argv: list[str] | None = None) -> int:
         ),
     )
     parser.add_argument(
+        "--session-hours-check",
+        action="store_true",
+        help=(
+            "Read-only MNQ combined entry-hour check under the CURRENT settings.json values "
+            "(in-memory copy pinned to ACTIVE_SYMBOLS=[MNQ], mode both, "
+            "MR_REQUIRE_3INDEX_CONFLUENCE=true): Check A = exact combined both-legs replay on the "
+            "live NY windows 08:50-11:30 & 13:30-14:45 CT; Check B = same replay on S2 "
+            "(+02:00-05:00 CT London open) and S3 (full 24h Globex excl. 16:00-17:00 CT halt), "
+            "IS/OOS/Full Net PnL, PF, trades, Max DD combined and split MR vs Donchian. "
+            "Settings.json untouched (hash-verified in output)"
+        ),
+    )
+    parser.add_argument(
         "--bars-cache",
         default=None,
         help="Override the backtest bar cache path (default: backtest_bars_cache.json in the repo root)",
@@ -7855,6 +8277,8 @@ def main(argv: list[str] | None = None) -> int:
         if args.sweep_symbol_params:
             return 1
         if args.test_confluence:
+            return 1
+        if args.session_hours_check:
             return 1
         if args.sweep_core:
             print(format_sweep_core([], meta, total_combos=len(SWEEP_BRACKETS) * len(SWEEP_RSI_DELTAS) * len(SWEEP_MIN_STRETCHES), eligible_combos=0))
@@ -8084,6 +8508,40 @@ def main(argv: list[str] | None = None) -> int:
             }
         print()
         print(format_test_confluence(conf_rows, conf_info, meta))
+        return 0
+
+    if args.session_hours_check:
+        import hashlib
+
+        settings_path = ROOT / "settings.json"
+
+        def _settings_hash() -> str:
+            try:
+                return hashlib.sha256(settings_path.read_bytes()).hexdigest()
+            except OSError:
+                return ""
+
+        hash_before = _settings_hash()
+        sess_rows, sess_info = run_session_hours_check(
+            frames,
+            settings,
+            commission=args.commission,
+            slippage_ticks=args.slippage_ticks,
+        )
+        meta["settings_sha256_before"] = hash_before
+        meta["settings_sha256_after"] = _settings_hash()
+        cache_meta = _load_cache_meta(
+            Path(args.bars_cache) if args.bars_cache else BACKTEST_BARS_CACHE_PATH
+        )
+        if cache_meta.get("spliced_contracts"):
+            meta["spliced_contracts"] = cache_meta["spliced_contracts"]
+        elif cache_meta.get("contracts"):
+            meta["spliced_contracts"] = {
+                root: [{"local_symbol": label}]
+                for root, label in (cache_meta.get("contracts") or {}).items()
+            }
+        print()
+        print(format_session_hours_check(sess_rows, sess_info, meta))
         return 0
 
     if args.sweep_portfolio:

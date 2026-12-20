@@ -379,22 +379,17 @@ or `--fetch-ibkr` is passed, so a down gateway can never hang a run.
   from 2026-07-03; one continuous replay sliced by close date) over
   six variants (Basket both, MNQ-only both/MR-only/Donchian-only,
   MES-only both, M2K-only both). **Single-symbol numbers are NOT
-  basket slices:** freeing the shared same-side cap/cooldown/strike
-  contention admits different (more) trades — that capacity release,
-  not just symbol quality, drives the gaps below. First run
+  basket slices** (freed capacity admits different trades). First run
   (2026-12-19): Basket IS +$2,885 PF 1.59 / OOS +$5,591 PF 1.27
   (Full +$8,476, matches `--symbol-breakdown` exactly); MNQ-only
   (both) IS +$3,514 PF 1.62 (22t) / OOS +$12,080 PF 1.86 (68t), Full
   +$15,593 PF 1.79 MaxDD $2,250 — both halves pass PF>1.25, Donchian
   leg carrying (82t; MR-only IS is ONE trade, PF inf artifact — thin
   early-cache data, judge MR on OOS 9t PF 4.22 only with that caveat);
-  MES-only (both) profitable both halves too (IS +$1,200 PF 2.29/7t,
-  OOS +$315 PF 1.04/47t, MaxDD $4,168) despite its negative basket
-  slice; M2K-only IS −$35 PF 0.92 (7t) / OOS +$796 PF 1.18 (70t).
-  Verdict input only: MNQ-only is the sole variant clearing PF>1.25
-  in both halves on a real IS sample, but IS trade counts are thin
-  (sparse substitute-contract Dec–Apr data) — forward paper evidence
-  still governs any MNQ-only restriction; no live change made.
+  MES-only/M2K-only weaker (see archive). Verdict input only:
+  MNQ-only is the sole variant clearing PF>1.25 in both halves on a
+  real IS sample, but IS counts are thin (sparse Dec–Apr data) —
+  forward paper evidence still governs; no live change made.
 - `--sweep-symbol-params`: per-symbol grid (MES, M2K independently,
   mode both, protected guards incl. $750 cap + 2-strike) over MR
   bracket stop/TP2 {0.18, 0.22, 0.25, 0.30}% × ATR floor {0.08, 0.10,
@@ -405,17 +400,26 @@ or `--fetch-ibkr` is passed, so a down gateway can never hang a run.
   both symbols** — MES best-OOS cell (0.25%/0.15%/28) IS +$757 PF 1.55
   on 9t (fails count) / OOS +$1,487 PF 1.20 (fails PF); M2K best
   (0.18%/0.08%/30) IS −$49 PF 0.89 (8t) / OOS +$1,133 PF 1.26 (75t).
-  Per the strict rules MES/M2K stay disabled (`ACTIVE_SYMBOLS=["MNQ"]`
-  in settings.json) with the override mechanism ready; revisit only
+  MES/M2K stay disabled (`ACTIVE_SYMBOLS=["MNQ"]`); revisit only
   with fresh forward data, not a wider in-sample grid.
 - `--test-confluence`: read-only MNQ MR cross-index test (MES/M2K
-  confirmation only, TTF RSI extremes + 1m EMA9 leg). First run
-  (2026-12-20, 241 sessions): A breakdown 1-idx 13t −$83 PF 0.97 /
-  2-idx 24t +$1,217 / 3-idx 11t +$5,975 PF 4.71 (48t +$7,109);
-  B strict-3 +$7,834/18 PF 4.65 MaxDD −$872; C +$6,762/40;
-  D boost-4 +$7,434/48; E boost-6 +$11,334/47 MaxDD −$4,233.
-  Independent replays; D/E breach qty-3 lock. Variant B promoted
-  to live below (forward test); details in the archive.
+  confirmation only). First run (2026-12-20, 241 sessions): A 1-idx
+  13t −$83 PF 0.97 / 2-idx 24t +$1,217 / 3-idx 11t +$5,975 PF 4.71
+  (48t +$7,109); B strict-3 +$7,834/18 PF 4.65 MaxDD −$872;
+  C +$6,762/40; D boost-4 +$7,434/48; E boost-6 +$11,334/47.
+  Variant B promoted to live below (forward test); see archive.
+- `--session-hours-check`: read-only MNQ combined (both legs,
+  Variant B on) entry-hour comparison via overrideable replay clock
+  (`_clock` bounds/weekends threaded through step builders, defaults
+  unchanged; `simulate_portfolio(globex_day=...)` for S3). First run
+  (2026-12-20, 365d cache, boundary 2026-07-03): Check A = S1 live
+  hours combined IS +$4,217/22 PF 1.75 / OOS +$14,212/75 PF 1.97 /
+  Full +$18,429/97 PF 1.91 MaxDD −$2,910 (MR Full +$7,834/18 PF 4.65
+  reproduces Variant B exactly; Donchian +$10,595/79 PF 1.58).
+  Check B: S2 (+02:00–05:00 CT) Full +$17,762/108 PF 1.81
+  MaxDD −$3,421; S3 (full Globex excl. 16:00–17:00) Full
+  +$9,601/211 PF 1.18 MaxDD −$6,945 (OOS PF 1.08, MR OOS ≈ flat).
+  Live NY hours stay — wider hours dilute in-sample; see archive.
 
 - `--fetch-ibkr` pulls `--days` calendar days of `useRTH=False` 1m bars on
   read-only client 99 (7-day chunks) into gitignored
@@ -597,7 +601,7 @@ concurrency toggle offers 1 Global / per-index caps.
 
 ## Tests & Restart Checklist
 
-- Full suite: `./venv/bin/pytest -q` — 529 passed at the last full
+- Full suite: `./venv/bin/pytest -q` — 535 passed at the last full
   run (2026-12-20). Focused files: `tests/test_backtest.py` (offline loader,
   cache roundtrip, sweep/validate/regime grids, settings-hash checks),
   `tests/test_guardrails.py` (bracket/watchdog/flat-lock), `test_trend_protection.py`
@@ -755,19 +759,16 @@ concurrency toggle offers 1 Global / per-index caps.
   (scanner restart needed for live channel levels; dashboard rebuilds
   items 1–3 from older state).
 - Cross-index confluence diagnostic shipped read-only (2026-12-20,
-  tests 523 passed; `settings.json` UNTOUCHED, sha256 `d640626e…`
-  before/after): `backtest.py --test-confluence` replays MNQ MR only
-  (MES/M2K confirmation only) as Variants A–E over the 241-session
-  cache — 3-index-aligned trades carry the Variant A profit
-  (11t +$5,975 PF 4.71 of +$7,109 total) and strict-3 (B) / boost-6
-  (E) lift in-sample Full Net/PF, but IS is 1–6 trades and E scales
-  MaxDD/worst-day with size. No live settings or qty-lock change;
-  judge only on forward paper evidence if ever revisited.
-- Variant B LIVE for Monday forward test (2026-12-20, tests 529):
+  tests 523; `settings.json` UNTOUCHED): `--test-confluence` Variants
+  A–E — strict-3 (B) lifts in-sample Full Net/PF but IS is 1–6 trades;
+  see Backtester/archive. No qty-lock change from it.
+- Variant B LIVE for Monday forward test (2026-12-20, tests 535):
   `MR_REQUIRE_3INDEX_CONFLUENCE=true` in `settings.json` (false code
   fallback) gates TTF MR in `main._trade_alerts` with a
   `SKIP_3INDEX_CONFLUENCE` scanner log; Donchian untouched; TTF
   checklist shows live MES/MNQ/M2K alignment. Restart both Monday.
+  Session-hours check same day: S1 live hours beat S2/S3 in-sample
+  (see Backtester) — `settings.json` NY windows unchanged, no retune.
 - Full dated history (2026-12-14..20: front-month pin, scaled exits, EOD,
   flat-lock, standalone-exit root cause, watchdog, trend protection, basket
   ranking, backtester builds/runs): [docs/AGENTS_ARCHIVE.md](docs/AGENTS_ARCHIVE.md).

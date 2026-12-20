@@ -501,5 +501,80 @@ class PortfolioSharedCapacityTests(unittest.TestCase):
         self.assertGreaterEqual(result.blocks.get("SKIP_ACCOUNT_DRAWDOWN", 0), 1)
 
 
+class GlobexDayFlattenTests(unittest.TestCase):
+    """globex_day holds evening entries overnight, flattening at the halt."""
+
+    def _step(self, day, hhmm):
+        bars = {
+            symbol: Bar(6000.0, 6001.0, 5999.0, 6000.0)
+            for symbol in TRADE_SYMBOLS
+        }
+        return Step(
+            time=pd.Timestamp(f"{day} {hhmm}", tz="America/Chicago").to_pydatetime(),
+            bars=bars,
+            alerts=[],
+            rows=[],
+            trend5={},
+            ema50={},
+            adx15={},
+            atr15_pct={},
+        )
+
+    def _steps(self):
+        return [
+            self._step("2026-06-01", "20:00"),  # evening signal
+            self._step("2026-06-01", "20:01"),  # fill at this open
+            self._step("2026-06-01", "23:59"),
+            self._step("2026-06-02", "00:00"),
+            self._step("2026-06-02", "02:00"),
+            self._step("2026-06-02", "15:59"),  # last pre-halt step
+            self._step("2026-06-02", "17:00"),  # Globex reopen
+        ]
+
+    def _signal(self):
+        return {
+            "time": pd.Timestamp("2026-06-01 20:00", tz="America/Chicago").to_pydatetime(),
+            "close_ns": _ns("2026-06-01 20:00"),
+            "symbol": "SPY",
+            "strategy": T3_DONCHIAN,
+            "direction": "LONG",
+            "side": "BUY",
+            "reference_price": 6000.0,
+        }
+
+    def _closed_ct(self, result):
+        return pd.Timestamp(result.trades[0]["closed_at"]).tz_convert("America/Chicago")
+
+    def test_globex_day_holds_overnight_and_flattens_at_halt(self):
+        settings = load_settings()
+        result, _info = simulate_portfolio(
+            self._steps(),
+            [self._signal()],
+            settings,
+            promoted_guard_mode(settings),
+            label="globex-hold",
+            trend_entry_windows=((17 * 60, 23 * 60 + 59),),
+            globex_day=True,
+        )
+        self.assertEqual(len(result.trades), 1)
+        closed = self._closed_ct(result)
+        self.assertEqual((closed.day, closed.hour, closed.minute), (2, 15, 59))
+
+    def test_legacy_flatten_kills_evening_entry_same_step(self):
+        # Legacy session_over (minute >= 15:15) clears pending at the
+        # 20:00 step itself, so an evening signal can never fill.
+        settings = load_settings()
+        result, _info = simulate_portfolio(
+            self._steps(),
+            [self._signal()],
+            settings,
+            promoted_guard_mode(settings),
+            label="legacy-flatten",
+            trend_entry_windows=((17 * 60, 23 * 60 + 59),),
+            globex_day=False,
+        )
+        self.assertEqual(len(result.trades), 0)
+
+
 if __name__ == "__main__":
     unittest.main()
