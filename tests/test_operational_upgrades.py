@@ -1,0 +1,571 @@
+"""Operational upgrades: stale-data guard, bracket watchdog, telemetry.
+
+Covers SKIP_STALE_DATA (pure + guardrail order + _consider wiring),
+the bracket-integrity watchdog (missing protective stop -> warning +
+one Discord alert per episode), daily blocked-signal counters and
+entry-slippage recording/aggregation (nightly_review), the EOD recap
+section, and the read-only --symbol-breakdown aggregation. No broker
+socket: the fake IB mirrors tests/test_trend_protection.
+"""
+
+import tempfile
+import unittest
+from datetime import datetime, timedelta
+from pathlib import Path
+from types import SimpleNamespace
+from zoneinfo import ZoneInfo
+
+import pandas as pd
+
+import nightly_review
+from backtest import format_symbol_breakdown, symbol_breakdown
+from eod_chart import format_discord_recap
+from trader import (
+    PaperTrader,
+    bar_age_seconds,
+    entry_slippage,
+    guardrail_decision,
+    has_working_protective_stop,
+    stale_bar_reason,
+)
+
+CT = ZoneInfo("America/Chicago")
+
+
+def at(hour, minute, day=14):
+    return datetime(2026, 12, day, hour, minute, tzinfo=CT)
+
+
+def _guardrail_kwargs(**overrides):
+    kwargs = dict(
+        symbol="SPY",
+        side="BUY",
+        quantity=3,
+        max_shares=3,
+        position_qty=0.0,
+        pending_entries=0,
+        max_positions=1,
+        last_order_at=None,
+        now=1000.0,
+        cooldown_seconds=300.0,
+        daily_pnl=0.0,
+        max_daily_loss=750.0,
+        halted=False,
+        fresh=True,
+        score=3,
+    )
+    kwargs.update(overrides)
+    return kwargs
+
+
+class StaleBarReasonTests(unittest.TestCase):
+    def test_boundary_exactly_at_limit_allowed_older_blocked(self):
+        moment = at(10, 0)
+        self.assertIsNone(stale_bar_reason(moment - timedelta(seconds=89), moment))
+        self.assertIsNone(stale_bar_reason(moment - timedelta(seconds=90), moment))
+        blocked = stale_bar_reason(moment - timedelta(seconds=91), moment)
+        self.assertIn("SKIP_STALE_DATA", blocked)
+        self.assertIn("91s old", blocked)
+
+    def test_accepts_pandas_timestamps_and_strings(self):
+        moment = at(10, 0)
+        stamp = pd.Timestamp(moment - timedelta(seconds=120))
+        self.assertIn("SKIP_STALE_DATA", stale_bar_reason(stamp, moment))
+        self.assertIsNone(
+            stale_bar_reason(pd.Timestamp(moment - timedelta(seconds=10)), moment)
+        )
+        self.assertIn(
+            "SKIP_STALE_DATA",
+            stale_bar_reason((moment - timedelta(seconds=300)).isoformat(), moment),
+        )
+
+    def test_missing_or_unparseable_fails_closed(self):
+        moment = at(10, 0)
+        self.assertIn("SKIP_STALE_DATA", stale_bar_reason(None, moment))
+        self.assertIn("unavailable", stale_bar_reason(None, moment))
+        self.assertIn("SKIP_STALE_DATA", stale_bar_reason("not-a-time", moment))
+
+    def test_inactive_window_and_disabled_limit_are_silent(self):
+        moment = at(10, 0)
+        stale = moment - timedelta(seconds=3600)
+        self.assertIsNone(stale_bar_reason(stale, moment, active_window=False))
+        self.assertIsNone(stale_bar_reason(stale, moment, max_age_seconds=0))
+
+    def test_future_bar_is_fresh_not_stale(self):
+        moment = at(10, 0)
+        future = moment + timedelta(seconds=30)
+        self.assertEqual(bar_age_seconds(future, moment), 0.0)
+        self.assertIsNone(stale_bar_reason(future, moment))
+
+    def test_age_seconds_values(self):
+        moment = at(10, 0)
+        self.assertEqual(bar_age_seconds(moment - timedelta(seconds=45), moment), 45.0)
+        self.assertIsNone(bar_age_seconds(None, moment))
+
+
+class GuardrailStaleOrderingTests(unittest.TestCase):
+    def test_stale_blocks_after_freshness(self):
+        allowed, reason = guardrail_decision(
+            **_guardrail_kwargs(stale_data_reason="SKIP_STALE_DATA: 120s old")
+        )
+        self.assertFalse(allowed)
+        self.assertIn("SKIP_STALE_DATA", reason)
+
+    def test_stale_beats_blackout_but_not_quote_freshness(self):
+        allowed, reason = guardrail_decision(
+            **_guardrail_kwargs(
+                stale_data_reason="SKIP_STALE_DATA: 120s old",
+                open_blackout_reason="SKIP_OPEN_BLACKOUT: 08:30-08:50 CT",
+            )
+        )
+        self.assertFalse(allowed)
+        self.assertIn("SKIP_STALE_DATA", reason)
+        allowed, reason = guardrail_decision(
+            **_guardrail_kwargs(
+                fresh=False,
+                stale_data_reason="SKIP_STALE_DATA: 120s old",
+            )
+        )
+        self.assertFalse(allowed)
+        self.assertEqual(reason, "quote is stale")
+
+
+class _FakeIB:
+    def __init__(self):
+        self.trades = []
+
+    def isConnected(self):
+        return True
+
+    def positions(self):
+        return []
+
+    def openTrades(self):
+        return []
+
+    def sleep(self, _s):
+        return None
+
+    def placeOrder(self, contract, order):
+        self.trades.append(order)
+        raise AssertionError("blocked entries must never reach placeOrder")
+
+
+def _trader(directory):
+    trader = PaperTrader(
+        journal_path=Path(directory) / "trade_journal.json",
+        cooldown_path=Path(directory) / "cooldown_state.json",
+    )
+    trader.ib = _FakeIB()
+    trader.account = "DU1"
+    trader._max_shares = 3
+    trader._stop_pct = 0.30
+    trader._target_pct = 0.30
+    trader._halted = False
+    return trader
+
+
+def _alert(moment, age_seconds=20, direction="LONG", reference=6000.0):
+    return {
+        "symbol": "SPY",
+        "direction": direction,
+        "score": 3,
+        "reference_price": reference,
+        "bar_time": pd.Timestamp(moment - timedelta(seconds=age_seconds)),
+    }
+
+
+class StaleConsiderTests(unittest.TestCase):
+    def test_stale_bar_blocks_with_token_and_no_order(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            trader = _trader(tmp)
+            moment = at(10, 0)
+            line = trader._consider("SPY", "BUY", _alert(moment, age_seconds=120), moment, 0.0)
+            self.assertIn("SKIP_STALE_DATA", line)
+            self.assertEqual(trader.ib.trades, [])
+
+    def test_fresh_bar_passes_stale_guard_to_quantity_sentinel(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            trader = _trader(tmp)
+            trader._max_shares = 1  # sentinel: stops at the qty check
+            moment = at(10, 0)
+            line = trader._consider("SPY", "BUY", _alert(moment, age_seconds=20), moment, 0.0)
+            self.assertNotIn("SKIP_STALE_DATA", line)
+            self.assertIn("exactly 3", line)
+            self.assertEqual(trader.ib.trades, [])
+
+    def test_resume_after_fresh_bar_arrives(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            trader = _trader(tmp)
+            trader._max_shares = 1
+            moment = at(10, 0)
+            stale_line = trader._consider(
+                "SPY", "BUY", _alert(moment, age_seconds=180), moment, 0.0
+            )
+            self.assertIn("SKIP_STALE_DATA", stale_line)
+            fresh_line = trader._consider(
+                "SPY", "BUY", _alert(moment, age_seconds=5), moment, 0.0
+            )
+            self.assertNotIn("SKIP_STALE_DATA", fresh_line)
+            self.assertEqual(trader.ib.trades, [])
+
+    def test_missing_bar_time_fails_closed_via_freshness(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            trader = _trader(tmp)
+            moment = at(10, 0)
+            alert = _alert(moment)
+            alert["bar_time"] = None
+            line = trader._consider("SPY", "BUY", alert, moment, 0.0)
+            self.assertIn("quote is stale", line)
+            self.assertEqual(trader.ib.trades, [])
+
+    def test_outside_session_window_stale_guard_stays_silent(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            trader = _trader(tmp)
+            trader._session_windows = [("08:50", "11:30"), ("13:30", "14:45")]
+            moment = at(12, 0)
+            line = trader._consider(
+                "SPY", "BUY", _alert(moment, age_seconds=150), moment, 0.0
+            )
+            self.assertIn("SKIP_SESSION_WINDOW", line)
+            self.assertNotIn("SKIP_STALE_DATA", line)
+            self.assertEqual(trader.ib.trades, [])
+
+    def test_latest_bar_wins_between_alert_and_hint(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            trader = _trader(tmp)
+            trader._max_shares = 1  # sentinel: stops at the qty check
+            moment = at(10, 0)
+            # Alert bar is 150s old (fresh enough to pass signal
+            # freshness, stale for the 90s guard), but the scanner-seeded
+            # hint carries a 10s-old bar: the LATEST bar wins, so the
+            # stale guard passes through to the quantity sentinel.
+            trader._bar_time_hints = {
+                "SPY": pd.Timestamp(moment - timedelta(seconds=10))
+            }
+            line = trader._consider(
+                "SPY", "BUY", _alert(moment, age_seconds=150), moment, 0.0
+            )
+            self.assertNotIn("SKIP_STALE_DATA", line)
+            self.assertIn("exactly 3", line)
+            self.assertEqual(trader.ib.trades, [])
+
+    def test_bar_time_provider_is_authoritative(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            trader = _trader(tmp)
+            moment = at(10, 0)
+            trader.bar_time_provider = {"SPY": moment - timedelta(seconds=150)}
+            line = trader._consider(
+                "SPY", "BUY", _alert(moment, age_seconds=10), moment, 0.0
+            )
+            self.assertIn("SKIP_STALE_DATA", line)
+            self.assertEqual(trader.ib.trades, [])
+
+
+class FakeTrade:
+    def __init__(self, status="Submitted", order_type="STP", filled=0.0, qty=3.0):
+        self.orderStatus = SimpleNamespace(status=status, filled=filled)
+        self.order = SimpleNamespace(orderType=order_type, totalQuantity=qty)
+
+    def isDone(self):
+        return self.orderStatus.status in ("Filled", "Cancelled", "ApiCancelled", "Inactive")
+
+
+class BracketWatchdogTests(unittest.TestCase):
+    def test_has_working_protective_stop_state_leg(self):
+        working = {"stop_trade": FakeTrade("Submitted")}
+        self.assertTrue(has_working_protective_stop(working))
+        dead = {"stop_trade": FakeTrade("Cancelled")}
+        self.assertFalse(has_working_protective_stop(dead))
+        filled = {"stop_trade": FakeTrade("Filled", filled=3.0)}
+        self.assertFalse(has_working_protective_stop(filled))
+
+    def test_has_working_protective_stop_from_working_orders(self):
+        state = {"stop_trade": FakeTrade("Cancelled")}
+        self.assertTrue(
+            has_working_protective_stop(state, [FakeTrade("Submitted", "STP")])
+        )
+        self.assertTrue(
+            has_working_protective_stop(state, [FakeTrade("PreSubmitted", "TRAIL")])
+        )
+        self.assertFalse(
+            has_working_protective_stop(state, [FakeTrade("Submitted", "LMT")])
+        )
+        self.assertFalse(has_working_protective_stop(state, []))
+        self.assertFalse(has_working_protective_stop(None, None))
+
+    def test_runner_trail_counts_as_protection_only_when_working(self):
+        active = {
+            "trailing_active": True,
+            "trailing_trade": FakeTrade("Submitted", "TRAIL"),
+            "stop_trade": FakeTrade("Cancelled"),
+        }
+        self.assertTrue(has_working_protective_stop(active))
+        dead_trail = dict(active, trailing_trade=FakeTrade("Cancelled", "TRAIL"))
+        self.assertFalse(has_working_protective_stop(dead_trail))
+
+    def test_check_alerts_once_per_episode_then_realerts(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            trader = _trader(tmp)
+            sent = []
+            trader._send_discord_text = lambda text: sent.append(text) or True
+            state = {"side": "BUY", "stop_trade": FakeTrade("Cancelled")}
+            lines = trader._check_bracket_integrity("SPY", state, 3.0, [])
+            self.assertEqual(len(lines), 1)
+            self.assertIn("BRACKET_WATCHDOG", lines[0])
+            self.assertIn("missing protective stop", lines[0])
+            self.assertEqual(len(sent), 1)
+            self.assertIn("SPY", sent[0])
+            # Same episode: journal line repeats, Discord does not.
+            trader._check_bracket_integrity("SPY", state, 3.0, [])
+            self.assertEqual(len(sent), 1)
+            # Protection working again clears the episode silently.
+            state["stop_trade"] = FakeTrade("Submitted")
+            self.assertEqual(trader._check_bracket_integrity("SPY", state, 3.0, []), [])
+            # A later episode alerts again.
+            state["stop_trade"] = FakeTrade("Cancelled")
+            trader._check_bracket_integrity("SPY", state, 2.0, [])
+            self.assertEqual(len(sent), 2)
+
+    def test_flat_position_never_alerts(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            trader = _trader(tmp)
+            sent = []
+            trader._send_discord_text = lambda text: sent.append(text) or True
+            self.assertEqual(trader._check_bracket_integrity("QQQ", {}, 0.0, []), [])
+            self.assertEqual(sent, [])
+
+
+class EntrySlippageTests(unittest.TestCase):
+    def test_long_adverse_ticks_and_dollars(self):
+        slip = entry_slippage("SPY", "BUY", 6000.0, 6000.5, 3)
+        self.assertEqual(slip["points"], 0.5)
+        self.assertEqual(slip["ticks"], 2.0)  # MES tick 0.25
+        self.assertEqual(slip["usd"], 7.5)  # 0.5pt x $5 x 3
+        self.assertAlmostEqual(slip["pct"], 0.008333, places=5)
+
+    def test_short_and_favourable_signs(self):
+        adverse = entry_slippage("QQQ", "SELL", 25000.0, 24999.75, 3)
+        self.assertEqual(adverse["ticks"], 1.0)  # MNQ tick 0.25
+        self.assertEqual(adverse["usd"], 1.5)  # 0.25pt x $2 x 3
+        favourable = entry_slippage("IWM", "BUY", 2600.0, 2599.9, 3)
+        self.assertEqual(favourable["ticks"], -1.0)  # M2K tick 0.10
+        self.assertLess(favourable["usd"], 0)
+
+    def test_unusable_prices_return_none(self):
+        self.assertIsNone(entry_slippage("SPY", "BUY", None, 6000.0, 3))
+        self.assertIsNone(entry_slippage("SPY", "BUY", 6000.0, 0, 3))
+        self.assertIsNone(entry_slippage("SPY", "BUY", 6000.0, 6001.0, 0))
+
+
+class TelemetryCounterTests(unittest.TestCase):
+    def test_record_counts_tracked_tokens_once_per_line(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            trader = _trader(tmp)
+            trader._record(
+                [
+                    "skip SPY BUY: SKIP_STALE_DATA: latest 1m bar is 120s old [MR]",
+                    "skip QQQ SELL: SKIP_ADX_REGIME: ADX15 30 >= 25 chop gate [MR]",
+                    "kill switch: daily loss limit breached",
+                    "submitted BUY SPY 3@6000.5 MKT tp1=6009 tp2=6018 stop=5982 via CME [MR]",
+                ]
+            )
+            counts = trader._today_skip_counts()
+            self.assertEqual(counts["SKIP_STALE_DATA"], 1)
+            self.assertEqual(counts["SKIP_ADX_REGIME"], 1)
+            self.assertEqual(counts["SKIP_DAILY_LOSS_LIMIT"], 1)
+            self.assertEqual(counts["SKIP_LOW_ATR_REGIME"], 0)
+            self.assertEqual(counts["SKIP_SESSION_WINDOW"], 0)
+            self.assertEqual(counts["SKIP_2STRIKE_LOCKOUT"], 0)
+            self.assertEqual(set(counts), set(nightly_review.TRACKED_SKIP_TOKENS))
+
+    def test_snapshot_exposes_telemetry_keys(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            trader = PaperTrader(
+                journal_path=Path(tmp) / "trade_journal.json",
+                cooldown_path=Path(tmp) / "cooldown_state.json",
+            )
+            snap = trader.snapshot()
+            self.assertEqual(snap["stale_bar_max_age_seconds"], 90.0)
+            self.assertEqual(snap["skip_counts_date"], datetime.now(CT).date().isoformat())
+            self.assertEqual(set(snap["daily_skip_counts"]), set(nightly_review.TRACKED_SKIP_TOKENS))
+            self.assertEqual(snap["daily_slippage"]["trades"], 0)
+            self.assertEqual(snap["tracked_skip_tokens"], list(nightly_review.TRACKED_SKIP_TOKENS))
+
+
+_TRADE_DAY = "2026-12-14"
+
+
+def _slipped_trade(symbol="SPY", ticks=2.0, usd=7.5, day=_TRADE_DAY, hour=10):
+    return {
+        "symbol": symbol,
+        "entry_time": f"{day}T{hour:02d}:00:00-06:00",
+        "entry_slippage_ticks": ticks,
+        "entry_slippage_pct": 0.008,
+        "entry_slippage_usd": usd,
+    }
+
+
+class NightlyReviewTests(unittest.TestCase):
+    def test_count_skip_lines_including_kill_switch_line(self):
+        counts = nightly_review.count_skip_lines(
+            [
+                "skip SPY BUY: SKIP_SESSION_WINDOW: outside session windows [MR]",
+                "skip SPY BUY: SKIP_SESSION_WINDOW: outside session windows [MR]",
+                "kill switch: daily loss limit breached",
+                "ordinary fill line",
+                "skip IWM SELL: SKIP_2STRIKE_LOCKOUT: SHORT locked [MR]",
+            ]
+        )
+        self.assertEqual(counts["SKIP_SESSION_WINDOW"], 2)
+        self.assertEqual(counts["SKIP_DAILY_LOSS_LIMIT"], 1)
+        self.assertEqual(counts["SKIP_2STRIKE_LOCKOUT"], 1)
+        self.assertEqual(counts["SKIP_STALE_DATA"], 0)
+
+    def test_summarize_slippage_day_filter_and_averages(self):
+        trades = [
+            _slipped_trade(ticks=2.0, usd=7.5),
+            _slipped_trade(symbol="QQQ", ticks=1.0, usd=1.5),
+            _slipped_trade(ticks=9.0, usd=99.0, day="2026-12-11"),
+            {"symbol": "IWM", "entry_time": f"{_TRADE_DAY}T10:00:00-06:00"},
+        ]
+        summary = nightly_review.summarize_slippage(trades, day=_TRADE_DAY)
+        self.assertEqual(summary["trades"], 2)
+        self.assertEqual(summary["avg_ticks"], 1.5)
+        self.assertEqual(summary["total_usd"], 9.0)
+        self.assertEqual(summary["worst_ticks"], 2.0)
+        self.assertEqual(nightly_review.summarize_slippage([], day=_TRADE_DAY)["trades"], 0)
+
+    def test_build_review_ignores_stale_runtime_day(self):
+        runtime = {
+            "paper": {
+                "daily_skip_counts": {"SKIP_STALE_DATA": 5},
+                "skip_counts_date": "2026-12-11",
+            }
+        }
+        review = nightly_review.build_daily_review(
+            day=_TRADE_DAY, trades=[], runtime_state=runtime
+        )
+        self.assertEqual(review["skip_counts"]["SKIP_STALE_DATA"], 0)
+        runtime["paper"]["skip_counts_date"] = _TRADE_DAY
+        review = nightly_review.build_daily_review(
+            day=_TRADE_DAY, trades=[], runtime_state=runtime
+        )
+        self.assertEqual(review["skip_counts"]["SKIP_STALE_DATA"], 5)
+        self.assertEqual(review["skip_counts"]["SKIP_ADX_REGIME"], 0)
+
+    def test_format_section_lists_all_tokens_and_slippage(self):
+        review = nightly_review.build_daily_review(
+            day=_TRADE_DAY,
+            trades=[_slipped_trade(ticks=2.0, usd=7.5)],
+            skip_counts={"SKIP_STALE_DATA": 3},
+        )
+        text = nightly_review.format_regime_gates_section(review)
+        self.assertIn("Regime Gates & Slippage", text)
+        for token in nightly_review.TRACKED_SKIP_TOKENS:
+            self.assertIn(token, text)
+        self.assertIn("SKIP_STALE_DATA: 3", text)
+        self.assertIn("avg +2.00 ticks", text)
+        self.assertIn("est cost $+7.50", text)
+
+    def test_load_daily_review_from_files(self):
+        import json
+
+        with tempfile.TemporaryDirectory() as tmp:
+            journal = Path(tmp) / "trade_journal.json"
+            runtime = Path(tmp) / "runtime_state.json"
+            journal.write_text(json.dumps([_slipped_trade()]), encoding="utf-8")
+            runtime.write_text(
+                json.dumps(
+                    {
+                        "paper": {
+                            "daily_skip_counts": {"SKIP_LOW_ATR_REGIME": 4},
+                            "skip_counts_date": _TRADE_DAY,
+                        }
+                    }
+                ),
+                encoding="utf-8",
+            )
+            review = nightly_review.load_daily_review(
+                day=_TRADE_DAY, journal_path=journal, runtime_path=runtime
+            )
+            self.assertEqual(review["skip_counts"]["SKIP_LOW_ATR_REGIME"], 4)
+            self.assertEqual(review["slippage"]["trades"], 1)
+
+
+class EodRecapTelemetryTests(unittest.TestCase):
+    def test_recap_includes_regime_gates_section_when_present(self):
+        summary = {
+            "date": _TRADE_DAY,
+            "total_trades": 1,
+            "closed_trades": 1,
+            "wins": 1,
+            "win_rate": 100.0,
+            "net_pnl": 25.0,
+            "daily_skip_counts": {"SKIP_STALE_DATA": 2, "SKIP_ADX_REGIME": 1},
+            "slippage": {"trades": 1, "avg_ticks": 2.0, "avg_pct": 0.008, "total_usd": 7.5, "worst_ticks": 2.0},
+        }
+        text = format_discord_recap(summary, _TRADE_DAY)
+        self.assertIn("Regime Gates & Slippage", text)
+        self.assertIn("SKIP_STALE_DATA: 2", text)
+        self.assertIn("SKIP_LOW_ATR_REGIME: 0", text)
+
+    def test_recap_without_telemetry_unchanged(self):
+        summary = {
+            "date": _TRADE_DAY,
+            "total_trades": 0,
+            "closed_trades": 0,
+            "wins": 0,
+            "win_rate": 0.0,
+            "net_pnl": 0.0,
+        }
+        text = format_discord_recap(summary, _TRADE_DAY)
+        self.assertNotIn("Regime Gates & Slippage", text)
+        self.assertIn("HAL RSI-3000 EOD", text)
+
+
+def _closed(symbol, source, pnl, day="2026-12-14"):
+    return {
+        "symbol": symbol,
+        "source": source,
+        "status": "CLOSED",
+        "pnl": pnl,
+        "closed_at": f"{day}T15:00:00-06:00",
+    }
+
+
+class SymbolBreakdownTests(unittest.TestCase):
+    def test_aggregation_by_root_and_strategy(self):
+        trades = [
+            _closed("SPY", "mr", 100.0),
+            _closed("SPY", "mr", -50.0),
+            _closed("SPY", "trend", 30.0),
+            _closed("QQQ", "trend", -20.0),
+            _closed("IWM", "mr", 10.0),
+        ]
+        breakdown = symbol_breakdown(trades)
+        mes_mr = breakdown["MES"]["MR"]
+        self.assertEqual(mes_mr["trades"], 2)
+        self.assertEqual(mes_mr["win_rate"], 0.5)
+        self.assertEqual(mes_mr["net_pnl"], 50.0)
+        self.assertEqual(mes_mr["profit_factor"], 2.0)
+        self.assertEqual(mes_mr["max_drawdown"], 50.0)
+        self.assertEqual(breakdown["MES"]["Donchian"]["trades"], 1)
+        self.assertEqual(breakdown["MES"]["ALL"]["net_pnl"], 80.0)
+        self.assertEqual(breakdown["MNQ"]["Donchian"]["net_pnl"], -20.0)
+        self.assertEqual(breakdown["MNQ"]["MR"]["trades"], 0)
+        self.assertEqual(breakdown["TOTAL"]["ALL"]["trades"], 5)
+        self.assertEqual(breakdown["TOTAL"]["Donchian"]["net_pnl"], 10.0)
+
+    def test_format_table_lists_every_root_and_strategy(self):
+        text = format_symbol_breakdown(symbol_breakdown([_closed("SPY", "mr", 5.0)]))
+        for root in ("MES", "MNQ", "M2K", "TOTAL"):
+            self.assertIn(root, text)
+        for name in ("MR", "Donchian", "ALL"):
+            self.assertIn(name, text)
+        self.assertIn("settings.json is never written", text)
+
+
+if __name__ == "__main__":
+    unittest.main()
+

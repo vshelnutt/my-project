@@ -457,6 +457,20 @@ def _cycle(book: MasterBook, trader: PaperTrader) -> int:
         }
     except Exception:
         logging.getLogger("scanner").debug("ATR15 hint seeding failed", exc_info=True)
+    # Seed the trader's latest-1m-bar timestamps from this cycle's scan
+    # rows so the SKIP_STALE_DATA guard sees each symbol's newest bar
+    # even on symbols whose fresh alert does not carry it.
+    try:
+        trader._bar_time_hints = {
+            row["symbol"]: row["bar"][1]
+            for row in rows
+            if isinstance(row, dict)
+            and row.get("symbol")
+            and isinstance(row.get("bar"), dict)
+            and row["bar"].get(1) is not None
+        }
+    except Exception:
+        logging.getLogger("scanner").debug("Bar-time hint seeding failed", exc_info=True)
     actions = trader.process(ranked, settings=settings)
     for line in actions:
         print(line, flush=True)

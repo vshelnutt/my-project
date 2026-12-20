@@ -31,6 +31,9 @@ never here.
   (port 8501, polls `/api/state` every 3s). Endpoints: `/api/state`,
   `/api/settings` (GET/POST), `/api/flatten`, `/api/eod/status`,
   `/api/eod/generate-send`, `/reports/eod_*.png`.
+- `nightly_review.py`: Read-only daily regime-gate counts + entry
+  slippage aggregation (journal + runtime_state) feeding the EOD
+  Discord "Regime Gates & Slippage" section; never writes settings.
 - `eod_chart.py`: End-of-day PNG + Discord recap (trades, IBKR fills merged,
   PnL). Auto-posts 15:05 CT weekdays once per day.
 - `backtest.py`: Offline replay + diagnostics (`--compare-guards`,
@@ -182,10 +185,21 @@ live rule); next-open fills + 1-tick slippage like every other arm.
 ## Protection Filters & Guardrail Order
 
 `guardrail_decision` denies in this order (tokens appear in scanner/paper
-logs): account drawdown shield → opening blackout → session window/RTH
-window → ADX chop gate → ATR15% vol floor → exit cooldown →
-flat-before-entry → 2-strike lockout → EMA slope → same-side cap →
-basket rank (selection, upstream).
+logs): account drawdown shield → quote freshness → stale-data guard →
+opening blackout → session window/RTH window → ADX chop gate → ATR15%
+vol floor → exit cooldown → flat-before-entry → 2-strike lockout →
+EMA slope → same-side cap → basket rank (selection, upstream).
+
+- `SKIP_STALE_DATA` (`STALE_BAR_MAX_AGE_SECONDS=90` code constant in
+  `config.py`, deliberately NOT a `settings.json` key): during active
+  entry windows (MR session windows when configured, else the RTH
+  window; trend legs follow RTH), a symbol whose latest 1m bar (alert
+  bar vs scanner-seeded hint, freshest wins) opened >90s ago — or is
+  unavailable/unparseable — blocks new entries. Stateless per cycle,
+  so entries resume automatically when fresh bars arrive. Outside
+  active windows the guard stays silent (session/RTH gates block).
+  Exactly 90s is allowed; missing bars already fail the upstream
+  freshness check (`quote is stale`).
 
 - `SKIP_ACCOUNT_DRAWDOWN` (`MAX_ACCOUNT_DRAWDOWN_PCT=15.0` code default;
   `settings.json` gains the key on first dashboard save after merge,
@@ -288,6 +302,16 @@ basket rank (selection, upstream).
   STOP/TRAIL, market-closes a missed TP2 leg when qty ≥2 is past TP2,
   resizes the stop to live held qty, and cancels stale working entry LIMITs
   on flat symbols (non-bracket orders untouched).
+- Bracket-integrity watchdog (`_check_bracket_integrity`, every reconcile
+  cycle before restore): if an open position has no working protective
+  stop (fixed STP working, an STP/TRAIL among the symbol's working
+  orders, or a working runner trail while trailing), it logs a
+  `BRACKET_WATCHDOG ... missing protective stop-loss order` warning +
+  journal line and sends ONE Discord alert per symbol per episode
+  (re-arms after protection is seen working or the position closes).
+  The restore above still re-arms protection the same cycle; a working
+  runner trail counts as protection, so TRAIL_PCT=0 fixed-stop runners
+  alert only when the resized stop itself is gone.
 - Contracts from `ib.positions()` carry an empty exchange and IBKR rejects
   orders on them (Error 321). Every order path must qualify the contract
   first (`_qualified_contract`, CME-exchange fallback for futures roots).
@@ -323,7 +347,20 @@ or `--fetch-ibkr` is passed, so a down gateway can never hang a run.
 ./venv/bin/python backtest.py --validate-core --synthetic-days 0
 ./venv/bin/python backtest.py --sweep-regime --source cache --synthetic-days 0
 ./venv/bin/python backtest.py --fetch-ibkr --days 60 --synthetic-days 0  # unsandboxed
+./venv/bin/python backtest.py --symbol-breakdown --source cache --synthetic-days 0 --days 365
 ```
+
+- `--symbol-breakdown`: read-only MES/MNQ/M2K × MR/Donchian table
+  (trades, win rate, net PnL, PF, closed-equity Max DD) from ONE
+  shared-capacity `simulate_portfolio` replay under the CURRENT
+  `settings.json` values in-memory (bracket/gates/windows from live
+  settings, T3 at `TREND_ADX_MIN`, mode selects legs; settings
+  sha256 printed before/after, never written). First run
+  (2026-12-19, full 241-session cache): TOTAL MR +$2,535/29 PF 1.80,
+  Donchian +$5,941/132 PF 1.26, ALL +$8,476/161 PF 1.33 — MNQ carries
+  it (ALL +$10,741/66 PF 1.75: MR +$3,467 PF 3.60, Donchian +$7,275
+  PF 1.56) while MES ALL −$1,293/38 PF 0.82 and M2K ALL −$973/57
+  PF 0.77 lose. In-sample diagnostic only; no live retune from it.
 
 - `--fetch-ibkr` pulls `--days` calendar days of `useRTH=False` 1m bars on
   read-only client 99 (7-day chunks) into gitignored
@@ -438,6 +475,22 @@ Manual: dashboard button / `POST /api/eod/generate-send`, or
 `./venv/bin/python eod_chart.py --date YYYY-MM-DD --post-discord`.
 IBKR-dependent reruns must run unsandboxed (sandbox cannot reach port 4002).
 
+`nightly_review.py` is the read-only post-market attribution layer:
+the trader counts blocked evaluations per CT day by token
+(`TRACKED_SKIP_TOKENS`: SKIP_ADX_REGIME, SKIP_LOW_ATR_REGIME,
+SKIP_SESSION_WINDOW, SKIP_2STRIKE_LOCKOUT, SKIP_DAILY_LOSS_LIMIT —
+the kill-switch line counts too — and SKIP_STALE_DATA) in
+`_record`, exposed via snapshot as `daily_skip_counts` /
+`skip_counts_date` into `runtime_state.json`; each journal trade
+records `signal_price` plus signed adverse `entry_slippage_*`
+(ticks/points/pct/usd, fill vs signal trigger, qty-weighted) at
+submit. `nightly_review.load_daily_review` aggregates both (journal
++ runtime, stale-day counters ignored) and `eod_chart` attaches it
+to the recap as a "Regime Gates & Slippage" section. Standalone:
+`./venv/bin/python nightly_review.py [--date YYYY-MM-DD]`. Nothing
+here writes `settings.json` (counters are in-memory per process and
+reset on restart; the journal slippage fields persist).
+
 ## Dashboard Notes
 
 HAL RSI-3000 dark terminal (`templates/index.html`): selector tiles with
@@ -455,7 +508,7 @@ concurrency toggle offers 1 Global / per-index caps.
 
 ## Tests & Restart Checklist
 
-- Full suite: `./venv/bin/python -m pytest -q` — 327 passed at the last full
+- Full suite: `./venv/bin/python -m pytest -q` — 454 passed at the last full
   run (2026-12-19). Focused files: `tests/test_backtest.py` (offline loader,
   cache roundtrip, sweep/validate/regime grids, settings-hash checks),
   `tests/test_guardrails.py` (bracket/watchdog/flat-lock), `test_trend_protection.py`
@@ -465,7 +518,10 @@ concurrency toggle offers 1 Global / per-index caps.
   `test_indicators.py` (incl. Wilder ADX), `test_regime.py`,
   `test_risk_shield.py`, `test_trend_strategies.py`,
   `test_strategy_mode.py` (mode filter, endpoint, USD limit, live
-  Donchian alerts, `_consider` trend bypass).
+  Donchian alerts, `_consider` trend bypass),
+  `test_operational_upgrades.py` (SKIP_STALE_DATA guard + ordering,
+  bracket-integrity watchdog, skip/slippage telemetry, EOD recap
+  section, symbol-breakdown aggregation).
 - Known wrinkle resolved: `test_pnl_and_reconcile`'s CT-day test stamps from
   the real clock; the fix (`_subscribe_pnl(now)` stamping the resolved
   instant) is committed in `trader.py` (2026-12-19), so fresh checkouts pass
@@ -554,6 +610,16 @@ concurrency toggle offers 1 Global / per-index caps.
   border, regime pill, ADX/ATR/trend/RSI metrics line, position bracket
   grid or waiting banner, rules legend). Restart dashboard + scanner
   Monday to pick up the card code (cap value reloads live).
+- Operational upgrades shipped with `settings.json` UNTOUCHED
+  (2026-12-19, tests 454 passed; hash `11fd37c9…` before/after):
+  SKIP_STALE_DATA 90s guard (code constant, auto-resume), bracket-
+  integrity watchdog (warning + one Discord alert per missing-stop
+  episode, restore unchanged), nightly skip/slippage telemetry
+  (snapshot counters + journal `entry_slippage_*`, EOD "Regime Gates
+  & Slippage" section, `nightly_review.py` CLI), and read-only
+  `--symbol-breakdown` (MNQ-led in-sample; see Backtester). Restart
+  dashboard + scanner Monday to pick up the code; watch for
+  `SKIP_STALE_DATA` on feed stalls and `BRACKET_WATCHDOG` lines.
 - Full dated history (2026-12-14..19: front-month pin, scaled exits, EOD,
   flat-lock, standalone-exit root cause, watchdog, trend protection, basket
   ranking, backtester builds/runs): [docs/AGENTS_ARCHIVE.md](docs/AGENTS_ARCHIVE.md).
@@ -566,6 +632,10 @@ concurrency toggle offers 1 Global / per-index caps.
   `SKIP_LOW_ATR_REGIME` when ATR15% < 0.15 (dead tape),
   `SKIP_OPEN_BLACKOUT` 08:30–08:50, `SKIP_2STRIKE_LOCKOUT` after a second
   same-direction loss, `SKIP_BASKET_RANK` on simultaneous same-direction
-  setups (slope token stays dark while the filter is off);
+  setups (slope token stays dark while the filter is off),
+  `SKIP_STALE_DATA` if a symbol's 1m feed stalls >90s inside a window
+  (entries resume on the next fresh bar), and any `BRACKET_WATCHDOG`
+  missing-stop warning + Discord alert; confirm the EOD recap carries
+  the Regime Gates & Slippage section;
   (3) judge the promoted config on forward paper evidence only — no
   further retune from the in-sample window.

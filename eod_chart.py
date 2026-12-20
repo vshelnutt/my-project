@@ -1290,6 +1290,24 @@ def format_discord_recap(summary_or_date, date_or_summary=None) -> str:
             )
         else:
             lines.append(f"• {SYMBOLS.get(label, label)} ({label}): $+0.00 · 0 trades · 0.0% win")
+    # Post-market attribution (nightly_review): daily regime-gate block
+    # counts + entry slippage. Read-only; absent on summaries built
+    # without telemetry (older callers/tests) — section simply omitted.
+    if summary.get("regime_gates") or summary.get("daily_skip_counts") or summary.get("slippage"):
+        try:
+            from nightly_review import format_regime_gates_section
+
+            lines.append(
+                format_regime_gates_section(
+                    summary.get("regime_gates")
+                    or {
+                        "skip_counts": summary.get("daily_skip_counts"),
+                        "slippage": summary.get("slippage"),
+                    }
+                )
+            )
+        except Exception:
+            log.debug("Regime Gates & Slippage section unavailable", exc_info=True)
     return "\n".join(lines)
 
 
@@ -2038,6 +2056,25 @@ def eod_chart_path(for_date=None) -> Path:
     return REPORTS_DIR / f"eod_{_parse_date(for_date).isoformat()}.png"
 
 
+def _attach_nightly_review(stats: dict, wanted) -> dict:
+    """Attach read-only regime-gate/slippage telemetry to EOD stats.
+
+    Counts come from runtime_state (trader snapshot) and slippage from
+    the trade journal via ``nightly_review.load_daily_review``; any
+    failure leaves the recap unchanged. Never writes settings.json.
+    """
+    try:
+        from nightly_review import load_daily_review
+
+        review = load_daily_review(day=wanted)
+        stats["regime_gates"] = review
+        stats["daily_skip_counts"] = review.get("skip_counts") or {}
+        stats["slippage"] = review.get("slippage") or {}
+    except Exception:
+        log.debug("Nightly review enrichment unavailable", exc_info=True)
+    return stats
+
+
 def generate_and_post(
     date=None,
     settings: dict | None = None,
@@ -2092,6 +2129,7 @@ def generate_and_post(
     stats = summarize_trades(day_trades, wanted)
     if ib_daily_pnl is not None:
         stats["ib_daily_pnl"] = ib_daily_pnl
+    _attach_nightly_review(stats, wanted)
     if bars_by_symbol is None:
         if bars_provider is not None:
             try:
@@ -2169,6 +2207,7 @@ def main(argv: list[str] | None = None) -> int:
     stats = summarize_trades(day_trades, wanted)
     if ib_daily_pnl is not None:
         stats["ib_daily_pnl"] = ib_daily_pnl
+    _attach_nightly_review(stats, wanted)
     bars = collect_bars(wanted, args.bars_source, trades=day_trades)
     path = generate_eod_chart(wanted, bars_by_symbol=bars, trades=day_trades, out_path=args.out, summary=stats)
     print(format_discord_recap(stats, wanted), flush=True)

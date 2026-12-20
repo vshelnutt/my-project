@@ -92,6 +92,13 @@ HMDS_RESET_END = (21, 30)
 SCAN_INTERVAL_SECONDS = 60
 # A 1m bar older than this is not tradable (session closed or data stalled).
 MAX_SIGNAL_AGE_SECONDS = 180
+# Stale-data guard (SKIP_STALE_DATA in trader.py): during active entry
+# windows, a symbol whose latest 1m bar opened more than this many
+# seconds ago blocks new entries until fresh bars arrive (stateless
+# per-cycle check, so trading resumes automatically). Code constant
+# only — deliberately not a settings.json key, so the validated Monday
+# configuration stays untouched.
+STALE_BAR_MAX_AGE_SECONDS = 90
 
 DISCORD_WEBHOOK = os.getenv("DISCORD_WEBHOOK_URL", "")
 DISCORD_WEBHOOK_URL = DISCORD_WEBHOOK

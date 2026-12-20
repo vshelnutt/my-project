@@ -98,6 +98,7 @@ from config import (
     CME_EXCHANGE,
     CONFLUENCE_MIN_SCORE,
     DIRECTION_LOSS_STRIKE_LIMIT,
+    DISCORD_WEBHOOK,
     EMA_SLOPE_ATR_MULTIPLIER,
     ENABLE_DYNAMIC_TP2,
     ENABLE_EMA_SLOPE_FILTER,
@@ -126,6 +127,7 @@ from config import (
     ROLLOVER_DAYS_BEFORE_EXPIRY,
     RUNNER_TRAIL_TIGHTEN_AT_PCT,
     RUNNER_TRAIL_TIGHTENED_PCT,
+    STALE_BAR_MAX_AGE_SECONDS,
     STOP_LOSS_DOLLARS,
     SYMBOLS,
     TAKE_PROFIT_DOLLARS,
@@ -136,6 +138,7 @@ from config import (
 from data_fetcher import ET, contract_label, resolve_front_contract
 from ib_loop import ensure_event_loop
 from indicators import ema_last, ema_slope_blocked
+from nightly_review import TRACKED_SKIP_TOKENS, normalize_skip_counts, skip_token_for_line, summarize_slippage
 from settings_store import ROOT, coerce_settings, hhmm_minutes, load_settings, normalize_strategy_mode
 from strategies.trend_following import TREND_STOP_PCT, TREND_TARGET_PCT, TREND_TRAIL_PCT
 
@@ -662,6 +665,7 @@ def guardrail_decision(
     adx_regime_reason: str | None = None,
     low_atr_regime_reason: str | None = None,
     account_drawdown_reason: str | None = None,
+    stale_data_reason: str | None = None,
 ) -> tuple[bool, str]:
     """Deterministic allow/deny. The reason is stable and safe to log.
 
@@ -676,7 +680,10 @@ def guardrail_decision(
     legacy ``rth_open`` check applies. The ATR floor sits immediately
     after the ADX chop gate. The account drawdown shield
     (``account_drawdown_reason``, SKIP_ACCOUNT_DRAWDOWN) is a hard stop
-    checked right after the daily-loss halt, before freshness.
+    checked right after the daily-loss halt, before freshness. The
+    stale-data guard (``stale_data_reason``, SKIP_STALE_DATA) sits
+    right after the freshness check: an active-window symbol whose
+    latest 1m bar is too old blocks before any regime/session logic.
     """
     if symbol not in TRADE_SYMBOLS:
         return False, "symbol is not tradable"
@@ -690,6 +697,8 @@ def guardrail_decision(
         return False, account_drawdown_reason
     if not fresh:
         return False, "quote is stale"
+    if stale_data_reason:
+        return False, stale_data_reason
     if open_blackout_reason:
         return False, open_blackout_reason
     if session_window_reason:
@@ -937,6 +946,121 @@ def low_atr_regime_reason(atr15_pct, threshold) -> str | None:
     if value < thr:
         return f"SKIP_LOW_ATR_REGIME: ATR15 {value:.3f}% < {thr:g}% minimum volatility gate"
     return None
+
+
+def bar_age_seconds(bar_time, now: datetime) -> float | None:
+    """Seconds from a 1m bar's open timestamp to ``now``, or None.
+
+    Future timestamps (clock skew) clamp to 0 — fresh, never stale.
+    Unparseable/missing timestamps return None (callers fail closed).
+    """
+    if bar_time is None:
+        return None
+    try:
+        opened = pd.Timestamp(bar_time)
+    except Exception:
+        return None
+    if opened is None or pd.isna(opened):
+        return None
+    opened = opened.tz_localize("UTC") if opened.tzinfo is None else opened.tz_convert("UTC")
+    current = pd.Timestamp(now)
+    current = current.tz_localize("UTC") if current.tzinfo is None else current.tz_convert("UTC")
+    return max(0.0, (current - opened).total_seconds())
+
+
+def stale_bar_reason(
+    bar_time,
+    now: datetime,
+    max_age_seconds: float = STALE_BAR_MAX_AGE_SECONDS,
+    active_window: bool = True,
+) -> str | None:
+    """SKIP_STALE_DATA reason text, or None when the feed is fresh.
+
+    Only applies during active entry windows (``active_window``);
+    outside them the session/RTH gates block anyway. A bar exactly at
+    the limit is allowed — only strictly older blocks. Missing or
+    unparseable timestamps fail closed. The check is stateless, so
+    entries resume automatically on the first cycle with a fresh bar.
+    """
+    if not active_window:
+        return None
+    try:
+        limit = float(max_age_seconds)
+    except (TypeError, ValueError):
+        limit = float(STALE_BAR_MAX_AGE_SECONDS)
+    if limit <= 0 or not math.isfinite(limit):
+        return None
+    age = bar_age_seconds(bar_time, now)
+    if age is None:
+        return (
+            f"SKIP_STALE_DATA: latest 1m bar timestamp unavailable "
+            f"(gate <= {limit:g}s old during entry windows)"
+        )
+    if age > limit:
+        return (
+            f"SKIP_STALE_DATA: latest 1m bar is {age:.0f}s old "
+            f"(> {limit:g}s limit); entries resume when fresh bars arrive"
+        )
+    return None
+
+
+def entry_slippage(symbol: str, side: str, signal_price, fill_price, quantity) -> dict | None:
+    """Signed adverse entry slippage: fill vs the signal trigger price.
+
+    Positive ticks/pct/usd = the fill was worse than the signal
+    reference (paid up on a LONG, sold down on a SHORT); negative is a
+    favourable fill. Returns None when either price is unusable, so
+    pre-telemetry/recovered trades simply record no slippage.
+    """
+    try:
+        signal = float(signal_price)
+        fill = float(fill_price)
+        qty = float(quantity)
+    except (TypeError, ValueError):
+        return None
+    if signal <= 0 or fill <= 0 or qty <= 0 or not (math.isfinite(signal) and math.isfinite(fill)):
+        return None
+    root = SYMBOLS.get(symbol, symbol)
+    tick = float(FUTURE_TICK.get(root, 0.01) or 0.01)
+    multiplier = float(FUTURE_MULTIPLIER.get(root, 1.0) or 1.0)
+    direction = 1.0 if str(side).upper() in ("BUY", "LONG") else -1.0
+    adverse_points = direction * (fill - signal)
+    return {
+        "ticks": round(adverse_points / tick, 4) if tick > 0 else 0.0,
+        "points": round(adverse_points, 4),
+        "pct": round(adverse_points / signal * 100.0, 6),
+        "usd": round(adverse_points * multiplier * qty, 2),
+    }
+
+
+def has_working_protective_stop(state: dict | None, working_trades=None) -> bool:
+    """True when an open bracket currently has live downside protection.
+
+    Protective = the fixed stop leg working, a working STP/TRAIL order
+    among the symbol's working trades (covers legs the in-memory state
+    lost track of), or — once the runner trail is active — a working
+    trail leg. Duck-typed so tests can pass lightweight fakes.
+    """
+    state = state if isinstance(state, dict) else {}
+
+    def _working(trade) -> bool:
+        if trade is None:
+            return False
+        try:
+            return bool(PaperTrader._order_is_working(trade))
+        except Exception:
+            return False
+
+    if _working(state.get("stop_trade")):
+        return True
+    if state.get("trailing_active") and _working(state.get("trailing_trade")):
+        return True
+    for trade in working_trades or []:
+        order_type = str(getattr(getattr(trade, "order", None), "orderType", "") or "").upper()
+        if order_type.startswith("STP") or order_type == "TRAIL":
+            if _working(trade):
+                return True
+    return False
 
 
 def in_open_blackout(
@@ -1634,6 +1758,23 @@ class PaperTrader:
         # Last completed 15m ATR(14) percent hints, same feeders, for
         # the SKIP_LOW_ATR_REGIME minimum-volatility floor.
         self._atr15_pct_hints: dict[str, float] = {}
+        # Latest 1m bar-open timestamps per symbol (fed by main.py from
+        # the scan rows and by process() from alerts) for the
+        # SKIP_STALE_DATA guard. ``bar_time_provider`` (callable/dict)
+        # is authoritative when set, for tests/embedders.
+        self._bar_time_hints: dict[str, object] = {}
+        self.bar_time_provider = None
+        # Daily blocked-signal telemetry (nightly_review.TRACKED_SKIP_TOKENS):
+        # CT date -> token counts, incremented in _record as denials are
+        # logged and exposed via snapshot()/runtime_state.json.
+        self._daily_skip_counts: dict[str, dict[str, int]] = {}
+        # Bracket-integrity watchdog state: symbols already Discord-
+        # alerted for a missing protective stop in the current episode
+        # (cleared as soon as protection is seen working again).
+        self._missing_stop_alerted: set[str] = set()
+        # Discord webhook override for watchdog alerts (tests/embedders);
+        # None resolves DISCORD_WEBHOOK_URL from the environment/config.
+        self.discord_webhook_url: str | None = None
 
     def process(self, alerts: list[dict], now: datetime | None = None, settings: dict | None = None) -> list[str]:
         """Apply guardrails and, when enabled, submit brackets. Returns log lines.
@@ -1855,6 +1996,16 @@ class PaperTrader:
                 if not hasattr(self, "_atr15_pct_hints") or self._atr15_pct_hints is None:
                     self._atr15_pct_hints = {}
                 self._atr15_pct_hints[str(alert["symbol"])] = atr_value
+        # Alert-carried latest-1m-bar timestamps refresh the SKIP_STALE_DATA
+        # hints (main.py also seeds hints from the scan rows each cycle).
+        for alert in alerts:
+            if not isinstance(alert, dict) or not alert.get("symbol"):
+                continue
+            bar_time = alert.get("bar_time") or alert.get("latest_bar_time")
+            if bar_time is not None:
+                if not hasattr(self, "_bar_time_hints") or self._bar_time_hints is None:
+                    self._bar_time_hints = {}
+                self._bar_time_hints[str(alert["symbol"])] = bar_time
         actions.extend(self._manage_scaled_exits(current, price_hints=price_hints))
         # Start any deferred post-exit cooldown whose trade is now verified
         # flat at IBKR (e.g. a flatten that filled between cycles).
@@ -2042,6 +2193,13 @@ class PaperTrader:
             ),
             "account_drawdown_halted": bool(getattr(self, "_drawdown_reason", None)),
             "strategy_mode": normalize_strategy_mode(getattr(self, "_strategy_mode", "mr_only")),
+            "daily_skip_counts": self._today_skip_counts(),
+            "skip_counts_date": self._ct_today().isoformat(),
+            "daily_slippage": summarize_slippage(
+                getattr(self, "_trades", []) or [], day=self._ct_today()
+            ),
+            "stale_bar_max_age_seconds": float(STALE_BAR_MAX_AGE_SECONDS),
+            "tracked_skip_tokens": list(TRACKED_SKIP_TOKENS),
         }
 
     def _active_positions_snapshot(self, live_positions: list[dict] | None = None) -> dict:
@@ -2163,8 +2321,49 @@ class PaperTrader:
             }
         return active
 
+    def _count_skip_lines(self, lines, when=None) -> None:
+        """Increment today's per-token blocked-signal counters (CT day)."""
+        try:
+            moment = when or datetime.now(CT)
+            day_key = (
+                moment.replace(tzinfo=CT).date().isoformat()
+                if moment.tzinfo is None
+                else moment.astimezone(CT).date().isoformat()
+            )
+        except Exception:
+            return
+        today = normalize_skip_counts(
+            (getattr(self, "_daily_skip_counts", None) or {}).get(day_key)
+        )
+        changed = False
+        for line in lines or []:
+            token = skip_token_for_line(line)
+            if token is not None:
+                today[token] += 1
+                changed = True
+        if changed:
+            if not hasattr(self, "_daily_skip_counts") or self._daily_skip_counts is None:
+                self._daily_skip_counts = {}
+            self._daily_skip_counts[day_key] = today
+
+    def _today_skip_counts(self, when=None) -> dict[str, int]:
+        """Zero-filled tracked skip counts for the CT day of ``when``."""
+        try:
+            moment = when or datetime.now(CT)
+            day_key = (
+                moment.replace(tzinfo=CT).date().isoformat()
+                if moment.tzinfo is None
+                else moment.astimezone(CT).date().isoformat()
+            )
+        except Exception:
+            day_key = datetime.now(CT).date().isoformat()
+        return normalize_skip_counts(
+            (getattr(self, "_daily_skip_counts", None) or {}).get(day_key)
+        )
+
     def _record(self, lines: list[str]) -> list[str]:
         stamp = datetime.now(ET).strftime("%Y-%m-%d %H:%M:%S ET")
+        self._count_skip_lines(lines)
         for line in lines:
             # Never store the same line twice in a row: repeated cycle
             # notices (halt, skips) would otherwise evict real fills
@@ -2824,7 +3023,12 @@ class PaperTrader:
     def load_trade_journal(self) -> list[dict]:
         return list(self._trades)
 
-    def _record_open_trade(self, symbol, side, prices, contract, now, strategy_tag: str | None = None) -> None:
+    def _record_open_trade(
+        self, symbol, side, prices, contract, now,
+        strategy_tag: str | None = None,
+        signal_price: float | None = None,
+        slippage: dict | None = None,
+    ) -> None:
         try:
             if len(prices) == 4:
                 limit, tp1, tp2, stop = prices
@@ -2844,6 +3048,14 @@ class PaperTrader:
                     ),
                     "entry_time": self._as_wall(now).isoformat(),
                     "entry_price": float(limit),
+                    # Signal trigger vs actual fill (nightly_review
+                    # aggregates these; None when unrecorded, e.g. a
+                    # restart-recovered trade with no signal price).
+                    "signal_price": (None if signal_price is None else float(signal_price)),
+                    "entry_slippage_ticks": (None if not slippage else float(slippage.get("ticks"))),
+                    "entry_slippage_points": (None if not slippage else float(slippage.get("points"))),
+                    "entry_slippage_pct": (None if not slippage else float(slippage.get("pct"))),
+                    "entry_slippage_usd": (None if not slippage else float(slippage.get("usd"))),
                     "tp1": float(tp1),
                     "tp2": float(tp2),
                     "stop": float(stop),
@@ -3168,6 +3380,23 @@ class PaperTrader:
             self._live_atr15_pct(symbol, alert),
             getattr(self, "_min_atr15_pct", float(MIN_ATR15_PCT)),
         )
+        # Stale-data guard (SKIP_STALE_DATA): only during active entry
+        # windows — the MR session windows when configured, else the
+        # single RTH window; trend legs follow the RTH window exactly
+        # like their rth_open slot below. Outside those windows the
+        # session/RTH gates block anyway, so the guard stays silent.
+        if is_trend or not session_windows:
+            stale_active = in_entry_window(
+                now, self._rth_start or None, self._rth_end or None
+            )
+        else:
+            stale_active = in_session_windows(now, session_windows)
+        stale_reason = stale_bar_reason(
+            self._live_bar_time(symbol, alert, now),
+            now,
+            float(STALE_BAR_MAX_AGE_SECONDS),
+            active_window=stale_active,
+        )
         allowed, reason = guardrail_decision(
             symbol=symbol,
             side=side,
@@ -3201,6 +3430,7 @@ class PaperTrader:
             adx_regime_reason=adx_reason,
             low_atr_regime_reason=atr_reason,
             account_drawdown_reason=getattr(self, "_drawdown_reason", None),
+            stale_data_reason=stale_reason,
         )
         if not allowed and exit_remaining > 0 and reason.startswith("cooldown active after"):
             reason = f"cooldown active after {self.cooldown_kind(symbol) or 'exit'} ({exit_remaining / 60:.1f} min left)"
@@ -3216,6 +3446,7 @@ class PaperTrader:
         return self._submit_bracket(
             symbol, side, prices, now,
             strategy_tag=strategy_tag, stop_pct=stop_pct_leg, trail_pct=trail_pct_leg,
+            signal_price=float(reference) if reference else None,
         )
 
     def _submit_bracket(
@@ -3227,6 +3458,7 @@ class PaperTrader:
         strategy_tag: str | None = None,
         stop_pct: float | None = None,
         trail_pct: float | None = None,
+        signal_price: float | None = None,
     ) -> str:
         assert self.ib is not None
         leg_tag = (
@@ -3307,6 +3539,15 @@ class PaperTrader:
         # reported fill price the prospective level is the fallback
         # (shift 0), which keeps direct-call legacy behaviour intact.
         fill_price = self._fill_price(parent_trade, limit) if entry_filled else float(limit)
+        # Entry-slippage telemetry (nightly_review): signed adverse
+        # ticks from the signal trigger to the actual fill. Falls back
+        # to the prospective anchor (``limit``) when a direct caller
+        # supplied no signal price — normally identical, so slippage 0.
+        slip = (
+            entry_slippage(symbol, side, signal_price or float(limit), fill_price, quantity)
+            if entry_filled
+            else None
+        )
         if entry_filled and fill_price > 0 and abs(fill_price - float(limit)) > 1e-9:
             shift = float(fill_price) - float(limit)
             tp1 = round_tick(float(tp1) + shift, tick)
@@ -3405,6 +3646,8 @@ class PaperTrader:
             "local_symbol": contract_label(contract),
             "contract_label": contract_label(contract),
             "parent_trade": parent_trade,
+            "signal_price": float(signal_price) if signal_price else float(limit),
+            "entry_slippage": slip,
             "tp1_trade": tp1_trade,
             "tp2_trade": tp2_trade,
             "stop_trade": stop_trade,
@@ -3427,7 +3670,12 @@ class PaperTrader:
             if len(prices) == 4
             else (float(fill_price), float(tp2), float(stop))
         )
-        self._record_open_trade(symbol, side, anchored_prices, contract, now, strategy_tag=leg_tag)
+        self._record_open_trade(
+            symbol, side, anchored_prices, contract, now,
+            strategy_tag=leg_tag,
+            signal_price=float(signal_price) if signal_price else float(limit),
+            slippage=slip,
+        )
         return (
             f"submitted {side} {symbol} {quantity}@{fill_price} MKT "
             f"tp1={tp1} tp2={tp2} stop={stop} via {exchange} [{leg_tag}]"
@@ -3693,6 +3941,47 @@ class PaperTrader:
             if math.isfinite(value):
                 return value
         return None
+
+    def _live_bar_time(self, symbol: str, alert: dict | None = None, now: datetime | None = None):
+        """Latest 1m bar open timestamp for ``symbol``, or None.
+
+        Resolution order mirrors :meth:`_live_adx15`: explicit
+        ``bar_time_provider`` (authoritative when set), then the
+        alert-carried value, then scanner-seeded hints. None means the
+        stale-data guard fails closed during active entry windows.
+        """
+        provider = getattr(self, "bar_time_provider", None)
+        if provider is not None:
+            try:
+                if callable(provider):
+                    return provider(symbol)
+                if isinstance(provider, dict):
+                    return provider.get(symbol)
+            except Exception:
+                log.debug("bar_time_provider failed for %s", symbol, exc_info=True)
+                return None
+            return None
+        candidates = []
+        if isinstance(alert, dict):
+            candidates.append(alert.get("bar_time") or alert.get("latest_bar_time"))
+        candidates.append((getattr(self, "_bar_time_hints", None) or {}).get(symbol))
+        # The guard asks for the LATEST bar: take the freshest usable
+        # timestamp among the alert's signal bar and the scanner hint
+        # (main.py reseeds hints from the newest scan row each cycle).
+        best = None
+        best_age = None
+        for raw in candidates:
+            if raw is None:
+                continue
+            age = bar_age_seconds(raw, now or datetime.now(CT))
+            if age is None:
+                if best is None:
+                    best = raw
+                continue
+            if best_age is None or age < best_age:
+                best = raw
+                best_age = age
+        return best
 
     def _live_trend5(self, symbol: str) -> dict | None:
         """Completed-bar 5m EMA20/slope/ATR14 for ``symbol``, or None.
@@ -4040,6 +4329,71 @@ class PaperTrader:
                 log.warning("Watchdog cancel failed for %s order %s", symbol, getattr(trade.order, "orderId", ""), exc_info=True)
         return cancelled
 
+    def _send_discord_text(self, text: str) -> bool:
+        """Best-effort plain-text Discord post for watchdog alerts.
+
+        Never raises: a notification failure must not disturb bracket
+        management. The webhook resolves from ``discord_webhook_url``
+        (tests/embedders), then the ``DISCORD_WEBHOOK_URL`` env/config
+        value — the same source alerts.py uses.
+        """
+        webhook = str(getattr(self, "discord_webhook_url", None) or DISCORD_WEBHOOK or "").strip()
+        if not webhook:
+            return False
+        try:
+            import requests
+
+            response = requests.post(webhook, json={"content": str(text)}, timeout=5)
+            return int(response.status_code) < 400
+        except Exception:
+            log.debug("Bracket watchdog Discord alert failed", exc_info=True)
+            return False
+
+    def _check_bracket_integrity(self, symbol, state, qty, working_trades=None, when=None) -> list[str]:
+        """Bracket-integrity watchdog: alert when protection is missing.
+
+        Runs every reconcile cycle for each open position (before the
+        missing-leg restore below). If the bracket has no working
+        protective stop (fixed STP or active runner trail), log a
+        warning, return a journal line, and send one Discord alert per
+        episode per symbol; the restore in ``_reconcile_symbol`` then
+        re-arms protection as usual. The alerted set clears as soon as
+        protection is seen working (or the position closes), so a
+        later episode alerts again.
+        """
+        try:
+            held = int(round(abs(float(qty or 0))))
+        except (TypeError, ValueError):
+            held = 0
+        alerted = getattr(self, "_missing_stop_alerted", None)
+        if alerted is None:
+            self._missing_stop_alerted = set()
+            alerted = self._missing_stop_alerted
+        if held <= 0:
+            alerted.discard(symbol)
+            return []
+        if has_working_protective_stop(state, working_trades):
+            alerted.discard(symbol)
+            return []
+        log.warning(
+            "BRACKET_WATCHDOG %s x%s: open position missing protective "
+            "stop-loss order; reconcile will restore it",
+            symbol, held,
+        )
+        line = (
+            f"BRACKET_WATCHDOG {symbol} x{held}: missing protective "
+            "stop-loss order (restoring)"
+        )
+        if symbol not in alerted:
+            alerted.add(symbol)
+            side = str((state or {}).get("side") or "")
+            self._send_discord_text(
+                f"**BRACKET WATCHDOG** {symbol} {side} x{held}: open position "
+                "is missing its protective stop-loss order; "
+                "auto-restore running this cycle — check the scanner log."
+            )
+        return [line]
+
     def _watchdog_flatten_if_breached(self, symbol, state, qty, price, when, contract=None) -> list[str]:
         """Hard initial-stop watchdog for one open symbol.
 
@@ -4140,6 +4494,12 @@ class PaperTrader:
         )
         if watchdog:
             return watchdog
+        # Bracket-integrity watchdog: warn + Discord-alert (once per
+        # episode) when the open position has no working protective
+        # stop, before the restore logic below re-arms it.
+        actions.extend(
+            self._check_bracket_integrity(symbol, state, qty, working, when)
+        )
         exit_side = str(state.get("exit_side") or ("SELL" if state.get("side") == "BUY" else "BUY"))
         tp1_done = bool(state.get("tp1_done")) or self._trade_filled(state.get("tp1_trade"))
         tp2_done = bool(state.get("tp2_done")) or self._trade_filled(state.get("tp2_trade"))

@@ -4856,6 +4856,159 @@ def simulate_portfolio(
     return result, info
 
 
+def _mr_windows_from_settings(active: dict):
+    """SESSION_WINDOWS as CT minute tuples for simulate_portfolio, or None."""
+    from settings_store import hhmm_minutes
+    from trader import session_windows_from
+
+    windows = tuple(
+        (hhmm_minutes(start), hhmm_minutes(end))
+        for start, end in session_windows_from(active)
+    )
+    return windows or None
+
+
+def symbol_breakdown(trades: list) -> dict:
+    """Per-symbol x strategy stats over closed trades (pure).
+
+    Keys are CME roots (MES/MNQ/M2K); each root carries ``MR`` (mean
+    reversion, source ``"mr"``), ``Donchian`` (source ``"trend"``),
+    and ``ALL`` buckets via :func:`_trade_bucket_stats` (trades, win
+    rate, net PnL, profit factor, closed-equity max drawdown).
+    """
+    buckets: dict[str, dict[str, list]] = {
+        SYMBOLS.get(symbol, symbol): {"MR": [], "Donchian": [], "ALL": []}
+        for symbol in TRADE_SYMBOLS
+    }
+    overall: dict[str, list] = {"MR": [], "Donchian": [], "ALL": []}
+    for trade in trades or []:
+        if not isinstance(trade, dict) or trade.get("status", "CLOSED") != "CLOSED":
+            continue
+        root = SYMBOLS.get(str(trade.get("symbol") or ""), str(trade.get("symbol") or ""))
+        strategy = "Donchian" if str(trade.get("source") or "mr") == "trend" else "MR"
+        overall[strategy].append(trade)
+        overall["ALL"].append(trade)
+        if root in buckets:
+            buckets[root][strategy].append(trade)
+            buckets[root]["ALL"].append(trade)
+    result = {
+        root: {name: _trade_bucket_stats(rows) for name, rows in groups.items()}
+        for root, groups in buckets.items()
+    }
+    result["TOTAL"] = {
+        name: _trade_bucket_stats(rows) for name, rows in overall.items()
+    }
+    return result
+
+
+def run_symbol_breakdown(
+    frames: dict[str, pd.DataFrame],
+    settings: dict,
+    *,
+    commission: float = DEFAULT_COMMISSION_PER_CONTRACT,
+    slippage_ticks: int = DEFAULT_SLIPPAGE_TICKS,
+) -> tuple[dict, RunResult, dict]:
+    """Shared-capacity MR+Donchian replay under the CURRENT settings.
+
+    Read-only diagnostic: bracket/gates/windows come from the live
+    ``settings.json`` values (in-memory copy only), trend legs are the
+    T3 Donchian detector at ``TREND_ADX_MIN``, and ``STRATEGY_MODE``
+    selects which legs run (``both`` runs the shared portfolio).
+    Returns (breakdown, portfolio result, shield info).
+    """
+    from dataclasses import replace as _dc_replace
+
+    from settings_store import normalize_strategy_mode
+    from strategies.trend_following import build_symbol_series, donchian_signals
+
+    active = coerce_settings(settings)
+    mode = normalize_strategy_mode(active.get("STRATEGY_MODE"))
+    steps_by_delta = build_sweep_steps(frames, active, deltas=(0.0,))
+    steps = steps_by_delta.get(0.0) or []
+    if mode == "trend_only":
+        steps = [_dc_replace(step, alerts=[]) for step in steps]
+    signals: list[dict] = []
+    if mode in ("both", "trend_only"):
+        adx_min = float(active.get("TREND_ADX_MIN", 30.0) or 30.0)
+        for symbol in TRADE_SYMBOLS:
+            series = build_symbol_series(frames.get(symbol), symbol)
+            signals.extend(donchian_signals(series, adx_min=adx_min))
+        signals.sort(key=lambda row: (int(row["close_ns"]), str(row["symbol"])))
+    guards = comparison_modes(active)[1]
+    adx_raw = float(active.get("ADX15_MAX_THRESHOLD", 0.0) or 0.0)
+    atr_raw = float(active.get("MIN_ATR15_PCT", 0.0) or 0.0)
+    result, info = simulate_portfolio(
+        steps,
+        signals,
+        active,
+        guards,
+        commission=commission,
+        slippage_ticks=slippage_ticks,
+        stop_pct=float(active.get("STOP_LOSS_PCT", 0.30)),
+        target_pct=float(active.get("TAKE_PROFIT_PCT", 0.30)),
+        trail_pct=float(active.get("TRAIL_PCT", 0.0)),
+        dynamic_tp2=bool(active.get("ENABLE_DYNAMIC_TP2", False)),
+        adx_max=adx_raw if adx_raw > 0 else None,
+        atr15_min_pct=atr_raw if atr_raw > 0 else None,
+        mr_entry_windows=_mr_windows_from_settings(active),
+        trend_entry_windows=None,
+        label="Symbol breakdown (current settings, shared MR+Donchian)",
+    )
+    info = dict(info)
+    info["strategy_mode"] = mode
+    info["sessions"] = sorted({step.time.astimezone(CT).date() for step in steps})
+    return symbol_breakdown(result.trades), result, info
+
+
+def format_symbol_breakdown(breakdown: dict, meta: dict | None = None, info: dict | None = None) -> str:
+    """MES/MNQ/M2K x MR/Donchian table for --symbol-breakdown."""
+    meta = meta or {}
+    info = info or {}
+    lines = [
+        "Per-symbol breakdown — current main settings, shared MR+Donchian replay (offline, read-only)",
+        "",
+    ]
+    if meta:
+        if meta.get("source"):
+            lines.append(f"Source: {meta.get('source')}")
+        if meta.get("bars_cache"):
+            lines.append(f"Bars cache: {meta['bars_cache']}")
+        sessions = info.get("sessions") or meta.get("sessions")
+        if sessions:
+            lines.append(f"Sessions: {len(sessions)} ({min(sessions)} .. {max(sessions)})")
+        lines.append(
+            f"Commission: ${float(meta.get('commission', DEFAULT_COMMISSION_PER_CONTRACT)):.2f}/contract/side"
+            f"    Slippage: {meta.get('slippage_ticks', DEFAULT_SLIPPAGE_TICKS)} tick adverse"
+        )
+        lines.append(
+            f"Strategy mode: {info.get('strategy_mode', 'n/a')}    "
+            f"settings.json sha256: {str(meta.get('settings_sha256_before') or '')[:12]}"
+            f" (after: {str(meta.get('settings_sha256_after') or '')[:12]})"
+        )
+    lines.append("")
+    lines.append(
+        f"{'Symbol':<8}{'Strategy':<11}{'Trades':>7}{'Win%':>8}{'Net PnL':>13}{'PF':>8}{'Max DD':>13}"
+    )
+    lines.append("-" * 70)
+    for root in ("MES", "MNQ", "M2K", "TOTAL"):
+        groups = breakdown.get(root) or {}
+        for name in ("MR", "Donchian", "ALL"):
+            stats = groups.get(name) or {}
+            trades_n = int(stats.get("trades") or 0)
+            pf = "n/a" if trades_n == 0 else _fmt_ratio(float(stats.get("profit_factor") or 0.0))
+            lines.append(
+                f"{root:<8}{name:<11}{trades_n:>7}"
+                f"{float(stats.get('win_rate') or 0.0) * 100.0:>7.1f}%"
+                f"{_fmt_money(float(stats.get('net_pnl') or 0.0)):>13}"
+                f"{pf:>8}"
+                f"{_fmt_money(float(stats.get('max_drawdown') or 0.0)):>13}"
+            )
+        lines.append("-" * 70)
+    lines.append("Max DD is closed-trade equity drawdown within each bucket (see --validate-promoted for cashflow DD).")
+    lines.append("Read-only: settings.json is never written by this report.")
+    return "\n".join(lines)
+
+
 def _trend_period_stats(trades: list) -> dict:
     """IS (May-Sep) / OOS (Oct-Dec) / Full bucket stats for trend rows."""
     is_trades, oos_trades = [], []
@@ -6717,6 +6870,17 @@ def main(argv: list[str] | None = None) -> int:
         ),
     )
     parser.add_argument(
+        "--symbol-breakdown",
+        action="store_true",
+        help=(
+            "Read-only per-symbol report on the loaded cache under the CURRENT "
+            "settings.json values: MES/MNQ/M2K trades, win rate, net PnL, profit "
+            "factor, and max drawdown split across MR vs Donchian (T3 at "
+            "TREND_ADX_MIN) from one shared-capacity replay. In-memory settings "
+            "copy only; settings.json is left untouched (hash-verified in output)"
+        ),
+    )
+    parser.add_argument(
         "--bars-cache",
         default=None,
         help="Override the backtest bar cache path (default: backtest_bars_cache.json in the repo root)",
@@ -6796,6 +6960,8 @@ def main(argv: list[str] | None = None) -> int:
         if args.sweep_trend:
             return 1
         if args.sweep_portfolio:
+            return 1
+        if args.symbol_breakdown:
             return 1
         if args.sweep_core:
             print(format_sweep_core([], meta, total_combos=len(SWEEP_BRACKETS) * len(SWEEP_RSI_DELTAS) * len(SWEEP_MIN_STRETCHES), eligible_combos=0))
@@ -6889,6 +7055,40 @@ def main(argv: list[str] | None = None) -> int:
             }
         print()
         print(format_promoted_validation(promoted_result, promoted_info, meta))
+        return 0
+
+    if args.symbol_breakdown:
+        import hashlib
+
+        settings_path = ROOT / "settings.json"
+
+        def _settings_hash() -> str:
+            try:
+                return hashlib.sha256(settings_path.read_bytes()).hexdigest()
+            except OSError:
+                return ""
+
+        hash_before = _settings_hash()
+        breakdown, _result, bd_info = run_symbol_breakdown(
+            frames,
+            settings,
+            commission=args.commission,
+            slippage_ticks=args.slippage_ticks,
+        )
+        meta["settings_sha256_before"] = hash_before
+        meta["settings_sha256_after"] = _settings_hash()
+        cache_meta = _load_cache_meta(
+            Path(args.bars_cache) if args.bars_cache else BACKTEST_BARS_CACHE_PATH
+        )
+        if cache_meta.get("spliced_contracts"):
+            meta["spliced_contracts"] = cache_meta["spliced_contracts"]
+        elif cache_meta.get("contracts"):
+            meta["spliced_contracts"] = {
+                root: [{"local_symbol": label}]
+                for root, label in (cache_meta.get("contracts") or {}).items()
+            }
+        print()
+        print(format_symbol_breakdown(breakdown, meta, bd_info))
         return 0
 
     if args.sweep_portfolio:
