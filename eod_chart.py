@@ -1290,24 +1290,10 @@ def format_discord_recap(summary_or_date, date_or_summary=None) -> str:
             )
         else:
             lines.append(f"• {SYMBOLS.get(label, label)} ({label}): $+0.00 · 0 trades · 0.0% win")
-    # Post-market attribution (nightly_review): daily regime-gate block
-    # counts + entry slippage. Read-only; absent on summaries built
-    # without telemetry (older callers/tests) — section simply omitted.
-    if summary.get("regime_gates") or summary.get("daily_skip_counts") or summary.get("slippage"):
-        try:
-            from nightly_review import format_regime_gates_section
-
-            lines.append(
-                format_regime_gates_section(
-                    summary.get("regime_gates")
-                    or {
-                        "skip_counts": summary.get("daily_skip_counts"),
-                        "slippage": summary.get("slippage"),
-                    }
-                )
-            )
-        except Exception:
-            log.debug("Regime Gates & Slippage section unavailable", exc_info=True)
+    # Discord EOD is trades-only: regime-gate skip counters and other
+    # nightly_review telemetry deliberately stay OUT of this recap
+    # (local nightly_review CLI + dashboard only), even when summaries
+    # carry them for API consumers. No SKIP_* dumps on Discord.
     return "\n".join(lines)
 
 
@@ -2062,6 +2048,8 @@ def _attach_nightly_review(stats: dict, wanted) -> dict:
     Counts come from runtime_state (trader snapshot) and slippage from
     the trade journal via ``nightly_review.load_daily_review``; any
     failure leaves the recap unchanged. Never writes settings.json.
+    The telemetry rides the stats/API summary only — the Discord recap
+    itself is trades-only and never includes skip diagnostics.
     """
     try:
         from nightly_review import load_daily_review

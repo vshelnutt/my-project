@@ -776,6 +776,100 @@ def alert_strategy(alert: dict) -> str:
     return MR_STRATEGY
 
 
+def strategy_discord_label(strategy_tag) -> str:
+    """Discord label for a strategy tag: Donchian (Trend) or TTF (MR)."""
+    if str(strategy_tag or "").strip().upper() == TREND_DONCHIAN_STRATEGY:
+        return "Donchian (Trend)"
+    return "TTF (MR)"
+
+
+EXIT_DISCORD_LABELS = {
+    "TP1": "TP1",
+    "TP2": "TP2",
+    "STOP": "Stop Loss",
+    "RUNNER": "Runner",
+    "FLATTEN": "Flatten",
+}
+
+
+def _discord_side_label(side) -> str:
+    text = str(side or "").strip().upper()
+    if text in ("BUY", "LONG"):
+        return "LONG"
+    if text in ("SELL", "SHORT"):
+        return "SHORT"
+    return text or "?"
+
+
+def _discord_money(value) -> str:
+    try:
+        return f"${float(value):+,.2f}"
+    except (TypeError, ValueError):
+        return "n/a"
+
+
+def _discord_price(value) -> str:
+    try:
+        return f"{float(value):.2f}"
+    except (TypeError, ValueError):
+        return "n/a"
+
+
+def format_trade_entry_discord(symbol, side, strategy_tag, quantity, fill_price, stop_price, tp1_price, tp2_price) -> str:
+    """Discord body for a filled entry. Pure formatter (no I/O)."""
+    try:
+        qty = int(round(float(quantity)))
+    except (TypeError, ValueError):
+        qty = 0
+    return "\n".join(
+        [
+            f"**ENTRY FILLED** {symbol} {_discord_side_label(side)} x{qty} "
+            f"[{strategy_discord_label(strategy_tag)}]",
+            f"Fill: {_discord_price(fill_price)} | SL: {_discord_price(stop_price)} | "
+            f"TP1: {_discord_price(tp1_price)} | TP2: {_discord_price(tp2_price)}",
+        ]
+    )
+
+
+def format_trade_exit_discord(symbol, kind, quantity, price, pnl, daily_pnl=None) -> str:
+    """Discord body for one recorded exit leg. Pure formatter (no I/O)."""
+    label = EXIT_DISCORD_LABELS.get(str(kind or "").strip().upper(), str(kind or "").strip().upper())
+    try:
+        qty = int(round(float(quantity)))
+    except (TypeError, ValueError):
+        qty = 0
+    lines = [
+        f"**EXIT — {label}** {symbol} x{qty} @ {_discord_price(price)}",
+        f"Leg PnL: {_discord_money(pnl)}",
+    ]
+    if daily_pnl is not None:
+        lines.append(f"Daily PnL: {_discord_money(daily_pnl)}")
+    return "\n".join(lines)
+
+
+def format_safety_halt_discord(detail) -> str:
+    """Discord body for a critical safety halt. Pure formatter (no I/O)."""
+    return f"**SAFETY HALT** {detail}"
+
+
+def missing_stop_detail(symbol, side, quantity) -> str:
+    """Safety-halt detail for the missing-protective-stop watchdog."""
+    try:
+        held = int(round(float(quantity)))
+    except (TypeError, ValueError):
+        held = 0
+    return (
+        f"{symbol} {_discord_side_label(side)} x{held}: open position is "
+        "missing its protective stop-loss order; auto-restore running "
+        "this cycle — check the scanner log."
+    )
+
+
+def format_missing_stop_discord(symbol, side, quantity) -> str:
+    """Discord body for the missing-protective-stop watchdog. Pure formatter."""
+    return format_safety_halt_discord(missing_stop_detail(symbol, side, quantity))
+
+
 def filter_alerts_by_mode(alerts, mode) -> list[dict]:
     """Alerts allowed under STRATEGY_MODE (mr_only / trend_only / both).
 
@@ -1709,6 +1803,9 @@ class PaperTrader:
         self._halted = False
         self._halt_day = None
         self._halt_logged = False
+        # One Discord safety-halt alert per daily-loss episode (cleared
+        # with the halt on the next ET trading day).
+        self._halt_discord_notified = False
         self._cooldown: dict[tuple[str, str], float] = {}
         self._batch_pending: set[str] = set()
         self._next_connect_attempt = 0.0
@@ -2919,6 +3016,12 @@ class PaperTrader:
         if reason is not None:
             self._drawdown_reason = reason
             log.error("ACCOUNT DRAWDOWN SHIELD: %s", reason)
+            # Discord once, at the latch moment only. Per-alert
+            # SKIP_ACCOUNT_DRAWDOWN denials afterwards stay local.
+            self._notify_safety_halt(
+                f"Account drawdown shield triggered: {reason}. "
+                "New entries are blocked; open positions remain managed."
+            )
         return self._drawdown_reason
 
     def _roll_halt_day(self, now: datetime):
@@ -2928,6 +3031,7 @@ class PaperTrader:
             self._halted = False
             self._halt_day = None
             self._halt_logged = False
+            self._halt_discord_notified = False
 
     # --- Asymmetric per-symbol exit cooldowns (persisted best effort) ---
 
@@ -3145,6 +3249,15 @@ class PaperTrader:
                 trade["status"] = "CLOSED"
                 trade["closed_at"] = self._as_wall(when).isoformat()
             self._save_journal()
+            # Discord: every recorded exit leg (TP1/TP2/STOP/RUNNER/
+            # FLATTEN) is a real filled position event. Duplicate kinds
+            # returned above without notifying, so this fires exactly
+            # once per leg across all exit managers/watchdogs.
+            leg = trade["exits"][-1]
+            self._notify_exit_filled(
+                symbol, kind, int(qty), float(price),
+                float(leg.get("pnl") or 0), when,
+            )
             return trade if closed else None
         except Exception:
             log.debug("Journal exit record failed", exc_info=True)
@@ -3736,6 +3849,14 @@ class PaperTrader:
             signal_price=float(signal_price) if signal_price else float(limit),
             slippage=slip,
         )
+        # Discord: only a filled entry is a real trade event. Deferred
+        # (unfilled) entries stay silent until reconcile arms exits for
+        # a live position; they never post an "ENTRY FILLED" alert.
+        if entry_filled:
+            self._notify_entry_filled(
+                symbol, side, leg_tag, quantity,
+                float(fill_price), float(stop), float(tp1), float(tp2),
+            )
         return (
             f"submitted {side} {symbol} {quantity}@{fill_price} MKT "
             f"tp1={tp1} tp2={tp2} stop={stop} via {exchange} [{leg_tag}]"
@@ -4389,13 +4510,87 @@ class PaperTrader:
                 log.warning("Watchdog cancel failed for %s order %s", symbol, getattr(trade.order, "orderId", ""), exc_info=True)
         return cancelled
 
+    # --- Discord trade-lifecycle notifications ---------------------
+    # Discord receives ONLY actual trade lifecycle events from this
+    # class: filled entries, TP/SL/runner/flatten exits, and critical
+    # safety halts (daily-loss trip, drawdown-shield latch, missing
+    # protective stop). Scanner candidates and every SKIP_* denial stay
+    # in the local log / dashboard and never reach the webhook. The EOD
+    # summary is posted separately by eod_chart.py.
+
+    def _discord_daily_pnl(self, when=None) -> float | None:
+        """Running daily PnL for exit alerts: IBKR first, journal fallback.
+
+        IBKR's today-only daily PnL is authoritative; when IBKR has not
+        answered, fall back to today's journal exit PnL sum (gross, no
+        commissions). None when neither source has a figure. Never raises.
+        """
+        try:
+            value = self._daily_pnl(when)
+        except Exception:
+            value = None
+        if value is not None:
+            try:
+                amount = float(value)
+            except (TypeError, ValueError):
+                amount = None
+            if amount is not None and math.isfinite(amount):
+                return amount
+        try:
+            day = self._ct_today(when).isoformat() if when is not None else self._ct_today().isoformat()
+        except Exception:
+            return None
+        total = 0.0
+        seen = False
+        for trade in getattr(self, "_trades", []) or []:
+            if str((trade.get("entry_time") or ""))[:10] != day:
+                continue
+            for item in trade.get("exits") or []:
+                try:
+                    total += float(item.get("pnl") or 0)
+                    seen = True
+                except (TypeError, ValueError):
+                    continue
+        return total if seen else None
+
+    def _notify_entry_filled(self, symbol, side, strategy_tag, quantity, fill_price, stop_price, tp1_price, tp2_price) -> None:
+        """One Discord alert for a filled entry bracket. Best-effort."""
+        try:
+            self._send_discord_text(
+                format_trade_entry_discord(
+                    symbol, side, strategy_tag, quantity,
+                    fill_price, stop_price, tp1_price, tp2_price,
+                )
+            )
+        except Exception:
+            log.debug("Entry Discord alert failed for %s", symbol, exc_info=True)
+
+    def _notify_exit_filled(self, symbol, kind, quantity, price, pnl, when=None) -> None:
+        """One Discord alert for a recorded exit leg. Best-effort."""
+        try:
+            self._send_discord_text(
+                format_trade_exit_discord(
+                    symbol, kind, quantity, price, pnl,
+                    daily_pnl=self._discord_daily_pnl(when),
+                )
+            )
+        except Exception:
+            log.debug("Exit Discord alert failed for %s %s", symbol, kind, exc_info=True)
+
+    def _notify_safety_halt(self, detail: str) -> None:
+        """One Discord alert for a critical safety halt. Best-effort."""
+        try:
+            self._send_discord_text(format_safety_halt_discord(detail))
+        except Exception:
+            log.debug("Safety-halt Discord alert failed", exc_info=True)
+
     def _send_discord_text(self, text: str) -> bool:
-        """Best-effort plain-text Discord post for watchdog alerts.
+        """Best-effort plain-text Discord post for trade lifecycle events.
 
         Never raises: a notification failure must not disturb bracket
         management. The webhook resolves from ``discord_webhook_url``
         (tests/embedders), then the ``DISCORD_WEBHOOK_URL`` env/config
-        value — the same source alerts.py uses.
+        value.
         """
         webhook = str(getattr(self, "discord_webhook_url", None) or DISCORD_WEBHOOK or "").strip()
         if not webhook:
@@ -4406,7 +4601,7 @@ class PaperTrader:
             response = requests.post(webhook, json={"content": str(text)}, timeout=5)
             return int(response.status_code) < 400
         except Exception:
-            log.debug("Bracket watchdog Discord alert failed", exc_info=True)
+            log.debug("Discord notification failed", exc_info=True)
             return False
 
     def _check_bracket_integrity(self, symbol, state, qty, working_trades=None, when=None) -> list[str]:
@@ -4447,11 +4642,7 @@ class PaperTrader:
         if symbol not in alerted:
             alerted.add(symbol)
             side = str((state or {}).get("side") or "")
-            self._send_discord_text(
-                f"**BRACKET WATCHDOG** {symbol} {side} x{held}: open position "
-                "is missing its protective stop-loss order; "
-                "auto-restore running this cycle — check the scanner log."
-            )
+            self._notify_safety_halt(missing_stop_detail(symbol, side, held))
         return [line]
 
     def _watchdog_flatten_if_breached(self, symbol, state, qty, price, when, contract=None) -> list[str]:
@@ -5159,6 +5350,19 @@ class PaperTrader:
             held = list(self._positions())
         except Exception:
             held = []
+        # Discord once per daily-loss episode. Per-alert
+        # SKIP_DAILY_LOSS_LIMIT denials stay in the local log only;
+        # _trip itself re-fires each cycle while breached, so the
+        # notified flag (cleared on the next ET day) gates repeats.
+        if not getattr(self, "_halt_discord_notified", False):
+            self._halt_discord_notified = True
+            detail = (
+                f"Daily loss limit triggered: {reason}. "
+                "Trading halted for the session; open positions flattened."
+            )
+            if held:
+                detail += f" Flattened: {', '.join(str(s) for s in held)}."
+            self._notify_safety_halt(detail)
         self._cancel_our_orders()
         self._flatten_positions(datetime.now(ET))
         if held:

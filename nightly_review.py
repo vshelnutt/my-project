@@ -2,10 +2,12 @@
 
 Read-only observability layer shared by the live trader (which counts
 blocked evaluations per Chicago day and records per-trade entry
-slippage in the journal) and the EOD Discord recap (which renders the
-"Regime Gates & Slippage" section). This module never writes
-``settings.json`` — or anything else; the loaders only read
-``trade_journal.json`` and ``runtime_state.json``.
+slippage in the journal) and the local nightly-review CLI (which
+renders the "Regime Gates & Slippage" section). Skip diagnostics are
+local-only by policy: they never reach Discord (the EOD Discord recap
+is trades-only). This module never writes ``settings.json`` — or
+anything else; the loaders only read ``trade_journal.json`` and
+``runtime_state.json``.
 
 Run standalone for a text summary of a trading day::
 
@@ -177,7 +179,11 @@ def build_daily_review(day=None, trades=None, skip_counts=None, runtime_state=No
 
 
 def format_regime_gates_section(review) -> str:
-    """Concise "Regime Gates & Slippage" block for Discord / CLI."""
+    """Concise "Regime Gates & Slippage" block for the local CLI only.
+
+    Never posted to Discord: skip diagnostics stay in local logs, the
+    dashboard, and this review output.
+    """
     review = review or {}
     # Accept either a build_daily_review dict or loose summary keys.
     skip_counts = normalize_skip_counts(

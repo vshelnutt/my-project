@@ -32,8 +32,9 @@ never here.
   `/api/settings` (GET/POST), `/api/flatten`, `/api/eod/status`,
   `/api/eod/generate-send`, `/reports/eod_*.png`.
 - `nightly_review.py`: Read-only daily regime-gate counts + entry
-  slippage aggregation (journal + runtime_state) feeding the EOD
-  Discord "Regime Gates & Slippage" section; never writes settings.
+  slippage aggregation (journal + runtime_state) for the local CLI /
+  dashboard only — skip diagnostics never reach Discord; never
+  writes settings.
 - `eod_chart.py`: End-of-day PNG + Discord recap (trades, IBKR fills merged,
   PnL). Auto-posts 15:05 CT weekdays once per day.
 - `backtest.py`: Offline replay + diagnostics (`--compare-guards`,
@@ -512,6 +513,20 @@ Manual: dashboard button / `POST /api/eod/generate-send`, or
 `./venv/bin/python eod_chart.py --date YYYY-MM-DD --post-discord`.
 IBKR-dependent reruns must run unsandboxed (sandbox cannot reach port 4002).
 
+**Discord is trades-only** (2026-12-20): the webhook receives solely
+`trader.py` lifecycle events — `ENTRY FILLED` (symbol, LONG/SHORT,
+`TTF (MR)`/`Donchian (Trend)`, qty, fill, SL, TP1, TP2), `EXIT —`
+TP1/TP2/Stop Loss/Runner/Flatten legs (leg PnL + running daily PnL:
+IBKR today figure, journal fallback), and `SAFETY HALT` (daily-loss
+`_trip` once per episode, drawdown-shield latch once, missing
+protective stop once per episode) — plus this EOD recap. Scanner
+alerts (`alerts.send_alert`, routers, Donchian candidates in
+`main.py`) print to console only, and every `SKIP_*` denial (ADX/ATR/
+session/2-strike/daily-loss/stale/basket/blackout/slope/flat-lock,
+inactive-symbol filters) stays in the scanner log + dashboard +
+`nightly_review` counters. The EOD recap carries no Regime Gates /
+skip dump even when stats include the telemetry.
+
 `nightly_review.py` is the read-only post-market attribution layer:
 the trader counts blocked evaluations per CT day by token
 (`TRACKED_SKIP_TOKENS`: SKIP_ADX_REGIME, SKIP_LOW_ATR_REGIME,
@@ -522,8 +537,9 @@ the kill-switch line counts too — and SKIP_STALE_DATA) in
 records `signal_price` plus signed adverse `entry_slippage_*`
 (ticks/points/pct/usd, fill vs signal trigger, qty-weighted) at
 submit. `nightly_review.load_daily_review` aggregates both (journal
-+ runtime, stale-day counters ignored) and `eod_chart` attaches it
-to the recap as a "Regime Gates & Slippage" section. Standalone:
++ runtime, stale-day counters ignored) for the local CLI/dashboard;
+`eod_chart` may attach it to EOD stats (API summary) but the Discord
+recap excludes it — no skip dumps on Discord. Standalone:
 `./venv/bin/python nightly_review.py [--date YYYY-MM-DD]`. Nothing
 here writes `settings.json` (counters are in-memory per process and
 reset on restart; the journal slippage fields persist).
@@ -545,8 +561,8 @@ concurrency toggle offers 1 Global / per-index caps.
 
 ## Tests & Restart Checklist
 
-- Full suite: `./venv/bin/python -m pytest -q` — 459 passed at the last full
-  run (2026-12-19). Focused files: `tests/test_backtest.py` (offline loader,
+- Full suite: `./venv/bin/pytest -q` — 492 passed at the last full
+  run (2026-12-20). Focused files: `tests/test_backtest.py` (offline loader,
   cache roundtrip, sweep/validate/regime grids, settings-hash checks),
   `tests/test_guardrails.py` (bracket/watchdog/flat-lock), `test_trend_protection.py`
   (blackout/2-strike/slope), `test_pnl_and_reconcile.py`, `test_tp2_ema_tracking.py`,
@@ -558,9 +574,12 @@ concurrency toggle offers 1 Global / per-index caps.
   Donchian alerts, `_consider` trend bypass),
   `test_operational_upgrades.py` (SKIP_STALE_DATA guard + ordering,
   bracket-integrity watchdog, skip/slippage telemetry, EOD recap
-  section, symbol-breakdown + symbol-walkforward aggregation,
+  trades-only exclusion, symbol-breakdown + symbol-walkforward aggregation,
   `backtest.py --help` render regression, SYMBOL_OVERRIDES /
-  ACTIVE_SYMBOLS settings+trader+dashboard wiring, sweep gates).
+  ACTIVE_SYMBOLS settings+trader+dashboard wiring, sweep gates),
+  `test_discord_notifications.py` (scanner alerts + SKIP_* denials never
+  post; filled entries, TP/SL/runner/flatten exits, drawdown/daily-loss/
+  missing-stop halts post exactly once; EOD recap has no skip dumps).
 - Known wrinkle resolved: `test_pnl_and_reconcile`'s CT-day test stamps from
   the real clock; the fix (`_subscribe_pnl(now)` stamping the resolved
   instant) is committed in `trader.py` (2026-12-19), so fresh checkouts pass
@@ -673,7 +692,16 @@ concurrency toggle offers 1 Global / per-index caps.
   `--symbol-breakdown` (MNQ-led in-sample; see Backtester). Restart
   dashboard + scanner Monday to pick up the code; watch for
   `SKIP_STALE_DATA` on feed stalls and `BRACKET_WATCHDOG` lines.
-- Full dated history (2026-12-14..19: front-month pin, scaled exits, EOD,
+- Discord trades-only cleanup shipped (2026-12-20, tests 492 passed;
+  `settings.json` UNTOUCHED, sha256 `d640626e…` before/after):
+  `alerts.send_alert` is console-only (no webhook for master/MACD/
+  trendline/RSI/Donchian candidates), the EOD Discord recap drops the
+  Regime Gates skip dump, and `trader.py` now posts `ENTRY FILLED`,
+  `EXIT — TP1/TP2/Stop Loss/Runner/Flatten` (leg + daily PnL), and
+  once-per-episode `SAFETY HALT` alerts (daily-loss trip, drawdown
+  latch, missing stop). Restart dashboard + scanner Monday to pick
+  up the code (no settings values changed).
+- Full dated history (2026-12-14..20: front-month pin, scaled exits, EOD,
   flat-lock, standalone-exit root cause, watchdog, trend protection, basket
   ranking, backtester builds/runs): [docs/AGENTS_ARCHIVE.md](docs/AGENTS_ARCHIVE.md).
 - Exact next steps: (1) Monday morning restart dashboard + scanner
@@ -690,7 +718,9 @@ concurrency toggle offers 1 Global / per-index caps.
   (entries resume on the next fresh bar), NO MES/M2K entries at all
   (`ACTIVE_SYMBOLS=["MNQ"]` — scanner log shows the active-filter
   line; cards show MES/M2K inactive), and any `BRACKET_WATCHDOG`
-  missing-stop warning + Discord alert; confirm the EOD recap carries
-  the Regime Gates & Slippage section;
+  missing-stop warning + Discord `SAFETY HALT` alert; confirm Discord
+  receives ONLY `ENTRY FILLED` / `EXIT —` / `SAFETY HALT` / EOD posts
+  (scanner alerts and SKIP lines stay in the log/dashboard), and the
+  EOD recap is trades-only with NO Regime Gates & Slippage section;
   (3) judge the promoted config on forward paper evidence only — no
   further retune from the in-sample window.

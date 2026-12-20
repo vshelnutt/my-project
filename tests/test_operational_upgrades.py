@@ -503,7 +503,9 @@ class NightlyReviewTests(unittest.TestCase):
 
 
 class EodRecapTelemetryTests(unittest.TestCase):
-    def test_recap_includes_regime_gates_section_when_present(self):
+    def test_recap_excludes_regime_gates_section_when_present(self):
+        # Discord EOD is trades-only: skip telemetry stays in the local
+        # nightly_review CLI / dashboard even when the summary carries it.
         summary = {
             "date": _TRADE_DAY,
             "total_trades": 1,
@@ -515,9 +517,11 @@ class EodRecapTelemetryTests(unittest.TestCase):
             "slippage": {"trades": 1, "avg_ticks": 2.0, "avg_pct": 0.008, "total_usd": 7.5, "worst_ticks": 2.0},
         }
         text = format_discord_recap(summary, _TRADE_DAY)
-        self.assertIn("Regime Gates & Slippage", text)
-        self.assertIn("SKIP_STALE_DATA: 2", text)
-        self.assertIn("SKIP_LOW_ATR_REGIME: 0", text)
+        self.assertNotIn("Regime Gates & Slippage", text)
+        self.assertNotIn("SKIP_STALE_DATA", text)
+        self.assertNotIn("SKIP_ADX_REGIME", text)
+        self.assertIn("HAL RSI-3000 EOD", text)
+        self.assertIn("Net PnL: $+25.00", text)
 
     def test_recap_without_telemetry_unchanged(self):
         summary = {
