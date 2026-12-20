@@ -19,7 +19,8 @@ from fastapi.responses import FileResponse, HTMLResponse
 from jinja2 import Environment, FileSystemLoader, select_autoescape
 
 import eod_chart
-from config import FUTURE_MULTIPLIER, FUTURE_TICK, IB_PAPER_PORT, SYMBOLS, TRADE_SYMBOLS
+from config import FUTURE_MULTIPLIER, FUTURE_TICK, IB_PAPER_PORT, MAX_DAILY_LOSS_USD, SYMBOLS, TRADE_SYMBOLS
+from regime import display_regime
 from settings_store import ET, empty_state, load_settings, normalize_strategy_mode, read_state, request_flatten, save_settings
 
 CT_ZONE = ZoneInfo("America/Chicago")
@@ -238,6 +239,7 @@ def build_active_positions(state: dict) -> dict:
             "tp2_label": scanned.get("tp2_label") or TP2_LABEL,
             "ema50": ema50_value,
             "stop_price": round(float(stop_price), 2) if stop_price is not None else None,
+            "strategy": scanned.get("strategy"),
         }
     return active
 
@@ -296,6 +298,23 @@ def _visible_state(state: dict) -> dict:
     symbols = state.get("symbols")
     if isinstance(symbols, dict):
         state["symbols"] = {name: row for name, row in symbols.items() if name in SYMBOLS}
+        # Per-symbol regime readout for the index cards: recomputed here
+        # from the row's completed-15m ADX/ATR% so /api/state always
+        # carries it even when runtime_state.json predates the field.
+        _settings = state.get("settings") if isinstance(state.get("settings"), dict) else {}
+        try:
+            _trend_adx_min = float(
+                _settings.get("TREND_ADX_MIN", _settings.get("trend_adx_min", 30.0)) or 30.0
+            )
+        except (TypeError, ValueError):
+            _trend_adx_min = 30.0
+        for row in state["symbols"].values():
+            if isinstance(row, dict):
+                row["regime"] = display_regime(
+                    row.get("adx15"), row.get("atr15_pct"), _trend_adx_min
+                )
+                if row.get("trend15") not in ("UP", "DOWN"):
+                    row["trend15"] = None
     for key in ("recent_alerts", "active_alerts"):
         rows = state.get(key)
         if isinstance(rows, list):
@@ -364,10 +383,11 @@ def api_state() -> dict:
     paper = state.get("paper") if isinstance(state.get("paper"), dict) else {}
     try:
         daily_limit = float(
-            settings.get("MAX_DAILY_LOSS_USD", settings.get("MAX_DAILY_LOSS", 600.0)) or 600.0
+            settings.get("MAX_DAILY_LOSS_USD", settings.get("MAX_DAILY_LOSS", MAX_DAILY_LOSS_USD))
+            or MAX_DAILY_LOSS_USD
         )
     except (TypeError, ValueError):
-        daily_limit = 600.0
+        daily_limit = float(MAX_DAILY_LOSS_USD)
     daily_pnl = paper.get("daily_pnl")
     progress = None
     if daily_pnl is not None and daily_limit > 0:

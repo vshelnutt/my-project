@@ -82,6 +82,34 @@ body{margin:0;font:14px/1.45 ui-monospace,"SF Mono",SFMono-Regular,Menlo,Consola
 .pos-banner .lvl{display:block;font-size:11px;font-weight:700;opacity:.88;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
 .pos-banner .stage{float:right;font-size:11px;letter-spacing:.05em}
 .detail .pos-banner{font-size:14px;padding:9px 12px;margin-top:10px}
+/* Status cards: clean hierarchy with state accent + regime pill */
+.sel-card{border-left:4px solid #6d7ea3}
+.sel-card.state-long{border-left-color:var(--ok)}
+.sel-card.state-short{border-left-color:var(--bad)}
+.sel-card.state-regime{border-left-color:#7c6cff}
+.sel-head{display:flex;align-items:flex-start;gap:8px}
+.sel-id{min-width:0}
+.sel-name{display:block;font-size:20px;font-weight:800;line-height:1.1}
+.sel-sub{display:block;font-size:10.5px;font-weight:700;color:var(--muted);letter-spacing:.03em;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.sel-last{margin-left:auto;text-align:right}
+.sel-last .px{font-size:26px;font-weight:800;line-height:1.1}
+.sel-last .bar-t{font-size:10.5px;color:var(--muted);font-weight:400}
+.regime-pill{display:inline-block;margin-top:8px;border-radius:999px;padding:3px 11px;font-size:11px;font-weight:800;letter-spacing:.06em;border:1px solid var(--line);color:var(--muted);background:var(--inset)}
+.regime-pill.r-strong{color:#fff;background:#6d28d9;border-color:#8b5cf6}
+.regime-pill.r-chop{color:#04222b;background:#22d3ee;border-color:#22d3ee}
+.regime-pill.r-dead,.regime-pill.r-trans{color:#cbd5e1;background:#334155;border-color:#475569}
+.regime-pill.r-crash{color:#fff;background:#b91c1c;border-color:#f59e0b}
+.metrics-line{margin-top:8px;font-size:12px;font-weight:700;color:var(--ink);white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.metrics-line .k{color:var(--muted);font-weight:700}
+.action-pill{display:inline-block;margin-top:10px;border-radius:4px;padding:4px 10px;font-size:12px;font-weight:800;letter-spacing:.04em;color:#0b0e14;background:var(--ok)}
+.action-pill.short{background:var(--bad);color:#fff}
+.action-grid{display:grid;grid-template-columns:repeat(4,1fr);gap:6px;margin-top:8px}
+.action-grid .acell{background:var(--inset);border:1px solid var(--line);border-radius:4px;padding:5px 6px;min-width:0}
+.action-grid .lab{display:block;font-size:9.5px;font-weight:800;letter-spacing:.06em;color:var(--muted)}
+.action-grid .val{display:block;font-size:14px;font-weight:800;white-space:nowrap}
+.action-grid .sub{display:block;font-size:9.5px;font-weight:700;color:var(--muted);white-space:nowrap}
+.wait-bar{display:block;margin-top:10px;border-radius:4px;padding:7px 9px;font-size:11.5px;font-weight:700;line-height:1.4;background:var(--inset);border:1px solid var(--line);color:var(--muted)}
+.rules-legend{margin-top:10px;font-size:11.5px;font-weight:700;color:var(--muted);text-align:center}
 /* Detail panel: telemetry plus confluence checklist */
 .detail{margin-top:12px}
 .detail-head{display:flex;gap:10px;align-items:baseline;flex-wrap:wrap}
@@ -219,6 +247,7 @@ td.wrap{white-space:normal}
   </header>
   <main>
     <div id="selector" class="selector"></div>
+    <p id="rulesLegend" class="rules-legend">chop = ADX &lt; 25 · trend = ADX &gt;= 30 · flat if ATR% &lt; 0.15 or &gt; 0.75 · 15% DD shield · $750 daily loss cap · windows 08:50–11:30 &amp; 13:30–14:45 CT</p>
     <section class="card detail" id="detail"></section>
     <section class="card">
       <h2>END-OF-DAY REPORT — NY CLOSE 15:05 CT / 16:05 ET</h2>
@@ -360,7 +389,8 @@ function activeFor(state, symbol) {
     tp2: b ? b.tp2 : null,
     tp2_label: "TP2 (1M 50 EMA)",
     ema50: rowEma,
-    stop_price: b ? b.stop : null
+    stop_price: b ? b.stop : null,
+    strategy: null
   };
 }
 function positionBanner(state, symbol) {
@@ -372,6 +402,79 @@ function positionBanner(state, symbol) {
     + " · " + moneyText(a.unrealized_pnl) + stage;
   const levels = "TP1 " + num(a.tp1) + " · TP2 (1M 50 EMA) " + num(a.tp2) + " · STOP " + num(a.stop_price);
   return "<span class='pos-banner " + cls + "'>" + head + "<span class='lvl'>" + levels + "</span></span>";
+}
+const SUBTITLES = { MES: "Micro E-mini S&P 500", MNQ: "Micro E-mini Nasdaq-100", M2K: "Micro E-mini Russell 2000" };
+function regimePillClass(label) {
+  if (label === "STRONG TREND") return "r-strong";
+  if (label === "ACTIVE RANGING CHOP") return "r-chop";
+  if (label === "CRASH STRESS") return "r-crash";
+  if (label === "TRANSITION ZONE") return "r-trans";
+  return "r-dead";
+}
+function titleCase(text) {
+  return String(text || "").toLowerCase().replace(/\b\w/g, (ch) => ch.toUpperCase());
+}
+function ctNowMinutes() {
+  try {
+    const parts = new Intl.DateTimeFormat("en-GB", { timeZone: "America/Chicago", hour: "2-digit", minute: "2-digit", hourCycle: "h23" }).formatToParts(new Date());
+    const h = Number((parts.find((p) => p.type === "hour") || {}).value);
+    const m = Number((parts.find((p) => p.type === "minute") || {}).value);
+    return Number.isFinite(h) && Number.isFinite(m) ? h * 60 + m : null;
+  } catch (err) { return null; }
+}
+function hhmmToMinutes(text) {
+  const bits = String(text || "").split(":");
+  if (bits.length !== 2) return null;
+  return Number(bits[0]) * 60 + Number(bits[1]);
+}
+function waitingText(state, row) {
+  const settings = (state && state.settings) || {};
+  const label = titleCase(row && row.regime ? row.regime : "—");
+  let windows = settings.SESSION_WINDOWS != null ? settings.SESSION_WINDOWS : settings.session_windows;
+  if (!Array.isArray(windows) || !windows.length) {
+    windows = [[settings.RTH_START_CT || settings.rth_start_ct || "08:45", settings.RTH_END_CT || settings.rth_end_ct || "14:55"]];
+  }
+  const nowMin = ctNowMinutes();
+  if (nowMin !== null) {
+    const spans = windows.map((w) => [hhmmToMinutes(w[0]), hhmmToMinutes(w[1]), String(w[0])]).filter((s) => s[0] !== null && s[1] !== null);
+    const inside = spans.some((s) => nowMin >= s[0] && nowMin <= s[1]);
+    if (!inside && spans.length) {
+      const next = spans.filter((s) => s[0] > nowMin).sort((a, b) => a[0] - b[0])[0] || spans.slice().sort((a, b) => a[0] - b[0])[0];
+      return "OUTSIDE WINDOW · " + label + ", next window " + next[2] + " CT";
+    }
+  }
+  const mode = (state && state.strategy_mode) || settings.STRATEGY_MODE || settings.strategy_mode || "mr_only";
+  let watch = "watching for RSI mean-reversion setup";
+  if (mode === "trend_only") watch = "watching for Donchian breakout (T3)";
+  else if (mode === "both") watch = "watching for RSI mean-reversion or Donchian breakout";
+  return "WAITING · " + label + ", " + watch;
+}
+function pctAndDollars(entry, level, symbol) {
+  if (entry == null || level == null || !(Number(entry) > 0)) return "—";
+  const dir = level >= Number(entry) ? 1 : -1;
+  const pct = (Number(level) - Number(entry)) / Number(entry) * 100;
+  const mult = MULTIPLIERS[ROOTS[symbol]] || 1;
+  const dollars = Math.abs(Number(level) - Number(entry)) * mult;
+  return (pct > 0 ? "+" : pct < 0 ? "−" : "") + Math.abs(pct).toFixed(2) + "% · $" + dollars.toFixed(2) + "/c";
+}
+function cardAction(state, symbol, row) {
+  const act = activeFor(state, symbol);
+  if (!act) return "<span class='wait-bar'>" + esc(waitingText(state, row)) + "</span>";
+  const isTrend = String(act.strategy || "").toUpperCase().indexOf("DONCHIAN") >= 0
+    || (!act.strategy && row && row.regime === "STRONG TREND");
+  const stratText = isTrend ? "DONCHIAN BREAKOUT (T3)" : "RSI MEAN-REVERSION (TTF)";
+  const pill = "<span class='action-pill" + (act.side === "SHORT" ? " short" : "") + "'>" + esc(act.side) + " · " + stratText + (act.stage && act.stage !== "INITIAL" ? " · " + esc(act.stage) : "") + "</span>";
+  const settings = (state && state.settings) || {};
+  const dynTp2 = !(settings.ENABLE_DYNAMIC_TP2 === false || settings.enable_dynamic_tp2 === false);
+  const tp2Lab = act.tp2_label || (dynTp2 ? "TP2 (1M 50 EMA)" : "TP2 (FIXED)");
+  const entry = Number(act.entry_price);
+  const grid = "<span class='action-grid'>"
+    + "<span class='acell'><span class='lab'>ENTRY</span><span class='val'>" + num(act.entry_price) + "</span><span class='sub'>×" + esc(act.qty_open) + " · " + moneyText(act.unrealized_pnl) + "</span></span>"
+    + "<span class='acell'><span class='lab'>STOP</span><span class='val'>" + num(act.stop_price) + "</span><span class='sub'>" + pctAndDollars(entry, act.stop_price, symbol) + "</span></span>"
+    + "<span class='acell'><span class='lab'>TP1</span><span class='val'>" + num(act.tp1) + "</span><span class='sub'>" + pctAndDollars(entry, act.tp1, symbol) + "</span></span>"
+    + "<span class='acell'><span class='lab'>" + esc(tp2Lab) + " / RUNNER</span><span class='val'>" + num(act.tp2) + "</span><span class='sub'>" + pctAndDollars(entry, act.tp2, symbol) + "</span></span>"
+    + "</span>";
+  return pill + grid;
 }
 function statusFor(row, entry, pos, th) {
   if (pos) return { text: "IN POSITION · " + (Number(pos.qty) > 0 ? "LONG" : "SHORT") + " ×" + Math.abs(Number(pos.qty)), cls: "pos" };
@@ -610,20 +713,27 @@ function renderSelector(state, th) {
     const row = (state.symbols && state.symbols[symbol]) || { rsi: {}, price: {}, bar: {}, signal: "" };
     const rsi = row.rsi || {};
     const pos = positionFor(state, symbol);
-    const st = statusFor(row, row.entry, pos, th);
+    const act = activeFor(state, symbol);
+    const root = ROOTS[symbol];
+    const stateCls = act ? (act.side === "SHORT" ? " state-short" : " state-long") : " state-regime";
     const last = (row.price || {})["1"];
     const bar = (row.bar || {})["1"];
-    const when = bar && bar !== "—" ? " <span class='bar-t'>· " + esc(bar) + "</span>" : "";
-    const minis = ["1", "3", "5"].map((key) => {
-      const cls = tone(rsi[key], th);
-      return "<div class='cell " + cls + "'><span>" + key + "m</span><b>" + num(rsi[key]) + "</b></div>";
-    }).join("");
-    return "<button type='button' class='card sel-card" + (symbol === selected ? " selected" : "") + "' data-symbol='" + symbol + "' aria-pressed='" + (symbol === selected) + "'>"
-      + "<span class='sel-top'><span class='sel-sym'>" + symbol + "</span><span class='sel-contract'>" + esc(contractLabel(row, symbol)) + "</span>"
-      + "<span class='pill " + st.cls + "'>" + esc(st.text) + "</span></span>"
-      + "<span class='sel-price'>" + num(last) + when + "</span>"
-      + positionBanner(state, symbol)
-      + "<span class='mini-rsi'>" + minis + "</span></button>";
+    const when = bar && bar !== "—" ? "<span class='bar-t'>· " + esc(bar) + "</span>" : "";
+    const regimeLabel = row.regime || "—";
+    const trendText = row.trend15 === "UP" || row.trend15 === "DOWN" ? row.trend15 : "—";
+    const metrics = "<span class='metrics-line'><span class='k'>ADX15</span> " + num(row.adx15)
+      + " · <span class='k'>ATR15%</span> " + num(row.atr15_pct)
+      + " · <span class='k'>15m trend</span> " + esc(trendText)
+      + " · <span class='k'>RSI</span> " + num(rsi["1"]) + "</span>";
+    const st = statusFor(row, row.entry, pos, th);
+    return "<button type='button' class='card sel-card" + stateCls + (symbol === selected ? " selected" : "") + "' data-symbol='" + symbol + "' aria-pressed='" + (symbol === selected) + "' title='" + esc(st.text) + "'>"
+      + "<span class='sel-head'><span class='sel-id'><span class='sel-name'>" + esc(root) + " <span class='sel-contract'>" + esc(contractLabel(row, symbol)) + "</span></span>"
+      + "<span class='sel-sub'>" + esc(SUBTITLES[root] || "") + "</span></span>"
+      + "<span class='sel-last'><span class='px'>" + num(last) + "</span>" + when + "</span></span>"
+      + "<span class='regime-pill " + regimePillClass(regimeLabel) + "'>" + esc(regimeLabel) + "</span>"
+      + metrics
+      + cardAction(state, symbol, row)
+      + "</button>";
   }).join("");
 }
 function renderHeader(state) {
@@ -691,12 +801,19 @@ function renderHeader(state) {
     modeBadge.className = "badge" + (modeNow === "both" ? " up" : "");
   }
   const dl = state.daily_loss || {};
+  const dlCap = dl.limit_usd != null ? dl.limit_usd
+    : (state.settings && (state.settings.MAX_DAILY_LOSS_USD != null ? state.settings.MAX_DAILY_LOSS_USD : state.settings.MAX_DAILY_LOSS));
   const dlEl = $("dailyLossBadge");
   if (dlEl) {
     dlEl.textContent = dl.progress_pct == null
-      ? "DAILY LOSS — / $" + num(dl.limit_usd || 600)
-      : "DAILY LOSS " + money(-Number(dl.daily_pnl || 0), false) + " / $" + num(dl.limit_usd || 600) + " (" + num(dl.progress_pct) + "%)";
+      ? "DAILY LOSS — / $" + num(dlCap)
+      : "DAILY LOSS " + money(-Number(dl.daily_pnl || 0), false) + " / $" + num(dlCap) + " (" + num(dl.progress_pct) + "%)";
     dlEl.className = "badge" + (dl.breached ? " halted" : dl.progress_pct != null && dl.progress_pct > 0 ? " pnl-neg" : "");
+  }
+  const legendEl = $("rulesLegend");
+  if (legendEl && dlCap != null) {
+    legendEl.textContent = "chop = ADX < 25 · trend = ADX >= 30 · flat if ATR% < 0.15 or > 0.75 · 15% DD shield · $"
+      + Number(dlCap).toLocaleString("en-US", { maximumFractionDigits: 0 }) + " daily loss cap · windows 08:50–11:30 & 13:30–14:45 CT";
   }
   const rs = state.risk_shield || {};
   const shieldEl = $("shieldBadge");

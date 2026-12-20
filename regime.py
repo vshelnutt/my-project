@@ -80,6 +80,57 @@ def regime_series(adx_values, atr_pct_values) -> list[str]:
     return [classify_regime(adx_list[i], atr_list[i]) for i in range(count)]
 
 
+# Dashboard display bands (human labels for the index cards). ATR
+# extremes are checked first, matching classify_regime; the ADX bands
+# then split on the chop gate (25) and the trend floor (TREND_ADX_MIN,
+# 30 in settings): ADX >= trend floor reads STRONG TREND, 25..floor
+# reads TRANSITION ZONE (trend classifier already says TRENDING at
+# >=25, but the live Donchian leg needs the stricter floor).
+DISPLAY_STRONG_TREND = "STRONG TREND"
+DISPLAY_RANGING_CHOP = "ACTIVE RANGING CHOP"
+DISPLAY_DEAD_TAPE = "DEAD TAPE"
+DISPLAY_CRASH_STRESS = "CRASH STRESS"
+DISPLAY_TRANSITION = "TRANSITION ZONE"
+
+DISPLAY_REGIME_LABELS = (
+    DISPLAY_STRONG_TREND,
+    DISPLAY_RANGING_CHOP,
+    DISPLAY_DEAD_TAPE,
+    DISPLAY_CRASH_STRESS,
+    DISPLAY_TRANSITION,
+)
+
+
+def display_regime(adx15, atr15_pct, trend_adx_min: float = 30.0) -> str:
+    """Human regime label for one completed-15m reading pair.
+
+    ATR15% > 0.75 reads ``CRASH STRESS`` and < 0.15 (or missing) reads
+    ``DEAD TAPE`` regardless of ADX; inside the volatility band the
+    label follows ADX15: >= ``trend_adx_min`` -> ``STRONG TREND``,
+    >= 25 -> ``TRANSITION ZONE``, otherwise (incl. missing ADX) ->
+    ``ACTIVE RANGING CHOP``.
+    """
+    atr = _finite(atr15_pct)
+    if atr is None:
+        return DISPLAY_DEAD_TAPE
+    if atr > ATR15_PCT_MAX:
+        return DISPLAY_CRASH_STRESS
+    if atr < ATR15_PCT_MIN:
+        return DISPLAY_DEAD_TAPE
+    adx = _finite(adx15)
+    if adx is None:
+        return DISPLAY_RANGING_CHOP
+    try:
+        floor = float(trend_adx_min)
+    except (TypeError, ValueError):
+        floor = 30.0
+    if adx >= floor:
+        return DISPLAY_STRONG_TREND
+    if adx >= ADX15_TREND_MIN:
+        return DISPLAY_TRANSITION
+    return DISPLAY_RANGING_CHOP
+
+
 def mean_reversion_allowed(regime: str | None) -> bool:
     """True when the regime label permits mean-reversion entries.
 

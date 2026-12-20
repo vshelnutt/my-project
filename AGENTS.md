@@ -94,7 +94,7 @@ default 3; **1 = global lock**), `MAX_CONCURRENT_SAME_SIDE=1`,
 `ENABLE_EMA_SLOPE_FILTER=false`,
 `ENABLE_DYNAMIC_TP2=false` (static TP2), blackout `08:30–08:50`,
 `COOLDOWN_LOSS_MINUTES=20`, `COOLDOWN_WIN_MINUTES=5`,
-`MAX_DAILY_LOSS_USD=600` ($600 daily-loss kill; legacy `MAX_DAILY_LOSS`
+`MAX_DAILY_LOSS_USD=750` ($750 daily-loss kill; legacy `MAX_DAILY_LOSS`
 alias carries the same value), `STRATEGY_MODE=both` (code fallback
 `mr_only`; dashboard header toggle saves live), `TREND_ADX_MIN=30`.
 
@@ -247,7 +247,7 @@ basket rank (selection, upstream).
 - Cooldowns: 20 min after a loss, 5 min after a win — but the timer starts
   only when the journal trade is closed (final contract) **and** live IBKR
   qty is verified 0 (`cooldown_state.json`). TP1/TP2 partials never start it.
-- Daily loss kill: `MAX_DAILY_LOSS_USD=600` (legacy `MAX_DAILY_LOSS`
+- Daily loss kill: `MAX_DAILY_LOSS_USD=750` (legacy `MAX_DAILY_LOSS`
   alias, same value) trips the kill switch (`SKIP_DAILY_LOSS_LIMIT` in
   `guardrail_decision`) on today's
   IBKR PnL. PnL is today-only (CT rollover resubscribes `reqPnL`; split
@@ -544,6 +544,16 @@ concurrency toggle offers 1 Global / per-index caps.
   (`SKIP_DAILY_LOSS_LIMIT`), shield/mode/daily-loss dashboard badges.
   Monday `settings.json`: `both`, `TREND_ADX_MIN=30`, USD 600. Restart
   dashboard + scanner to pick up code (mode/limit values reload live).
+- Daily-loss cap raised to $750 and index status cards shipped
+  (2026-12-19, tests 420 passed): `MAX_DAILY_LOSS_USD=750` in
+  `settings.json` + code defaults (dashboard badge/legend read it
+  dynamically); per-symbol `regime`/`trend15` exposed in
+  `runtime_state.json` and `/api/state` (`regime.display_regime`:
+  STRONG TREND / TRANSITION ZONE / ACTIVE RANGING CHOP / DEAD TAPE /
+  CRASH STRESS); MES/MNQ/M2K cards rebuilt as status cards (accent
+  border, regime pill, ADX/ATR/trend/RSI metrics line, position bracket
+  grid or waiting banner, rules legend). Restart dashboard + scanner
+  Monday to pick up the card code (cap value reloads live).
 - Full dated history (2026-12-14..19: front-month pin, scaled exits, EOD,
   flat-lock, standalone-exit root cause, watchdog, trend protection, basket
   ranking, backtester builds/runs): [docs/AGENTS_ARCHIVE.md](docs/AGENTS_ARCHIVE.md).

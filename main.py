@@ -26,6 +26,7 @@ from ib_loop import ensure_event_loop
 from macd_curl import scan_macd_curl
 from master_entry import MasterBook, advance_book, entry_views
 from settings_store import assemble_state, consume_flatten, load_settings, read_state, write_state
+from regime import display_regime
 from signals import donchian_alerts, format_bar_time, format_status_table, scan
 from trader import PaperTrader, filter_alerts_by_mode, format_setup_score, normalize_strategy_mode, rank_signals, select_basket_candidates, select_best_signals
 from trendline_bounce import scan_trendline
@@ -51,7 +52,7 @@ def banner(settings: dict):
     )
 
 
-def _plain_rows(rows: list[dict]) -> list[dict]:
+def _plain_rows(rows: list[dict], trend_adx_min: float = 30.0) -> list[dict]:
     plain = []
     for row in rows:
         plain.append(
@@ -76,6 +77,8 @@ def _plain_rows(rows: list[dict]) -> list[dict]:
                 "atr14_5m": (None if row.get("atr14_5m") is None else round(float(row["atr14_5m"]), 4)),
                 "adx15": (None if row.get("adx15") is None else round(float(row["adx15"]), 2)),
                 "atr15_pct": (None if row.get("atr15_pct") is None else round(float(row["atr15_pct"]), 4)),
+                "trend15": row.get("trend15") if row.get("trend15") in ("UP", "DOWN") else None,
+                "regime": display_regime(row.get("adx15"), row.get("atr15_pct"), trend_adx_min),
                 "avg_range": row.get("avg_range"),
                 "trigger_range": row.get("trigger_range"),
                 "trigger_move": row.get("trigger_move"),
@@ -239,7 +242,11 @@ def _publish(rows, alerts, fresh, paper, settings, stamp, flatten_lines, trendli
         if _listed(alert):
             recent.append(_public_alert(alert, stamp))
     active = [_public_alert(alert, stamp) for alert in alerts if _listed(alert)]
-    plain = _plain_rows(rows)
+    try:
+        _trend_adx_min = float(settings.get("TREND_ADX_MIN", 30.0))
+    except (TypeError, ValueError):
+        _trend_adx_min = 30.0
+    plain = _plain_rows(rows, trend_adx_min=_trend_adx_min)
     for row in plain:
         view = (trendlines or {}).get(row["symbol"])
         if view:

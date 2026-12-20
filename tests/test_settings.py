@@ -113,8 +113,8 @@ class SettingsTests(unittest.TestCase):
         self.assertEqual(loaded["target_pct"], 0.24)
         self.assertEqual(loaded["TRAIL_PCT"], 0.12)
         self.assertEqual(loaded["trail_pct"], 0.12)
-        self.assertEqual(loaded["MAX_DAILY_LOSS"], 600)
-        self.assertEqual(loaded["MAX_DAILY_LOSS_USD"], 600)
+        self.assertEqual(loaded["MAX_DAILY_LOSS"], 750)
+        self.assertEqual(loaded["MAX_DAILY_LOSS_USD"], 750)
         self.assertEqual(loaded["STRATEGY_MODE"], "mr_only")  # config fallback
         self.assertEqual(loaded["TREND_ADX_MIN"], 30.0)
         self.assertEqual(loaded["MAX_ACCOUNT_DRAWDOWN_PCT"], 15.0)

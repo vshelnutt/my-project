@@ -2113,6 +2113,7 @@ class PaperTrader:
                     "tp2_label": state.get("tp2_label") or self._tp2_label(),
                     "ema50": state.get("ema50"),
                     "stop_price": round(float(stop_price or 0), 2) or None,
+                    "strategy": state.get("strategy"),
                 }
                 continue
             # Live position with no in-memory bracket (e.g. after a restart):
@@ -2158,6 +2159,7 @@ class PaperTrader:
                 "tp2_label": self._tp2_label(),
                 "ema50": synth_ema50,
                 "stop_price": stop,
+                "strategy": None,
             }
         return active
 

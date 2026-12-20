@@ -271,7 +271,7 @@ class DashboardModeEndpointTests(unittest.TestCase):
         state = web_dashboard.api_state()
         self.assertEqual(state.get("strategy_mode"), "both")  # seeded from real file
         self.assertEqual(state.get("trend_adx_min"), 30.0)
-        self.assertEqual((state.get("daily_loss") or {}).get("limit_usd"), 600.0)
+        self.assertEqual((state.get("daily_loss") or {}).get("limit_usd"), 750.0)
         self.assertIn("drawdown_pct", state.get("risk_shield") or {})
 
 

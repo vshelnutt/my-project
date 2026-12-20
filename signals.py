@@ -22,6 +22,7 @@ from config import (
 )
 from data_fetcher import ET, fetch_bars, fetch_summary, front_contract_labels, resample_ohlc
 from indicators import adx_series, atr_series, average_range, calculate_rsi_on_ha, detect_rsi_divergence, ema_last, trend5_metrics
+from regime import ema20_50_trend
 from settings_store import coerce_settings, load_settings
 from strategies.trend_following import build_symbol_series, donchian_signals
 
@@ -275,6 +276,24 @@ def _atr15_pct_value(frame, now=None) -> float | None:
     return None
 
 
+def _trend15_value(frame, now=None) -> str | None:
+    """Last completed 15m EMA20/50 trend (``UP``/``DOWN``) or None.
+
+    Same completed-bucket rule as the ADX/ATR15% gates; the dashboard
+    index cards show it beside ADX15/ATR15%.
+    """
+    try:
+        buckets = _completed_15m_buckets(frame, now=now)
+        if buckets is None:
+            return None
+        for value in reversed(ema20_50_trend(buckets["close"].tolist())):
+            if value in ("UP", "DOWN"):
+                return value
+    except Exception:
+        log.debug("15m trend computation failed", exc_info=True)
+    return None
+
+
 def scan(now=None, settings: dict | None = None) -> tuple[list[dict], list[dict]]:
     """Return (status rows, alerts). Rows cover every configured symbol.
 
@@ -377,6 +396,7 @@ def scan(now=None, settings: dict | None = None) -> tuple[list[dict], list[dict]
                 "atr14_5m": None if readings[5] is None else readings[5].get("atr14_5m"),
                 "adx15": _adx15_value(frames_1m.get(symbol), now=now),
                 "atr15_pct": _atr15_pct_value(frames_1m.get(symbol), now=now),
+                "trend15": _trend15_value(frames_1m.get(symbol), now=now),
                 "avg_range": {minutes: None if readings[minutes] is None else readings[minutes].get("avg_range") for minutes in TIMEFRAMES},
                 "trigger_range": {minutes: None if readings[minutes] is None else readings[minutes].get("trigger_range") for minutes in TIMEFRAMES},
                 "trigger_move": {minutes: None if readings[minutes] is None else readings[minutes].get("trigger_move") for minutes in TIMEFRAMES},
