@@ -18,7 +18,16 @@ from zoneinfo import ZoneInfo
 import pandas as pd
 
 import nightly_review
-from backtest import format_symbol_breakdown, symbol_breakdown
+from backtest import (
+    WALKFORWARD_VARIANTS,
+    Bar,
+    Step,
+    _filter_steps_to_symbols,
+    format_symbol_breakdown,
+    format_symbol_walkforward,
+    symbol_breakdown,
+    walkforward_period_stats,
+)
 from eod_chart import format_discord_recap
 from trader import (
     PaperTrader,
@@ -564,6 +573,95 @@ class SymbolBreakdownTests(unittest.TestCase):
         for name in ("MR", "Donchian", "ALL"):
             self.assertIn(name, text)
         self.assertIn("settings.json is never written", text)
+
+
+class SymbolWalkforwardTests(unittest.TestCase):
+    def test_variants_cover_basket_mnq_legs_and_single_symbols(self):
+        labels = [label for label, _symbols, _legs in WALKFORWARD_VARIANTS]
+        self.assertEqual(len(labels), 6)
+        self.assertTrue(any("Basket" in label for label in labels))
+        self.assertEqual(sum("MNQ only" in label for label in labels), 3)
+        legs = {(symbols, leg) for _label, symbols, leg in WALKFORWARD_VARIANTS}
+        self.assertIn((("QQQ",), "mr"), legs)
+        self.assertIn((("QQQ",), "trend"), legs)
+        self.assertIn((("SPY",), "both"), legs)
+        self.assertIn((("IWM",), "both"), legs)
+
+    def test_filter_steps_keeps_only_requested_symbol(self):
+        moment = at(10, 0)
+        bar = Bar(open=1.0, high=2.0, low=0.5, close=1.5)
+        step = Step(
+            time=moment,
+            bars={"SPY": bar, "QQQ": bar, "IWM": bar},
+            alerts=[{"symbol": "SPY"}, {"symbol": "QQQ"}],
+            rows=[{"symbol": "SPY"}, {"symbol": "QQQ"}, {"symbol": "IWM"}],
+            trend5={"SPY": {}, "QQQ": {}},
+            ema50={"SPY": 1.0, "QQQ": 2.0},
+            adx15={"SPY": 10.0, "QQQ": 20.0},
+            atr15_pct={"SPY": 0.2, "QQQ": 0.3},
+        )
+        filtered = _filter_steps_to_symbols([step], ("QQQ",))
+        self.assertEqual(set(filtered[0].bars), {"QQQ"})
+        self.assertEqual(filtered[0].alerts, [{"symbol": "QQQ"}])
+        self.assertEqual(filtered[0].rows, [{"symbol": "QQQ"}])
+        self.assertEqual(set(filtered[0].trend5), {"QQQ"})
+        self.assertEqual(filtered[0].ema50, {"QQQ": 2.0})
+        self.assertEqual(filtered[0].adx15, {"QQQ": 20.0})
+        # Original step untouched; None keeps the full basket.
+        self.assertEqual(set(step.bars), {"SPY", "QQQ", "IWM"})
+        self.assertEqual(_filter_steps_to_symbols([step], None), [step])
+
+    def test_period_stats_slice_at_is_boundary(self):
+        from datetime import date
+
+        is_sessions = [date(2026, 12, 14), date(2026, 12, 15)]
+        trades = [
+            _closed("SPY", "mr", 100.0, day="2026-12-14"),
+            _closed("SPY", "mr", -50.0, day="2026-12-15"),
+            _closed("QQQ", "trend", 30.0, day="2026-12-16"),
+        ]
+        periods = walkforward_period_stats(trades, is_sessions)
+        self.assertEqual(periods["is"]["trades"], 2)
+        self.assertEqual(periods["is"]["net_pnl"], 50.0)
+        self.assertEqual(periods["is"]["profit_factor"], 2.0)
+        self.assertEqual(periods["oos"]["trades"], 1)
+        self.assertEqual(periods["oos"]["net_pnl"], 30.0)
+        self.assertEqual(periods["full"]["trades"], 3)
+        self.assertEqual(periods["full"]["net_pnl"], 80.0)
+
+    def test_format_walkforward_table(self):
+        from datetime import date
+
+        trades = [_closed("QQQ", "mr", 10.0, day="2026-12-14")]
+        periods = walkforward_period_stats(trades, [date(2026, 12, 14)])
+        rows = [{"label": "MNQ only (both)", "periods": periods}]
+        info = {
+            "is_sessions": [date(2026, 12, 14)],
+            "oos_sessions": [date(2026, 12, 15)],
+            "boundary": date(2026, 12, 15),
+        }
+        text = format_symbol_walkforward(rows, {}, info)
+        self.assertIn("MNQ only (both)", text)
+        self.assertIn("IS Net", text)
+        self.assertIn("OOS PF", text)
+        self.assertIn("boundary 2026-12-15", text)
+        self.assertIn("settings.json is never written", text)
+
+    def test_backtest_help_renders_without_percent_crash(self):
+        import io
+        from contextlib import redirect_stdout
+
+        from backtest import main as backtest_main
+
+        buffer = io.StringIO()
+        with redirect_stdout(buffer), self.assertRaises(SystemExit) as caught:
+            backtest_main(["--help"])
+        self.assertEqual(caught.exception.code, 0)
+        output = buffer.getvalue()
+        self.assertIn("--symbol-walkforward", output)
+        self.assertIn("--symbol-breakdown", output)
+        # Escaped %% in the source renders back as a single %.
+        self.assertIn("15%", output)
 
 
 if __name__ == "__main__":

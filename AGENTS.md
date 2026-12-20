@@ -361,6 +361,27 @@ or `--fetch-ibkr` is passed, so a down gateway can never hang a run.
   it (ALL +$10,741/66 PF 1.75: MR +$3,467 PF 3.60, Donchian +$7,275
   PF 1.56) while MES ALL −$1,293/38 PF 0.82 and M2K ALL −$973/57
   PF 0.77 lose. In-sample diagnostic only; no live retune from it.
+- `--symbol-walkforward`: same read-only setup, chronological
+  half-session split (241 sessions → IS 120 to 2026-07-02, OOS 121
+  from 2026-07-03; one continuous replay sliced by close date) over
+  six variants (Basket both, MNQ-only both/MR-only/Donchian-only,
+  MES-only both, M2K-only both). **Single-symbol numbers are NOT
+  basket slices:** freeing the shared same-side cap/cooldown/strike
+  contention admits different (more) trades — that capacity release,
+  not just symbol quality, drives the gaps below. First run
+  (2026-12-19): Basket IS +$2,885 PF 1.59 / OOS +$5,591 PF 1.27
+  (Full +$8,476, matches `--symbol-breakdown` exactly); MNQ-only
+  (both) IS +$3,514 PF 1.62 (22t) / OOS +$12,080 PF 1.86 (68t), Full
+  +$15,593 PF 1.79 MaxDD $2,250 — both halves pass PF>1.25, Donchian
+  leg carrying (82t; MR-only IS is ONE trade, PF inf artifact — thin
+  early-cache data, judge MR on OOS 9t PF 4.22 only with that caveat);
+  MES-only (both) profitable both halves too (IS +$1,200 PF 2.29/7t,
+  OOS +$315 PF 1.04/47t, MaxDD $4,168) despite its negative basket
+  slice; M2K-only IS −$35 PF 0.92 (7t) / OOS +$796 PF 1.18 (70t).
+  Verdict input only: MNQ-only is the sole variant clearing PF>1.25
+  in both halves on a real IS sample, but IS trade counts are thin
+  (sparse substitute-contract Dec–Apr data) — forward paper evidence
+  still governs any MNQ-only restriction; no live change made.
 
 - `--fetch-ibkr` pulls `--days` calendar days of `useRTH=False` 1m bars on
   read-only client 99 (7-day chunks) into gitignored
@@ -508,7 +529,7 @@ concurrency toggle offers 1 Global / per-index caps.
 
 ## Tests & Restart Checklist
 
-- Full suite: `./venv/bin/python -m pytest -q` — 454 passed at the last full
+- Full suite: `./venv/bin/python -m pytest -q` — 459 passed at the last full
   run (2026-12-19). Focused files: `tests/test_backtest.py` (offline loader,
   cache roundtrip, sweep/validate/regime grids, settings-hash checks),
   `tests/test_guardrails.py` (bracket/watchdog/flat-lock), `test_trend_protection.py`
@@ -521,7 +542,8 @@ concurrency toggle offers 1 Global / per-index caps.
   Donchian alerts, `_consider` trend bypass),
   `test_operational_upgrades.py` (SKIP_STALE_DATA guard + ordering,
   bracket-integrity watchdog, skip/slippage telemetry, EOD recap
-  section, symbol-breakdown aggregation).
+  section, symbol-breakdown + symbol-walkforward aggregation,
+  `backtest.py --help` render regression).
 - Known wrinkle resolved: `test_pnl_and_reconcile`'s CT-day test stamps from
   the real clock; the fix (`_subscribe_pnl(now)` stamping the resolved
   instant) is committed in `trader.py` (2026-12-19), so fresh checkouts pass

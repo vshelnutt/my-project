@@ -4935,8 +4935,6 @@ def run_symbol_breakdown(
             signals.extend(donchian_signals(series, adx_min=adx_min))
         signals.sort(key=lambda row: (int(row["close_ns"]), str(row["symbol"])))
     guards = comparison_modes(active)[1]
-    adx_raw = float(active.get("ADX15_MAX_THRESHOLD", 0.0) or 0.0)
-    atr_raw = float(active.get("MIN_ATR15_PCT", 0.0) or 0.0)
     result, info = simulate_portfolio(
         steps,
         signals,
@@ -4944,15 +4942,8 @@ def run_symbol_breakdown(
         guards,
         commission=commission,
         slippage_ticks=slippage_ticks,
-        stop_pct=float(active.get("STOP_LOSS_PCT", 0.30)),
-        target_pct=float(active.get("TAKE_PROFIT_PCT", 0.30)),
-        trail_pct=float(active.get("TRAIL_PCT", 0.0)),
-        dynamic_tp2=bool(active.get("ENABLE_DYNAMIC_TP2", False)),
-        adx_max=adx_raw if adx_raw > 0 else None,
-        atr15_min_pct=atr_raw if atr_raw > 0 else None,
-        mr_entry_windows=_mr_windows_from_settings(active),
-        trend_entry_windows=None,
         label="Symbol breakdown (current settings, shared MR+Donchian)",
+        **_portfolio_kwargs_from_settings(active),
     )
     info = dict(info)
     info["strategy_mode"] = mode
@@ -5005,6 +4996,234 @@ def format_symbol_breakdown(breakdown: dict, meta: dict | None = None, info: dic
             )
         lines.append("-" * 70)
     lines.append("Max DD is closed-trade equity drawdown within each bucket (see --validate-promoted for cashflow DD).")
+    lines.append("Read-only: settings.json is never written by this report.")
+    return "\n".join(lines)
+
+
+def _portfolio_kwargs_from_settings(active: dict) -> dict:
+    """simulate_portfolio bracket/gate kwargs derived from live settings."""
+    adx_raw = float(active.get("ADX15_MAX_THRESHOLD", 0.0) or 0.0)
+    atr_raw = float(active.get("MIN_ATR15_PCT", 0.0) or 0.0)
+    return {
+        "stop_pct": float(active.get("STOP_LOSS_PCT", 0.30)),
+        "target_pct": float(active.get("TAKE_PROFIT_PCT", 0.30)),
+        "trail_pct": float(active.get("TRAIL_PCT", 0.0)),
+        "dynamic_tp2": bool(active.get("ENABLE_DYNAMIC_TP2", False)),
+        "adx_max": adx_raw if adx_raw > 0 else None,
+        "atr15_min_pct": atr_raw if atr_raw > 0 else None,
+        "mr_entry_windows": _mr_windows_from_settings(active),
+        "trend_entry_windows": None,
+    }
+
+
+def _filter_steps_to_symbols(steps: list[Step], symbols) -> list[Step]:
+    """Copies of replay steps restricted to ``symbols`` (equity labels).
+
+    Bars/alerts/rows and every per-symbol regime dict keep only the
+    requested symbols, so a shared-capacity replay over the filtered
+    steps is exactly a single-symbol (or subset) portfolio.
+    """
+    from dataclasses import replace as _dc_replace
+
+    if not symbols:
+        return list(steps or [])
+    keep = set(symbols)
+
+    def _only(mapping: dict) -> dict:
+        return {key: value for key, value in (mapping or {}).items() if key in keep}
+
+    filtered: list[Step] = []
+    for step in steps or []:
+        filtered.append(
+            _dc_replace(
+                step,
+                bars=_only(step.bars),
+                alerts=[a for a in (step.alerts or []) if a.get("symbol") in keep],
+                rows=[r for r in (step.rows or []) if r.get("symbol") in keep],
+                trend5=_only(step.trend5),
+                ema50=_only(step.ema50),
+                adx15=_only(step.adx15),
+                vwap_z=_only(step.vwap_z),
+                atr15_pct=_only(step.atr15_pct),
+            )
+        )
+    return filtered
+
+
+# (label, equity symbols or None for the full basket, legs both/mr/trend)
+WALKFORWARD_VARIANTS = (
+    ("Basket MES+MNQ+M2K (both)", None, "both"),
+    ("MNQ only (both)", ("QQQ",), "both"),
+    ("MNQ only (MR only)", ("QQQ",), "mr"),
+    ("MNQ only (Donchian only)", ("QQQ",), "trend"),
+    ("MES only (both)", ("SPY",), "both"),
+    ("M2K only (both)", ("IWM",), "both"),
+)
+
+
+def walkforward_period_stats(trades: list, is_sessions) -> dict:
+    """IS (first-half sessions) / OOS / Full bucket stats for trades.
+
+    Slicing mirrors ``run_promoted_validation``: one continuous replay,
+    trades sliced by Chicago close date against the first-half session
+    set (``len(sessions) // 2`` sessions — 120 IS / 121 OOS on the
+    241-session cache).
+    """
+    is_set = set(is_sessions or [])
+    is_trades, oos_trades = [], []
+    for trade in trades or []:
+        day = _trade_closed_day(trade)
+        if day is None:
+            continue
+        (is_trades if day in is_set else oos_trades).append(trade)
+    return {
+        "is": _trade_bucket_stats(is_trades),
+        "oos": _trade_bucket_stats(oos_trades),
+        "full": _trade_bucket_stats(list(trades or [])),
+    }
+
+
+def run_symbol_walkforward(
+    frames: dict[str, pd.DataFrame],
+    settings: dict,
+    *,
+    commission: float = DEFAULT_COMMISSION_PER_CONTRACT,
+    slippage_ticks: int = DEFAULT_SLIPPAGE_TICKS,
+) -> tuple[list[dict], dict]:
+    """Chronological half-split walk-forward per symbol variant.
+
+    Steps and Donchian (T3) signals are built ONCE from the full
+    history (indicator warmup intact), then each variant replays via
+    ``simulate_portfolio`` under the CURRENT settings values: the full
+    basket (both legs), MNQ-only with both legs / MR-only /
+    Donchian-only, and MES-only / M2K-only (both legs). Trades are
+    sliced by close date at the chronological half-session boundary.
+    Read-only: in-memory settings only, ``settings.json`` untouched.
+    """
+    from dataclasses import replace as _dc_replace
+
+    from strategies.trend_following import build_symbol_series, donchian_signals
+
+    active = coerce_settings(settings)
+    steps_by_delta = build_sweep_steps(frames, active, deltas=(0.0,))
+    steps = steps_by_delta.get(0.0) or []
+    sessions = sorted({step.time.astimezone(CT).date() for step in steps})
+    half = len(sessions) // 2
+    is_sessions, oos_sessions = sessions[:half], sessions[half:]
+    adx_min = float(active.get("TREND_ADX_MIN", 30.0) or 30.0)
+    signals_by_symbol: dict[str, list[dict]] = {}
+    for symbol in TRADE_SYMBOLS:
+        series = build_symbol_series(frames.get(symbol), symbol)
+        signals_by_symbol[symbol] = donchian_signals(series, adx_min=adx_min)
+    guards = comparison_modes(active)[1]
+    kwargs = _portfolio_kwargs_from_settings(active)
+    rows: list[dict] = []
+    for label, symbols, legs in WALKFORWARD_VARIANTS:
+        variant_steps = _filter_steps_to_symbols(steps, symbols)
+        if legs == "trend":
+            variant_steps = [_dc_replace(step, alerts=[]) for step in variant_steps]
+        if legs == "mr":
+            variant_signals: list[dict] = []
+        else:
+            variant_signals = [
+                signal
+                for symbol in TRADE_SYMBOLS
+                if symbols is None or symbol in symbols
+                for signal in signals_by_symbol.get(symbol, [])
+            ]
+            variant_signals.sort(key=lambda row: (int(row["close_ns"]), str(row["symbol"])))
+        result, _shield = simulate_portfolio(
+            variant_steps,
+            variant_signals,
+            active,
+            guards,
+            commission=commission,
+            slippage_ticks=slippage_ticks,
+            label=label,
+            **kwargs,
+        )
+        periods = walkforward_period_stats(result.trades, is_sessions)
+        rows.append(
+            {
+                "label": label,
+                "symbols": symbols,
+                "legs": legs,
+                "periods": periods,
+                "full_max_drawdown": float(result.max_drawdown),
+            }
+        )
+    info = {
+        "sessions": sessions,
+        "is_sessions": is_sessions,
+        "oos_sessions": oos_sessions,
+        "boundary": oos_sessions[0] if oos_sessions else None,
+    }
+    return rows, info
+
+
+def _wf_pf(stats: dict) -> str:
+    if int(stats.get("trades") or 0) == 0:
+        return "n/a"
+    return _fmt_ratio(float(stats.get("profit_factor") or 0.0))
+
+
+def format_symbol_walkforward(rows: list[dict], meta: dict | None = None, info: dict | None = None) -> str:
+    """IS/OOS/Full Net+PF table for --symbol-walkforward."""
+    meta = meta or {}
+    info = info or {}
+    is_sessions = info.get("is_sessions") or []
+    oos_sessions = info.get("oos_sessions") or []
+    lines = [
+        "Walk-forward by symbol — chronological half split, shared replays under current settings (offline, read-only)",
+        "",
+    ]
+    if meta:
+        if meta.get("source"):
+            lines.append(f"Source: {meta.get('source')}")
+        if meta.get("bars_cache"):
+            lines.append(f"Bars cache: {meta['bars_cache']}")
+        lines.append(
+            f"Commission: ${float(meta.get('commission', DEFAULT_COMMISSION_PER_CONTRACT)):.2f}/contract/side"
+            f"    Slippage: {meta.get('slippage_ticks', DEFAULT_SLIPPAGE_TICKS)} tick adverse"
+        )
+        lines.append(
+            f"settings.json sha256: {str(meta.get('settings_sha256_before') or '')[:12]}"
+            f" (after: {str(meta.get('settings_sha256_after') or '')[:12]})"
+        )
+    if is_sessions and oos_sessions:
+        lines.append(
+            f"Sessions: {len(is_sessions) + len(oos_sessions)} total — "
+            f"IS {len(is_sessions)} ({min(is_sessions)} .. {max(is_sessions)}), "
+            f"OOS {len(oos_sessions)} ({min(oos_sessions)} .. {max(oos_sessions)}); "
+            f"boundary {info.get('boundary')}"
+        )
+    lines.append("")
+    lines.append(
+        f"{'Variant':<28}{'IS Net':>12}{'IS PF':>8}{'OOS Net':>12}{'OOS PF':>8}{'Full Net':>12}{'Full PF':>8}{'Max DD':>12}"
+    )
+    lines.append("-" * 108)
+    for row in rows or []:
+        periods = row.get("periods") or {}
+        is_s = periods.get("is") or {}
+        oos_s = periods.get("oos") or {}
+        full_s = periods.get("full") or {}
+        lines.append(
+            f"{str(row.get('label') or ''):<28}"
+            f"{_fmt_money(float(is_s.get('net_pnl') or 0.0)):>12}{_wf_pf(is_s):>8}"
+            f"{_fmt_money(float(oos_s.get('net_pnl') or 0.0)):>12}{_wf_pf(oos_s):>8}"
+            f"{_fmt_money(float(full_s.get('net_pnl') or 0.0)):>12}{_wf_pf(full_s):>8}"
+            f"{_fmt_money(float(full_s.get('max_drawdown') or 0.0)):>12}"
+        )
+    lines.append("-" * 108)
+    lines.append("Max DD = Full-period closed-trade equity drawdown. Trade counts (IS/OOS/Full):")
+    for row in rows or []:
+        periods = row.get("periods") or {}
+        lines.append(
+            f"• {row.get('label')}: "
+            f"{int((periods.get('is') or {}).get('trades') or 0)}/"
+            f"{int((periods.get('oos') or {}).get('trades') or 0)}/"
+            f"{int((periods.get('full') or {}).get('trades') or 0)}"
+        )
     lines.append("Read-only: settings.json is never written by this report.")
     return "\n".join(lines)
 
@@ -6789,7 +7008,7 @@ def main(argv: list[str] | None = None) -> int:
         "--validate-promoted",
         action="store_true",
         help=(
-            "Validate the pinned promoted live configuration (Symmetric 30/70, 0.30% SL/TP, "
+            "Validate the pinned promoted live configuration (Symmetric 30/70, 0.30%% SL/TP, "
             "trail off, Morning+Afternoon windows, ADX15<25, 2-strike + same-side cap 1, "
             "slope filter off, static TP2) over the loaded history: Full/IS/OOS plus monthly "
             "and quarterly breakdowns with PF, Max DD, and worst-day loss. "
@@ -6802,7 +7021,7 @@ def main(argv: list[str] | None = None) -> int:
         help=(
             "Offline May-Dec 2026 diagnostic on the pinned promoted configuration: "
             "baseline TP1-then-stop leg-pattern census by quarter (Q2/Q3/Q4), Fix A "
-            "(breakeven stop after TP1), Fix B grid (15m ATR% volatility floor), and "
+            "(breakeven stop after TP1), Fix B grid (15m ATR%% volatility floor), and "
             "Fix A+B at the median floor. In-memory settings copies only"
         ),
     )
@@ -6842,9 +7061,9 @@ def main(argv: list[str] | None = None) -> int:
         action="store_true",
         help=(
             "Offline exit-structure comparison on the regime winner (Symmetric 30/70, "
-            "0.30% SL, Morning+Afternoon windows, ADX15<25, safety guards ON): "
-            "all-out 0.30%, 2-off + fixed runner +0.60%/+0.90%, 2-off + runner trail "
-            "0.25%/0.35%; Full/IS/OOS Net PnL, PF, Max DD, worst day"
+            "0.30%% SL, Morning+Afternoon windows, ADX15<25, safety guards ON): "
+            "all-out 0.30%%, 2-off + fixed runner +0.60%%/+0.90%%, 2-off + runner trail "
+            "0.25%%/0.35%%; Full/IS/OOS Net PnL, PF, Max DD, worst day"
         ),
     )
     parser.add_argument(
@@ -6852,7 +7071,7 @@ def main(argv: list[str] | None = None) -> int:
         action="store_true",
         help=(
             "Offline trend-candidate walk-forward on the May-Dec 2026 slice: MR baseline "
-            "(promoted + ATR15% >= 0.15%) vs T1 ORB 15m/30m, T2 EMA pullback, T3 Donchian, "
+            "(promoted + ATR15%% >= 0.15%%) vs T1 ORB 15m/30m, T2 EMA pullback, T3 Donchian, "
             "T4 VWAP standalone, plus the combined MR + best-trend overlay. IS = May-Sep, "
             "OOS = Oct-Dec; gate is Net > 0 and PF > 1.25 in both halves. "
             "In-memory settings copies only; settings.json is left untouched"
@@ -6865,7 +7084,7 @@ def main(argv: list[str] | None = None) -> int:
             "Offline T2/T3 tightening grid (trend ADX min 25/28/30/32 x Full RTH / "
             "08:50-14:45 / Morning+Afternoon) plus TRUE shared-capacity portfolios "
             "(MR + best T2, MR + best T3 in one loop: shared same-side cap 1, shared "
-            "2-strike, shared 15% drawdown shield) on the May-Dec 2026 slice. "
+            "2-strike, shared 15%% drawdown shield) on the May-Dec 2026 slice. "
             "In-memory settings copies only; settings.json is left untouched"
         ),
     )
@@ -6878,6 +7097,18 @@ def main(argv: list[str] | None = None) -> int:
             "factor, and max drawdown split across MR vs Donchian (T3 at "
             "TREND_ADX_MIN) from one shared-capacity replay. In-memory settings "
             "copy only; settings.json is left untouched (hash-verified in output)"
+        ),
+    )
+    parser.add_argument(
+        "--symbol-walkforward",
+        action="store_true",
+        help=(
+            "Read-only chronological walk-forward by symbol under the CURRENT "
+            "settings.json values: sessions split in half (first half IS, rest "
+            "OOS), one shared replay per variant (full basket both legs, MNQ "
+            "only both/MR-only/Donchian-only, MES only both, M2K only both) "
+            "reporting IS/OOS/Full Net PnL, PF, and Full Max DD. In-memory "
+            "settings copy only; settings.json is left untouched"
         ),
     )
     parser.add_argument(
@@ -6962,6 +7193,8 @@ def main(argv: list[str] | None = None) -> int:
         if args.sweep_portfolio:
             return 1
         if args.symbol_breakdown:
+            return 1
+        if args.symbol_walkforward:
             return 1
         if args.sweep_core:
             print(format_sweep_core([], meta, total_combos=len(SWEEP_BRACKETS) * len(SWEEP_RSI_DELTAS) * len(SWEEP_MIN_STRETCHES), eligible_combos=0))
@@ -7089,6 +7322,40 @@ def main(argv: list[str] | None = None) -> int:
             }
         print()
         print(format_symbol_breakdown(breakdown, meta, bd_info))
+        return 0
+
+    if args.symbol_walkforward:
+        import hashlib
+
+        settings_path = ROOT / "settings.json"
+
+        def _settings_hash() -> str:
+            try:
+                return hashlib.sha256(settings_path.read_bytes()).hexdigest()
+            except OSError:
+                return ""
+
+        hash_before = _settings_hash()
+        wf_rows, wf_info = run_symbol_walkforward(
+            frames,
+            settings,
+            commission=args.commission,
+            slippage_ticks=args.slippage_ticks,
+        )
+        meta["settings_sha256_before"] = hash_before
+        meta["settings_sha256_after"] = _settings_hash()
+        cache_meta = _load_cache_meta(
+            Path(args.bars_cache) if args.bars_cache else BACKTEST_BARS_CACHE_PATH
+        )
+        if cache_meta.get("spliced_contracts"):
+            meta["spliced_contracts"] = cache_meta["spliced_contracts"]
+        elif cache_meta.get("contracts"):
+            meta["spliced_contracts"] = {
+                root: [{"local_symbol": label}]
+                for root, label in (cache_meta.get("contracts") or {}).items()
+            }
+        print()
+        print(format_symbol_walkforward(wf_rows, meta, wf_info))
         return 0
 
     if args.sweep_portfolio:
