@@ -96,7 +96,9 @@ default 3; **1 = global lock**), `MAX_CONCURRENT_SAME_SIDE=1`,
 (code default 0 = gate off; settings opts in), `MIN_ATR15_PCT=0.15`
 (code default 0 = off; settings opts in for the paper forward test),
 `ENABLE_EMA_SLOPE_FILTER=false`,
-`ENABLE_DYNAMIC_TP2=false` (static TP2), blackout `08:30–08:50`,
+`ENABLE_DYNAMIC_TP2=false` (static TP2),
+`MR_REQUIRE_3INDEX_CONFLUENCE=true` (Variant B gate, below),
+blackout `08:30–08:50`,
 `COOLDOWN_LOSS_MINUTES=20`, `COOLDOWN_WIN_MINUTES=5`,
 `MAX_DAILY_LOSS_USD=750` ($750 daily-loss kill; legacy `MAX_DAILY_LOSS`
 alias carries the same value), `STRATEGY_MODE=both` (code fallback
@@ -119,6 +121,13 @@ M2K tick 0.10 × $5/pt. Front month rolls when expiry is within
   saved oversold/overbought thresholds, MACD curl, RSI divergence, 1m
   trendline bounce. Auto-trades require score ≥ `CONFLUENCE_MIN_SCORE=2`.
   Flags latch; alerts fire on the transition.
+- 3-index MR gate (Variant B, `MR_REQUIRE_3INDEX_CONFLUENCE=true` in
+  settings, code fallback false): a TTF alert also needs MES+MNQ+M2K
+  aligned on the signal bar (`signals.mr_alignment_for` stamp: TTF RSI
+  extremes + 1m EMA9 leg); otherwise the scanner logs
+  `SKIP_3INDEX_CONFLUENCE` and no order reaches the trader. Donchian
+  trend entries are untouched. The TTF checklist shows the live
+  MES/MNQ/M2K status whenever the flag is on.
 - Exhaustion guard: no LONG more than 0.15% above 1m EMA9 or with trigger
   range >2× average range (SHORT mirrored). Latched flags still show, but no
   alert and `trade_ready=false` while blocked.
@@ -399,6 +408,14 @@ or `--fetch-ibkr` is passed, so a down gateway can never hang a run.
   Per the strict rules MES/M2K stay disabled (`ACTIVE_SYMBOLS=["MNQ"]`
   in settings.json) with the override mechanism ready; revisit only
   with fresh forward data, not a wider in-sample grid.
+- `--test-confluence`: read-only MNQ MR cross-index test (MES/M2K
+  confirmation only, TTF RSI extremes + 1m EMA9 leg). First run
+  (2026-12-20, 241 sessions): A breakdown 1-idx 13t −$83 PF 0.97 /
+  2-idx 24t +$1,217 / 3-idx 11t +$5,975 PF 4.71 (48t +$7,109);
+  B strict-3 +$7,834/18 PF 4.65 MaxDD −$872; C +$6,762/40;
+  D boost-4 +$7,434/48; E boost-6 +$11,334/47 MaxDD −$4,233.
+  Independent replays; D/E breach qty-3 lock. Variant B promoted
+  to live below (forward test); details in the archive.
 
 - `--fetch-ibkr` pulls `--days` calendar days of `useRTH=False` 1m bars on
   read-only client 99 (7-day chunks) into gitignored
@@ -580,7 +597,7 @@ concurrency toggle offers 1 Global / per-index caps.
 
 ## Tests & Restart Checklist
 
-- Full suite: `./venv/bin/pytest -q` — 516 passed at the last full
+- Full suite: `./venv/bin/pytest -q` — 529 passed at the last full
   run (2026-12-20). Focused files: `tests/test_backtest.py` (offline loader,
   cache roundtrip, sweep/validate/regime grids, settings-hash checks),
   `tests/test_guardrails.py` (bracket/watchdog/flat-lock), `test_trend_protection.py`
@@ -737,6 +754,20 @@ concurrency toggle offers 1 Global / per-index caps.
   shortened to `TP2 / RUNNER`. Restart dashboard + scanner to pick up
   (scanner restart needed for live channel levels; dashboard rebuilds
   items 1–3 from older state).
+- Cross-index confluence diagnostic shipped read-only (2026-12-20,
+  tests 523 passed; `settings.json` UNTOUCHED, sha256 `d640626e…`
+  before/after): `backtest.py --test-confluence` replays MNQ MR only
+  (MES/M2K confirmation only) as Variants A–E over the 241-session
+  cache — 3-index-aligned trades carry the Variant A profit
+  (11t +$5,975 PF 4.71 of +$7,109 total) and strict-3 (B) / boost-6
+  (E) lift in-sample Full Net/PF, but IS is 1–6 trades and E scales
+  MaxDD/worst-day with size. No live settings or qty-lock change;
+  judge only on forward paper evidence if ever revisited.
+- Variant B LIVE for Monday forward test (2026-12-20, tests 529):
+  `MR_REQUIRE_3INDEX_CONFLUENCE=true` in `settings.json` (false code
+  fallback) gates TTF MR in `main._trade_alerts` with a
+  `SKIP_3INDEX_CONFLUENCE` scanner log; Donchian untouched; TTF
+  checklist shows live MES/MNQ/M2K alignment. Restart both Monday.
 - Full dated history (2026-12-14..20: front-month pin, scaled exits, EOD,
   flat-lock, standalone-exit root cause, watchdog, trend protection, basket
   ranking, backtester builds/runs): [docs/AGENTS_ARCHIVE.md](docs/AGENTS_ARCHIVE.md).

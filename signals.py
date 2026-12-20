@@ -20,7 +20,7 @@ from config import (
     TIMEFRAMES,
     TRADE_SYMBOLS,
 )
-from checklist import DONCHIAN_BARS
+from checklist import DONCHIAN_BARS, build_mr_alignment
 from data_fetcher import ET, fetch_bars, fetch_summary, front_contract_labels, resample_ohlc
 from indicators import adx_series, atr_series, average_range, calculate_rsi_on_ha, detect_rsi_divergence, ema_last, trend5_metrics
 from regime import ema20_50_trend
@@ -184,6 +184,23 @@ def ttf_directions(
     if overbought:
         directions.append("SHORT")
     return directions
+
+
+def mr_alignment_for(data, direction, oversold_level=30.0, overbought_level=70.0) -> dict:
+    """MES/MNQ/M2K MR alignment over scan readings ``data[symbol][minutes]``.
+
+    Same definition as ``backtest.py --test-confluence``: per index,
+    1m/3m/5m HA RSI all beyond the thresholds in ``direction`` plus
+    the 1m EMA9 leg (see ``checklist.build_mr_alignment``). Readings
+    are the live ``evaluate_frame`` outputs for this scan cycle.
+    """
+    index_values = {}
+    for symbol, root in SYMBOLS.items():
+        by_tf = (data or {}).get(symbol) or {}
+        one = by_tf.get(1) or {}
+        rsi_map = {minutes: (by_tf.get(minutes) or {}).get("rsi") for minutes in TIMEFRAMES}
+        index_values[root] = (rsi_map, one.get("close"), one.get("ema9"))
+    return build_mr_alignment(index_values, direction, oversold_level, overbought_level)
 
 
 def _alert(symbol: str, kind: str, timeframe, note: str, direction: str, data: dict, anchor_minutes: int) -> dict:
@@ -372,6 +389,12 @@ def scan(now=None, settings: dict | None = None) -> tuple[list[dict], list[dict]
     alerts: list[dict] = []
     rows: list[dict] = []
     contract_labels = front_contract_labels()
+    # 3-index MR alignment per direction (Variant B gate stamp; the
+    # checklist/gate read it, Donchian alerts never carry it).
+    alignments = {
+        direction: mr_alignment_for(data, direction, oversold_level, overbought_level)
+        for direction in ("LONG", "SHORT")
+    }
     for symbol in SYMBOLS:
         readings = data[symbol]
         directions = ttf_directions(readings, oversold_level, overbought_level)
@@ -379,61 +402,61 @@ def scan(now=None, settings: dict | None = None) -> tuple[list[dict], list[dict]
 
         if symbol in TRADE_SYMBOLS and "LONG" in directions:
             labels.append("TTF OVERSOLD")
-            alerts.append(
-                _alert(
-                    symbol,
-                    "TTF OVERSOLD",
-                    "1/3/5",
-                    "HA-RSI oversold on 1m, 3m, and 5m",
-                    "LONG",
-                    data,
-                    1,
-                )
+            ttf_alert = _alert(
+                symbol,
+                "TTF OVERSOLD",
+                "1/3/5",
+                "HA-RSI oversold on 1m, 3m, and 5m",
+                "LONG",
+                data,
+                1,
             )
+            ttf_alert["mr_alignment"] = alignments["LONG"]
+            alerts.append(ttf_alert)
             for minutes in TIMEFRAMES:
                 reading = readings[minutes]
                 if reading and reading["divergence"] == "BULLISH":
                     labels.append(f"BULLISH {minutes}m")
-                    alerts.append(
-                        _alert(
-                            symbol,
-                            "BULLISH DIVERGENCE",
-                            minutes,
-                            "TTF oversold + bullish divergence on ha_close",
-                            "LONG",
-                            data,
-                            minutes,
-                        )
+                    divergence_alert = _alert(
+                        symbol,
+                        "BULLISH DIVERGENCE",
+                        minutes,
+                        "TTF oversold + bullish divergence on ha_close",
+                        "LONG",
+                        data,
+                        minutes,
                     )
+                    divergence_alert["mr_alignment"] = alignments["LONG"]
+                    alerts.append(divergence_alert)
 
         if symbol in TRADE_SYMBOLS and "SHORT" in directions:
             labels.append("TTF OVERBOUGHT")
-            alerts.append(
-                _alert(
-                    symbol,
-                    "TTF OVERBOUGHT",
-                    "1/3/5",
-                    "HA-RSI overbought on 1m, 3m, and 5m",
-                    "SHORT",
-                    data,
-                    1,
-                )
+            ttf_alert = _alert(
+                symbol,
+                "TTF OVERBOUGHT",
+                "1/3/5",
+                "HA-RSI overbought on 1m, 3m, and 5m",
+                "SHORT",
+                data,
+                1,
             )
+            ttf_alert["mr_alignment"] = alignments["SHORT"]
+            alerts.append(ttf_alert)
             for minutes in TIMEFRAMES:
                 reading = readings[minutes]
                 if reading and reading["divergence"] == "BEARISH":
                     labels.append(f"BEARISH {minutes}m")
-                    alerts.append(
-                        _alert(
-                            symbol,
-                            "BEARISH DIVERGENCE",
-                            minutes,
-                            "TTF overbought + bearish divergence on ha_close",
-                            "SHORT",
-                            data,
-                            minutes,
-                        )
+                    divergence_alert = _alert(
+                        symbol,
+                        "BEARISH DIVERGENCE",
+                        minutes,
+                        "TTF overbought + bearish divergence on ha_close",
+                        "SHORT",
+                        data,
+                        minutes,
                     )
+                    divergence_alert["mr_alignment"] = alignments["SHORT"]
+                    alerts.append(divergence_alert)
 
         adx15_value = _adx15_value(frames_1m.get(symbol), now=now)
         atr15_pct_value = _atr15_pct_value(frames_1m.get(symbol), now=now)
@@ -460,6 +483,13 @@ def scan(now=None, settings: dict | None = None) -> tuple[list[dict], list[dict]
                 "trigger_move": {minutes: None if readings[minutes] is None else readings[minutes].get("trigger_move") for minutes in TIMEFRAMES},
                 "bars": {minutes: 0 if readings[minutes] is None else readings[minutes]["bars"] for minutes in TIMEFRAMES},
                 "signal": ", ".join(labels),
+                "mr_alignment": (
+                    alignments["LONG"]
+                    if "LONG" in directions
+                    else alignments["SHORT"]
+                    if "SHORT" in directions
+                    else None
+                ),
                 "local_symbol": contract_labels.get(symbol),
             }
         )

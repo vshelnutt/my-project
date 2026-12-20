@@ -23,6 +23,7 @@ from master_entry import (
     ttf_direction,
 )
 from settings_store import assemble_state, coerce_settings
+from signals import mr_alignment_for
 
 
 ET = ZoneInfo("America/New_York")
@@ -358,6 +359,80 @@ class ScoreTests(_BookCase):
         # Direction mismatch or missing entry also blocks.
         self.assertEqual(_trade_alerts(alerts, {"SPY": {"direction": "SHORT", "score": 4}}), [])
         self.assertEqual(_trade_alerts(alerts, {}), [])
+
+
+class ThreeIndexConfluenceGateTests(unittest.TestCase):
+    def _reading(self, rsi, close=10000.0, ema9_value=10010.0):
+        return {"rsi": rsi, "close": close, "ema9": ema9_value}
+
+    def _data(self, rsi_by_symbol):
+        return {
+            symbol: {m: self._reading(value) for m in (1, 3, 5)}
+            for symbol, value in rsi_by_symbol.items()
+        }
+
+    def test_alignment_counts_rsi_and_ema9_legs(self):
+        data = self._data({"SPY": 20.0, "QQQ": 25.0, "IWM": 28.0})
+        alignment = mr_alignment_for(data, "LONG", 30.0, 70.0)
+        self.assertEqual(alignment["count"], 3)
+        self.assertTrue(alignment["aligned"])
+        self.assertEqual(
+            alignment["indexes"], {"MES": True, "MNQ": True, "M2K": True}
+        )
+        # One timeframe out of extremity breaks that index.
+        data["IWM"][5] = self._reading(50.0)
+        alignment = mr_alignment_for(data, "LONG", 30.0, 70.0)
+        self.assertEqual(alignment["count"], 2)
+        self.assertFalse(alignment["indexes"]["M2K"])
+        # 1m close more than 0.15% above EMA9 breaks the LONG EMA leg.
+        data = self._data({"SPY": 20.0, "QQQ": 25.0, "IWM": 28.0})
+        data["SPY"][1] = self._reading(20.0, close=10020.0, ema9_value=10000.0)
+        alignment = mr_alignment_for(data, "LONG", 30.0, 70.0)
+        self.assertEqual(alignment["count"], 2)
+        self.assertFalse(alignment["indexes"]["MES"])
+        # SHORT mirrors.
+        data = {
+            symbol: {
+                m: self._reading(75.0, close=10010.0, ema9_value=10000.0)
+                for m in (1, 3, 5)
+            }
+            for symbol in ("SPY", "QQQ", "IWM")
+        }
+        alignment = mr_alignment_for(data, "SHORT", 30.0, 70.0)
+        self.assertEqual(alignment["count"], 3)
+
+    def _alert(self, count):
+        alert = {"type": "QQQ TTF OVERSOLD", "symbol": "QQQ", "direction": "LONG"}
+        if count is not None:
+            alert["mr_alignment"] = {
+                "direction": "LONG",
+                "count": count,
+                "required": 3,
+                "aligned": count >= 3,
+                "indexes": {"MES": count >= 2, "MNQ": True, "M2K": count >= 3},
+            }
+        return alert
+
+    def test_trade_alerts_gate_on_3index_flag(self):
+        import io
+        from contextlib import redirect_stdout
+
+        entries = {"QQQ": {"direction": "LONG", "score": 3}}
+        on = {"MR_REQUIRE_3INDEX_CONFLUENCE": True}
+        off = {"MR_REQUIRE_3INDEX_CONFLUENCE": False}
+        self.assertEqual(len(_trade_alerts([self._alert(3)], entries, on)), 1)
+        buffer = io.StringIO()
+        with redirect_stdout(buffer):
+            kept = _trade_alerts([self._alert(2)], entries, on)
+        self.assertEqual(kept, [])
+        self.assertIn("SKIP_3INDEX_CONFLUENCE", buffer.getvalue())
+        self.assertIn("QQQ LONG", buffer.getvalue())
+        self.assertIn("2/3", buffer.getvalue())
+        # Missing alignment stamp fails closed while the flag is on.
+        self.assertEqual(_trade_alerts([self._alert(None)], entries, on), [])
+        # Flag off (or settings absent) keeps the incumbent behavior.
+        self.assertEqual(len(_trade_alerts([self._alert(1)], entries, off)), 1)
+        self.assertEqual(len(_trade_alerts([self._alert(1)], entries)), 1)
 
 
 class ExtensionGuardTests(_BookCase):

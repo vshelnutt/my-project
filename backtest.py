@@ -58,6 +58,11 @@ breakdowns; it never writes ``settings.json``.
 ``--diagnose-promoted`` slices the cached May-Dec 2026 trades to count
 TP1-then-stop reversals by quarter and tests two offline fixes on the
 same slice: a breakeven stop after TP1 and a 15m ATR% volatility floor.
+``--test-confluence`` is a read-only MNQ-only MR diagnostic: MES/M2K
+bars act only as cross-market confirmation (same-direction TTF RSI
+extremity + 1m EMA9 leg on the signal bar), comparing flat-3 baselines
+under 3-index / 2-of-3 filters against 4- and 6-contract size boosts
+on 3-index alignment. It never writes ``settings.json``.
 
 Data stays on disk. ``auto`` reads ``backtest_bars_cache.json`` (real
 24-hour Globex + RTH 1m bars, ``useRTH=False``) when present, else
@@ -348,6 +353,9 @@ class _Position:
     # Strategy source for the shared-capacity portfolio replay
     # ("mr" mean reversion / "trend" trend following); informational.
     source: str = "mr"
+    # Cross-index confluence tag (--test-confluence): how many of
+    # MES/MNQ/M2K aligned on the signal bar (1-3); None off-diagnostic.
+    confluence_indexes: int | None = None
     # Custom exit structures (--sweep-regime-exits); "scaled" is the live
     # TP1/TP2/runner bracket. Custom modes track filled contracts in
     # ``custom_filled`` instead of the split-based stop quantity.
@@ -365,7 +373,15 @@ class _Position:
             return max(0, int(self.qty) - int(self.custom_filled))
         if self.trailing:
             return int(self.runner_qty)
-        return int(stop_quantity_after_fills(self.qty, self.tp1_done, self.tp2_done))
+        # Subtract the position's own leg quantities (identical to
+        # stop_quantity_after_fills for the standard 1/1/1 split, and
+        # correct for explicit splits like 2/1/1 or 2/2/2).
+        remaining = int(self.qty)
+        if self.tp1_done:
+            remaining -= int(self.tp1_qty)
+        if self.tp2_done:
+            remaining -= int(self.tp2_qty)
+        return max(0, remaining)
 
 
 @dataclass
@@ -378,6 +394,12 @@ class _Pending:
     ema50: float | None
     # Bracket source for the shared-capacity portfolio replay.
     source: str = "mr"
+    # Entry size for the --test-confluence diagnostic: total contracts
+    # and explicit (TP1, TP2, runner) splits. Defaults keep every
+    # existing replay at the live 1/1/1 x3 bracket.
+    qty: int = REQUIRED_ORDER_QTY
+    splits: tuple[int, int, int] | None = None
+    confluence_indexes: int | None = None
 
 
 class _ReplayBook(MasterBook):
@@ -472,6 +494,7 @@ def anchor_bracket(
     stop_pct: float,
     target_pct: float,
     dynamic_tp2: bool = True,
+    splits: tuple[int, int, int] | None = None,
 ) -> dict | None:
     """Fill-anchored TP1/TP2/STOP using the live bracket helpers.
 
@@ -516,7 +539,18 @@ def anchor_bracket(
     )
     if not geometry_ok:
         return None
-    tp1_qty, tp2_qty, runner_qty = split_take_profit_quantities(int(REQUIRED_ORDER_QTY))
+    if splits is None:
+        tp1_qty, tp2_qty, runner_qty = split_take_profit_quantities(int(REQUIRED_ORDER_QTY))
+    else:
+        # Explicit (TP1, TP2, runner) legs for the --test-confluence
+        # size-boost diagnostic (e.g. 2/1/1 x4, 2/2/2 x6); prices are
+        # unchanged, only leg quantities differ from the live 1/1/1.
+        try:
+            tp1_qty, tp2_qty, runner_qty = (int(part) for part in splits)
+        except (TypeError, ValueError):
+            return None
+        if tp1_qty < 0 or tp2_qty < 0 or runner_qty < 0 or tp1_qty + tp2_qty + runner_qty <= 0:
+            return None
     return {
         "tick": tick,
         "tp1": float(tp1),
@@ -1693,6 +1727,8 @@ def _close_position(pos: _Position, when: datetime, closed: list[dict]) -> dict:
         "pnl": pos.realized,
         "legs": list(pos.legs),
     }
+    if getattr(pos, "confluence_indexes", None) is not None:
+        trade["confluence_indexes"] = int(pos.confluence_indexes)
     closed.append(trade)
     return trade
 
@@ -4532,6 +4568,9 @@ def simulate_portfolio(
     equity_base: float = PORTFOLIO_EQUITY_BASE,
     max_account_drawdown_pct: float = 15.0,
     label: str = "Portfolio",
+    confluence_min_indexes: int | None = None,
+    confluence_boost_splits: tuple[int, int, int] | None = None,
+    confluence_tag: bool = False,
 ) -> tuple[RunResult, dict]:
     """One shared-account replay of MR steps + trend signals.
 
@@ -4541,6 +4580,15 @@ def simulate_portfolio(
     checks. Capacity (flat lock, same-side cap, cooldowns, 2-strike,
     daily halt) and the drawdown shield are shared across both.
     Returns (RunResult, shield info). Pure: no sockets, no files.
+
+    ``--test-confluence`` hooks (MR legs only, trend legs untouched):
+    ``confluence_min_indexes`` admits an MR candidate only when at
+    least that many of MES/MNQ/M2K align on the signal bar (see
+    :func:`confluence_alignment`); ``confluence_boost_splits`` enters
+    3-index-aligned MR candidates at those (TP1, TP2, runner) legs
+    instead of the live 1/1/1 x3; ``confluence_tag`` only records the
+    alignment count on each closed MR trade. All default off, so
+    existing replays are unchanged.
     """
     from strategies.trend_following import TREND_STOP_PCT, TREND_TARGET_PCT, TREND_TRAIL_PCT
 
@@ -4619,34 +4667,38 @@ def simulate_portfolio(
                 bracket = anchor_bracket(
                     symbol, order.side, order.reference, fill, order.ema50,
                     stop_pct, target_pct, dynamic_tp2=dynamic_tp2,
+                    splits=order.splits,
                 )
                 pos_trail = float(trail_pct)
                 pos_stop_pct = float(stop_pct)
             pending.pop(symbol, None)
-            entry_fee = commission_cost(REQUIRED_ORDER_QTY, commission)
+            order_qty = int(getattr(order, "qty", REQUIRED_ORDER_QTY) or REQUIRED_ORDER_QTY)
+            entry_fee = commission_cost(order_qty, commission)
             _remember([(step.time, -entry_fee)])
             if bracket is None:
                 exit_price = slip_price(_exit_side(order.side), fill, tick, slippage_ticks)
-                scratch = net_leg_pnl(symbol, order.side, fill, exit_price, REQUIRED_ORDER_QTY, commission)
+                scratch = net_leg_pnl(symbol, order.side, fill, exit_price, order_qty, commission)
                 _remember([(step.time, scratch)])
-                closed_trades.append(
-                    {
-                        "symbol": symbol, "side": order.side, "direction": order.direction,
-                        "source": order.source, "status": "CLOSED", "entry_price": fill,
-                        "entry_time": step.time.isoformat(), "closed_at": step.time.isoformat(),
-                        "quantity": int(REQUIRED_ORDER_QTY), "pnl": -entry_fee + scratch,
-                        "legs": [{"type": "FLATTEN", "price": exit_price, "qty": int(REQUIRED_ORDER_QTY), "pnl": scratch}],
-                    }
-                )
+                invalid_trade = {
+                    "symbol": symbol, "side": order.side, "direction": order.direction,
+                    "source": order.source, "status": "CLOSED", "entry_price": fill,
+                    "entry_time": step.time.isoformat(), "closed_at": step.time.isoformat(),
+                    "quantity": int(order_qty), "pnl": -entry_fee + scratch,
+                    "legs": [{"type": "FLATTEN", "price": exit_price, "qty": int(order_qty), "pnl": scratch}],
+                }
+                if getattr(order, "confluence_indexes", None) is not None:
+                    invalid_trade["confluence_indexes"] = int(order.confluence_indexes)
+                closed_trades.append(invalid_trade)
                 continue
             positions[symbol] = _Position(
                 symbol=symbol, side=order.side, direction=order.direction,
-                entry_price=fill, entry_time=step.time, qty=int(REQUIRED_ORDER_QTY),
+                entry_price=fill, entry_time=step.time, qty=int(order_qty),
                 tp1=bracket["tp1"], tp2=bracket["tp2"], stop=bracket["stop"],
                 initial_stop=bracket["stop"], tick=bracket["tick"],
                 tp1_qty=bracket["tp1_qty"], tp2_qty=bracket["tp2_qty"],
                 runner_qty=bracket["runner_qty"], stop_pct=pos_stop_pct,
                 trail_pct=pos_trail, realized=-entry_fee, source=order.source,
+                confluence_indexes=getattr(order, "confluence_indexes", None),
             )
 
         for symbol, pos in list(positions.items()):
@@ -4763,6 +4815,22 @@ def simulate_portfolio(
                         ("trend", sym, str(signal.get("side") or ""), direction, float(signal["reference_price"]), signal)  # type: ignore[arg-type]
                     )
                 for source, symbol, side, direction, reference, payload in candidates:
+                    alignment = None
+                    boost_splits = None
+                    if source == "mr" and (
+                        confluence_tag
+                        or confluence_min_indexes is not None
+                        or confluence_boost_splits is not None
+                    ):
+                        alignment = confluence_alignment(step, direction, active)
+                        if (
+                            confluence_min_indexes is not None
+                            and alignment < int(confluence_min_indexes)
+                        ):
+                            blocks["SKIP_CONFLUENCE"] = blocks.get("SKIP_CONFLUENCE", 0) + 1
+                            continue
+                        if confluence_boost_splits is not None and alignment >= 3:
+                            boost_splits = tuple(int(part) for part in confluence_boost_splits)
                     if shield_latched:
                         blocks["SKIP_ACCOUNT_DRAWDOWN"] += 1
                         continue
@@ -4823,6 +4891,9 @@ def simulate_portfolio(
                         reference=float(reference), signal_time=step.time,
                         ema50=step.ema50.get(symbol) if source == "mr" else None,
                         source=source,
+                        qty=int(sum(boost_splits)) if boost_splits else int(REQUIRED_ORDER_QTY),
+                        splits=boost_splits,
+                        confluence_indexes=alignment,
                     )
                     last_order[(symbol, side)] = step.time.timestamp()
                     counts[direction] += 1
@@ -5014,6 +5085,369 @@ def _portfolio_kwargs_from_settings(active: dict) -> dict:
         "mr_entry_windows": _mr_windows_from_settings(active),
         "trend_entry_windows": None,
     }
+
+
+# --- Cross-index confluence diagnostic (--test-confluence). ---
+# Read-only MNQ-only MR comparison under the CURRENT settings values
+# (in-memory copy pinned to ACTIVE_SYMBOLS=["MNQ"], STRATEGY_MODE=
+# "both"; MES/M2K bars are confirmation inputs only and are never
+# traded, and no Donchian/trend legs are passed, so every variant
+# isolates MR entries). An index "aligns" on the MNQ signal bar when
+# its completed 1m/3m/5m RSI values are all beyond the live oversold/
+# overbought thresholds in the trade direction AND its 1m close is
+# within the live 9-EMA extension tolerance (0.15%, master_entry
+# EXTENSION_MAX_PCT) on the mean-reversion side of its 1m EMA9; the
+# EMA leg fails open when EMA9/close are unavailable, like the live
+# extension guard. Alignment is read from the step's completed-bar
+# rows only (no lookahead). Variants replay independently, so a
+# skipped setup frees flat-lock/cooldown/strike capacity for later
+# setups and B/C counts need not equal the Variant A slices exactly.
+CONFLUENCE_SYMBOLS = ("SPY", "QQQ", "IWM")  # MES, MNQ, M2K
+CONFLUENCE_EMA9_TOLERANCE_PCT = 0.15
+CONFLUENCE_WF_BOUNDARY = date(2026, 7, 3)
+CONFLUENCE_BOOST4_SPLITS = (2, 1, 1)
+CONFLUENCE_BOOST6_SPLITS = (2, 2, 2)
+# (key, label, min aligned indexes or None, boost splits or None)
+CONFLUENCE_VARIANTS = (
+    ("A", "A Baseline flat 3 (1/1/1)", None, None),
+    ("B", "B Strict 3-index flat 3 (1/1/1)", 3, None),
+    ("C", "C Strict 2-of-3 flat 3 (1/1/1)", 2, None),
+    ("D", "D Boost 4 on 3-index (2/1/1)", None, CONFLUENCE_BOOST4_SPLITS),
+    ("E", "E Boost 6 on 3-index (2/2/2)", None, CONFLUENCE_BOOST6_SPLITS),
+)
+
+
+def _confluence_row_value(row, field: str, minutes: int) -> float | None:
+    mapping = row.get(field) if isinstance(row, dict) else None
+    if not isinstance(mapping, dict):
+        return None
+    raw = None
+    for key in (minutes, str(minutes)):
+        if key in mapping:
+            raw = mapping.get(key)
+            break
+    try:
+        value = float(raw)
+    except (TypeError, ValueError):
+        return None
+    return value if math.isfinite(value) else None
+
+
+def _index_confluence_aligned(row, direction, oversold, overbought) -> bool:
+    """One index aligned with an MR direction on this completed bar."""
+    if direction not in ("LONG", "SHORT") or not isinstance(row, dict):
+        return False
+    rsi_values = [_confluence_row_value(row, "rsi", minutes) for minutes in TIMEFRAMES]
+    if any(value is None for value in rsi_values):
+        return False
+    if direction == "LONG":
+        if not all(value <= float(oversold) + 1e-9 for value in rsi_values):
+            return False
+    elif not all(value >= float(overbought) - 1e-9 for value in rsi_values):
+        return False
+    ema9_value = _confluence_row_value(row, "ema9", 1)
+    close_value = _confluence_row_value(row, "close", 1)
+    if ema9_value is not None and close_value is not None and ema9_value > 0 and close_value > 0:
+        if direction == "LONG":
+            if (close_value / ema9_value - 1.0) * 100.0 > CONFLUENCE_EMA9_TOLERANCE_PCT + 1e-9:
+                return False
+        elif (1.0 - close_value / ema9_value) * 100.0 > CONFLUENCE_EMA9_TOLERANCE_PCT + 1e-9:
+            return False
+    return True
+
+
+def confluence_alignment(step: Step, direction, settings: dict) -> int:
+    """Aligned MES/MNQ/M2K count (1-3) for an MNQ MR signal on ``step``.
+
+    Counts the indexes whose completed-bar rows align with
+    ``direction``. The floor of 1 reflects that an entered MNQ MR
+    signal itself counts MNQ (its qualifying alert required current
+    TTF direction); it only binds when rows are unavailable.
+    """
+    oversold = float(settings.get("RSI_OVERSOLD", 30.0))
+    overbought = float(settings.get("RSI_OVERBOUGHT", 70.0))
+    rows_by_symbol = {
+        str(row.get("symbol") or "").upper(): row
+        for row in (getattr(step, "rows", None) or [])
+        if isinstance(row, dict)
+    }
+    count = sum(
+        1
+        for symbol in CONFLUENCE_SYMBOLS
+        if _index_confluence_aligned(rows_by_symbol.get(symbol), direction, oversold, overbought)
+    )
+    return max(1, count)
+
+
+def confluence_period_stats(trades: list, boundary=CONFLUENCE_WF_BOUNDARY) -> dict:
+    """IS (close date < boundary) / OOS / Full buckets for --test-confluence."""
+    is_trades, oos_trades = [], []
+    for trade in trades or []:
+        day = _trade_closed_day(trade)
+        if day is None:
+            continue
+        (is_trades if day < boundary else oos_trades).append(trade)
+    return {
+        "is": _trade_bucket_stats(is_trades),
+        "oos": _trade_bucket_stats(oos_trades),
+        "full": _trade_bucket_stats(list(trades or [])),
+    }
+
+
+def confluence_breakdown(trades: list, boundary=CONFLUENCE_WF_BOUNDARY) -> dict:
+    """Variant A trades bucketed by signal-bar alignment count (1/2/3)."""
+    grouped: dict[int, list] = {1: [], 2: [], 3: []}
+    for trade in trades or []:
+        try:
+            aligned = int(trade.get("confluence_indexes") or 1)
+        except (TypeError, ValueError):
+            aligned = 1
+        grouped[min(3, max(1, aligned))].append(trade)
+    result = {}
+    for aligned, rows in grouped.items():
+        periods = confluence_period_stats(rows, boundary=boundary)
+        result[aligned] = {
+            "trades": int(periods["full"]["trades"]),
+            "is_trades": int(periods["is"]["trades"]),
+            "oos_trades": int(periods["oos"]["trades"]),
+            "net_pnl": float(periods["full"]["net_pnl"]),
+            "profit_factor": float(periods["full"]["profit_factor"]),
+        }
+    return result
+
+
+def _confluence_guard_mode(active: dict) -> GuardMode:
+    """Live-settings guards for the MNQ MR diagnostic (slope per settings)."""
+    return GuardMode(
+        "Confluence (live settings)",
+        blackout=True,
+        strike_lockout=True,
+        ema_slope=bool(active.get("ENABLE_EMA_SLOPE_FILTER", False)),
+        max_same_side=int(active.get("MAX_CONCURRENT_SAME_SIDE") or 1),
+        blackout_start=str(active.get("OPEN_BLACKOUT_START_CT") or "08:30"),
+        blackout_end=str(active.get("OPEN_BLACKOUT_END_CT") or "08:50"),
+        slope_multiplier=float(active.get("EMA_SLOPE_ATR_MULTIPLIER", 0.20)),
+    )
+
+
+def run_test_confluence(
+    frames: dict[str, pd.DataFrame],
+    settings: dict,
+    *,
+    commission: float = DEFAULT_COMMISSION_PER_CONTRACT,
+    slippage_ticks: int = DEFAULT_SLIPPAGE_TICKS,
+) -> tuple[list[dict], dict]:
+    """Five-variant MNQ MR confluence comparison (read-only, offline).
+
+    Steps are built once from the full history (all three symbols'
+    rows retained for alignment reads); each variant replays MNQ MR
+    alerts only through ``simulate_portfolio`` under the CURRENT
+    settings values in an in-memory copy pinned to MNQ-only / mode
+    both, with no trend signals. Returns (variant rows, info).
+    ``settings.json`` is never written.
+    """
+    from dataclasses import replace as _dc_replace
+
+    active = coerce_settings(settings)
+    pinned = dict(active)
+    pinned["ACTIVE_SYMBOLS"] = ["MNQ"]
+    pinned["STRATEGY_MODE"] = "both"
+    active = coerce_settings(pinned)
+    steps_by_delta = build_sweep_steps(frames, active, deltas=(0.0,))
+    steps = steps_by_delta.get(0.0) or []
+    sessions = sorted({step.time.astimezone(CT).date() for step in steps})
+    boundary = CONFLUENCE_WF_BOUNDARY
+    is_sessions = [day for day in sessions if day < boundary]
+    oos_sessions = [day for day in sessions if day >= boundary]
+    # Alerts restricted to MNQ; rows/bars/regime dicts stay complete so
+    # MES/M2K alignment reads and MNQ regime gates are unaffected.
+    mnq_steps = [
+        _dc_replace(
+            step,
+            alerts=[a for a in (step.alerts or []) if a.get("symbol") == "QQQ"],
+        )
+        for step in steps
+    ]
+    guards = _confluence_guard_mode(active)
+    kwargs = _portfolio_kwargs_from_settings(active)
+    rows: list[dict] = []
+    for key, label, min_indexes, boost_splits in CONFLUENCE_VARIANTS:
+        result, _shield = simulate_portfolio(
+            mnq_steps,
+            [],
+            active,
+            guards,
+            commission=commission,
+            slippage_ticks=slippage_ticks,
+            label=label,
+            confluence_min_indexes=min_indexes,
+            confluence_boost_splits=boost_splits,
+            confluence_tag=True,
+            **kwargs,
+        )
+        rows.append(
+            {
+                "key": key,
+                "label": label,
+                "result": result,
+                "periods": confluence_period_stats(result.trades, boundary=boundary),
+                "full_max_drawdown": float(result.max_drawdown),
+                "full_worst_day_loss": float(result.worst_day_loss),
+                "blocks": dict(result.blocks),
+            }
+        )
+        print(f"confluence variant {key}: {len(result.trades)} trades", flush=True)
+    baseline_trades = rows[0]["result"].trades if rows else []
+    info = {
+        "sessions": sessions,
+        "is_sessions": is_sessions,
+        "oos_sessions": oos_sessions,
+        "boundary": boundary,
+        "breakdown": confluence_breakdown(baseline_trades, boundary=boundary),
+        "stop_pct": float(active.get("STOP_LOSS_PCT", 0.30)),
+        "target_pct": float(active.get("TAKE_PROFIT_PCT", 0.30)),
+        "trail_pct": float(active.get("TRAIL_PCT", 0.0)),
+        "adx_max": float(active.get("ADX15_MAX_THRESHOLD", 0.0) or 0.0),
+        "atr15_min_pct": float(active.get("MIN_ATR15_PCT", 0.0) or 0.0),
+        "ema_slope_filter": bool(active.get("ENABLE_EMA_SLOPE_FILTER", False)),
+        "max_daily_loss": float(active.get("MAX_DAILY_LOSS", 0.0) or 0.0),
+    }
+    return rows, info
+
+
+def format_test_confluence(rows: list[dict], info: dict | None = None, meta: dict | None = None) -> str:
+    """Variant A-E confluence report with IS/OOS/Full diagnostics."""
+    info = info or {}
+    meta = meta or {}
+    lines = [
+        "MNQ cross-index confluence test — MES/M2K confirmation only, MR only (offline, read-only)",
+        "",
+    ]
+    if meta:
+        if meta.get("source"):
+            lines.append(f"Source: {meta.get('source')}")
+        if meta.get("bars_cache"):
+            lines.append(f"Bars cache: {meta['bars_cache']}")
+        lines.append(
+            f"Commission: ${float(meta.get('commission', DEFAULT_COMMISSION_PER_CONTRACT)):.2f}/contract/side"
+            f"    Slippage: {meta.get('slippage_ticks', DEFAULT_SLIPPAGE_TICKS)} tick adverse"
+        )
+        lines.append(
+            f"settings.json sha256: {str(meta.get('settings_sha256_before') or '')[:12]}"
+            f" (after: {str(meta.get('settings_sha256_after') or '')[:12]})"
+        )
+    is_sessions = info.get("is_sessions") or []
+    oos_sessions = info.get("oos_sessions") or []
+    boundary = info.get("boundary") or CONFLUENCE_WF_BOUNDARY
+    if is_sessions or oos_sessions:
+        is_text = (
+            f"{len(is_sessions)} ({min(is_sessions)} .. {max(is_sessions)})" if is_sessions else "0"
+        )
+        oos_text = (
+            f"{len(oos_sessions)} ({min(oos_sessions)} .. {max(oos_sessions)})" if oos_sessions else "0"
+        )
+        lines.append(
+            f"Sessions by CT close date vs boundary {boundary.isoformat()}: "
+            f"IS {is_text}    OOS {oos_text}    "
+            f"Total {len(is_sessions) + len(oos_sessions)}"
+        )
+    lines.append(
+        f"Live settings in-memory (never written): MNQ MR only, ACTIVE_SYMBOLS=[MNQ], mode both pinned, "
+        f"no Donchian legs; bracket stop {float(info.get('stop_pct') or 0):g}% / "
+        f"target {float(info.get('target_pct') or 0):g}% / trail {float(info.get('trail_pct') or 0):g}%, "
+        f"ADX15 max {float(info.get('adx_max') or 0):g}, ATR15% min {float(info.get('atr15_min_pct') or 0):g}%, "
+        f"EMA-slope filter {'on' if info.get('ema_slope_filter') else 'off'}, "
+        f"daily-loss cap ${float(info.get('max_daily_loss') or 0):,.0f}. "
+        "Session windows, blackout, 2-strike, cooldowns, flat lock, daily-loss halt, "
+        "and the drawdown shield run as in the live-settings portfolio replay."
+    )
+    lines.append(
+        "Alignment (signal bar, completed bars only): an index counts when its 1m/3m/5m RSI are "
+        "all <= oversold (LONG) or >= overbought (SHORT) and its 1m close is within 0.15% of its "
+        "1m EMA9 on the mean-reversion side (EMA leg fails open when unavailable). "
+        "MES/M2K rows are confirmation only; only MNQ trades."
+    )
+    lines.append("")
+    lines.append("Variant A alignment breakdown (closed MNQ MR trades, 3 contracts):")
+    breakdown = info.get("breakdown") or {}
+    total_a = sum(int((breakdown.get(n) or {}).get("trades") or 0) for n in (1, 2, 3))
+    body = []
+    for aligned in (1, 2, 3):
+        stats = breakdown.get(aligned) or {}
+        trades_n = int(stats.get("trades") or 0)
+        share = f"{(trades_n / total_a * 100.0):.1f}%" if total_a else "n/a"
+        pf = "n/a" if trades_n == 0 else _fmt_ratio(float(stats.get("profit_factor") or 0.0))
+        body.append(
+            (
+                f"{aligned}-index",
+                str(trades_n),
+                str(int(stats.get("is_trades") or 0)),
+                str(int(stats.get("oos_trades") or 0)),
+                share,
+                _fmt_money(float(stats.get("net_pnl") or 0.0)),
+                pf,
+            )
+        )
+    body.append(
+        (
+            "Total (A)",
+            str(total_a),
+            str(sum(int((breakdown.get(n) or {}).get("is_trades") or 0) for n in (1, 2, 3))),
+            str(sum(int((breakdown.get(n) or {}).get("oos_trades") or 0) for n in (1, 2, 3))),
+            "100.0%" if total_a else "n/a",
+            _fmt_money(sum(float((breakdown.get(n) or {}).get("net_pnl") or 0.0) for n in (1, 2, 3))),
+            "",
+        )
+    )
+    lines.extend(
+        _validation_table(
+            ("Alignment", "Trades", "IS Trades", "OOS Trades", "Share", "Net PnL", "PF"),
+            body,
+        )
+    )
+    lines.append("")
+    lines.append("Variants A-E (independent replays; Full DD/worst-day from cashflows, IS/OOS from closed trades):")
+    headers = ("Variant", "Period", "Trades", "Net PnL", "PF", "Max DD", "Worst Day")
+    vbody = []
+    for row in rows or []:
+        periods = row.get("periods") or {}
+        for period_key, period_label in (("is", "IS"), ("oos", "OOS"), ("full", "Full")):
+            stats = periods.get(period_key) or {}
+            if period_key == "full":
+                max_dd = float(row.get("full_max_drawdown") or 0.0)
+                worst = float(row.get("full_worst_day_loss") or 0.0)
+            else:
+                max_dd = float(stats.get("max_drawdown") or 0.0)
+                worst = float(stats.get("worst_day") or 0.0)
+            pf = "n/a" if int(stats.get("trades") or 0) == 0 else _fmt_ratio(float(stats.get("profit_factor") or 0.0))
+            vbody.append(
+                (
+                    str(row.get("label") or ""),
+                    period_label,
+                    str(int(stats.get("trades") or 0)),
+                    _fmt_money(float(stats.get("net_pnl") or 0.0)),
+                    pf,
+                    _fmt_money(-max_dd),
+                    _fmt_money(worst),
+                )
+            )
+    lines.extend(_validation_table(headers, vbody))
+    skip_counts = [
+        f"{row.get('key')} SKIP_CONFLUENCE={int((row.get('blocks') or {}).get('SKIP_CONFLUENCE') or 0)}"
+        for row in (rows or [])
+        if int((row.get("blocks") or {}).get("SKIP_CONFLUENCE") or 0)
+    ]
+    if skip_counts:
+        lines.append("Confluence-filtered candidates: " + ", ".join(skip_counts) + ".")
+    lines.append(
+        "Notes: variants replay independently, so skipped setups free flat-lock/cooldown/2-strike "
+        "capacity and B/C (and boosted D/E via the daily halt) counts need not equal the Variant A "
+        "slices exactly. D/E exceed the live qty lock (REQUIRED_ORDER_QTY=3; the live trader refuses "
+        "qty!=3) — offline what-ifs only, prices/slippage/commission scale with contracts. "
+        "In-sample diagnostic on the cached history; not live evidence and no live retune from it."
+    )
+    lines.append("Read-only: settings.json is never written by this report.")
+    return "\n".join(lines)
 
 
 def _filter_steps_to_symbols(steps: list[Step], symbols) -> list[Step]:
@@ -7321,6 +7755,19 @@ def main(argv: list[str] | None = None) -> int:
         ),
     )
     parser.add_argument(
+        "--test-confluence",
+        action="store_true",
+        help=(
+            "Read-only MNQ cross-index confluence test under the CURRENT settings.json "
+            "values (in-memory copy pinned to ACTIVE_SYMBOLS=[MNQ], mode both; MES/M2K "
+            "alignment on the signal bar is confirmation only, MR legs only): "
+            "A baseline flat 3, B strict 3-index flat 3, C strict 2-of-3 flat 3, "
+            "D boost to 4 (2/1/1) on 3-index, E boost to 6 (2/2/2) on 3-index; "
+            "Variant A 1/2/3-index breakdown plus IS/OOS/Full Net, PF, trades, "
+            "Max DD, worst day. In-memory settings copy only; settings.json untouched"
+        ),
+    )
+    parser.add_argument(
         "--bars-cache",
         default=None,
         help="Override the backtest bar cache path (default: backtest_bars_cache.json in the repo root)",
@@ -7406,6 +7853,8 @@ def main(argv: list[str] | None = None) -> int:
         if args.symbol_walkforward:
             return 1
         if args.sweep_symbol_params:
+            return 1
+        if args.test_confluence:
             return 1
         if args.sweep_core:
             print(format_sweep_core([], meta, total_combos=len(SWEEP_BRACKETS) * len(SWEEP_RSI_DELTAS) * len(SWEEP_MIN_STRETCHES), eligible_combos=0))
@@ -7601,6 +8050,40 @@ def main(argv: list[str] | None = None) -> int:
             }
         print()
         print(format_symbol_param_sweep(sweep_results, meta, sweep_info))
+        return 0
+
+    if args.test_confluence:
+        import hashlib
+
+        settings_path = ROOT / "settings.json"
+
+        def _settings_hash() -> str:
+            try:
+                return hashlib.sha256(settings_path.read_bytes()).hexdigest()
+            except OSError:
+                return ""
+
+        hash_before = _settings_hash()
+        conf_rows, conf_info = run_test_confluence(
+            frames,
+            settings,
+            commission=args.commission,
+            slippage_ticks=args.slippage_ticks,
+        )
+        meta["settings_sha256_before"] = hash_before
+        meta["settings_sha256_after"] = _settings_hash()
+        cache_meta = _load_cache_meta(
+            Path(args.bars_cache) if args.bars_cache else BACKTEST_BARS_CACHE_PATH
+        )
+        if cache_meta.get("spliced_contracts"):
+            meta["spliced_contracts"] = cache_meta["spliced_contracts"]
+        elif cache_meta.get("contracts"):
+            meta["spliced_contracts"] = {
+                root: [{"local_symbol": label}]
+                for root, label in (cache_meta.get("contracts") or {}).items()
+            }
+        print()
+        print(format_test_confluence(conf_rows, conf_info, meta))
         return 0
 
     if args.sweep_portfolio:

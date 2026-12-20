@@ -33,6 +33,7 @@
   ],
   "ENABLE_EMA_SLOPE_FILTER": false,
   "ENABLE_DYNAMIC_TP2": false,
+  "MR_REQUIRE_3INDEX_CONFLUENCE": true,
   "SYMBOL_OVERRIDES": {},
   "ACTIVE_SYMBOLS": [
     "MNQ"
@@ -97,6 +98,7 @@
   "enable_ema_slope_filter": false,
   "enable_dynamic_tp2": false,
   "dynamic_tp2": false,
+  "mr_require_3index_confluence": true,
   "symbol_overrides": {},
   "active_symbols": [
     "MNQ"

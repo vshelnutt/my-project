@@ -20,6 +20,15 @@ DONCHIAN_ADX_MIN = 30.0
 DONCHIAN_ATR_MIN_PCT = float(ATR15_PCT_MIN)  # 0.15%
 DONCHIAN_BARS = 20
 
+# 3-index MR confluence (Variant B, backtest --test-confluence): an
+# index aligns when its 1m/3m/5m RSI are all beyond the live
+# oversold/overbought thresholds in the trade direction and its 1m
+# close is within the live 9-EMA extension tolerance (0.15%,
+# master_entry.EXTENSION_MAX_PCT) on the mean-reversion side; the EMA
+# leg fails open when EMA9/close are unavailable, like the live guard.
+MR_CONFLUENCE_ROOTS = ("MES", "MNQ", "M2K")
+MR_CONFLUENCE_EMA9_TOLERANCE_PCT = 0.15
+
 STRATEGY_MODES = ("mr_only", "trend_only", "both")
 
 
@@ -213,13 +222,78 @@ def _rsi_value(rsi, minutes):
     return _finite(rsi.get(str(minutes)))
 
 
-def build_ttf_checklist(rsi=None, entry=None, oversold=30.0, overbought=70.0) -> dict:
+def mr_index_aligned(rsi_by_tf, close_1m, ema9_1m, direction, oversold=30.0, overbought=70.0) -> bool:
+    """One index MR-aligned (TTF RSI extremity + 1m EMA9 leg)."""
+    if direction not in ("LONG", "SHORT"):
+        return False
+    try:
+        lo = float(oversold)
+        hi = float(overbought)
+    except (TypeError, ValueError):
+        lo, hi = 30.0, 70.0
+    values = [_rsi_value(rsi_by_tf, minutes) for minutes in (1, 3, 5)]
+    if any(value is None for value in values):
+        return False
+    if direction == "LONG":
+        if not all(value <= lo + 1e-9 for value in values):
+            return False
+    elif not all(value >= hi - 1e-9 for value in values):
+        return False
+    close = _finite(close_1m)
+    ema = _finite(ema9_1m)
+    if close is not None and ema is not None and ema > 0 and close > 0:
+        if direction == "LONG":
+            if (close / ema - 1.0) * 100.0 > MR_CONFLUENCE_EMA9_TOLERANCE_PCT + 1e-9:
+                return False
+        elif (1.0 - close / ema) * 100.0 > MR_CONFLUENCE_EMA9_TOLERANCE_PCT + 1e-9:
+            return False
+    return True
+
+
+def build_mr_alignment(index_values, direction, oversold=30.0, overbought=70.0) -> dict:
+    """MES/MNQ/M2K alignment payload for one MR direction.
+
+    ``index_values`` maps a CME root to ``(rsi_by_tf, close_1m,
+    ema9_1m)``; missing roots count as not aligned.
+    """
+    indexes = {}
+    for root in MR_CONFLUENCE_ROOTS:
+        aligned = False
+        values = (index_values or {}).get(root)
+        if values is not None:
+            try:
+                rsi_map, close_1m, ema9_1m = values
+            except (TypeError, ValueError):
+                rsi_map = close_1m = ema9_1m = None
+            aligned = mr_index_aligned(rsi_map, close_1m, ema9_1m, direction, oversold, overbought)
+        indexes[root] = bool(aligned)
+    count = sum(1 for aligned in indexes.values() if aligned)
+    return {
+        "direction": direction,
+        "count": count,
+        "required": 3,
+        "aligned": count >= 3,
+        "indexes": indexes,
+    }
+
+
+def build_ttf_checklist(
+    rsi=None,
+    entry=None,
+    oversold=30.0,
+    overbought=70.0,
+    mr_alignment=None,
+    require_3index_confluence=False,
+) -> dict:
     """TTF mean-reversion checklist mirroring the dashboard's rows.
 
     Score mirrors ``master_entry.score_of`` (divergence + MACD +
     2x trendline bounce, max 4) when the entry view carries no score;
     the triple-TF row and the extension row are display items exactly
-    as the panel has always rendered them.
+    as the panel has always rendered them. When
+    ``require_3index_confluence`` is set (Variant B gate on), a
+    display-only 3-index item is appended from ``mr_alignment`` (see
+    :func:`build_mr_alignment`); it never changes the score.
     """
     safe = entry if isinstance(entry, dict) else {}
     try:
@@ -285,6 +359,30 @@ def build_ttf_checklist(rsi=None, entry=None, oversold=30.0, overbought=70.0) ->
             "value": not bool(safe.get("extension_blocked")),
         },
     ]
+    alignment = mr_alignment if isinstance(mr_alignment, dict) else None
+    if require_3index_confluence:
+        indexes = alignment.get("indexes") if alignment else None
+        if isinstance(indexes, dict) and indexes:
+            detail = (
+                " · ".join(
+                    f"{root} {'✓' if indexes.get(root) else '✕'}"
+                    for root in MR_CONFLUENCE_ROOTS
+                )
+                + f" · {alignment.get('count', 0)}/3"
+            )
+            confluence_passed = bool(alignment.get("aligned"))
+        else:
+            detail = "—"
+            confluence_passed = False
+        items.append(
+            {
+                "key": "three_index_confluence",
+                "label": "3-Index Confluence (MES / MNQ / M2K)",
+                "detail": detail,
+                "passed": confluence_passed,
+                "value": alignment,
+            }
+        )
     for item in items:
         item["done"] = item["passed"]
     return {
@@ -294,6 +392,8 @@ def build_ttf_checklist(rsi=None, entry=None, oversold=30.0, overbought=70.0) ->
         "max_score": 4,
         "items": items,
         "trade_ready": bool(safe.get("trade_ready")) or score >= 2,
+        "mr_alignment": alignment,
+        "require_3index_confluence": bool(require_3index_confluence),
     }
 
 

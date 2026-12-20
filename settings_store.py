@@ -33,6 +33,7 @@ from config import (
     MAX_DAILY_LOSS_USD,
     MAX_SHARES_PER_TRADE,
     MIN_ATR15_PCT,
+    MR_REQUIRE_3INDEX_CONFLUENCE,
     OPEN_BLACKOUT_END_CT,
     OPEN_BLACKOUT_START_CT,
     RSI_OVERBOUGHT,
@@ -85,6 +86,7 @@ DEFAULTS = {
     "SESSION_WINDOWS": [list(pair) for pair in SESSION_WINDOWS],
     "ENABLE_EMA_SLOPE_FILTER": bool(ENABLE_EMA_SLOPE_FILTER),
     "ENABLE_DYNAMIC_TP2": bool(ENABLE_DYNAMIC_TP2),
+    "MR_REQUIRE_3INDEX_CONFLUENCE": bool(MR_REQUIRE_3INDEX_CONFLUENCE),
     "SYMBOL_OVERRIDES": {root: dict(row) for root, row in (SYMBOL_OVERRIDES or {}).items()},
     "ACTIVE_SYMBOLS": list(ACTIVE_SYMBOLS),
     "DISCORD_WEBHOOK_URL": "",
@@ -119,6 +121,7 @@ _ALIASES = {
     "SESSION_WINDOWS": ("session_windows", "entry_session_windows"),
     "ENABLE_EMA_SLOPE_FILTER": ("enable_ema_slope_filter",),
     "ENABLE_DYNAMIC_TP2": ("enable_dynamic_tp2", "dynamic_tp2"),
+    "MR_REQUIRE_3INDEX_CONFLUENCE": ("mr_require_3index_confluence",),
     "SYMBOL_OVERRIDES": ("symbol_overrides",),
     "ACTIVE_SYMBOLS": ("active_symbols",),
     "DISCORD_WEBHOOK_URL": ("discord_webhook_url", "discord_webhook"),
@@ -674,6 +677,13 @@ def interpret_settings(raw: dict | None, *, strict: bool) -> dict:
         DEFAULTS["ENABLE_DYNAMIC_TP2"],
         strict,
     )
+    mr_require_3index = _bool_pick(
+        source,
+        "MR_REQUIRE_3INDEX_CONFLUENCE",
+        _ALIASES["MR_REQUIRE_3INDEX_CONFLUENCE"],
+        DEFAULTS["MR_REQUIRE_3INDEX_CONFLUENCE"],
+        strict,
+    )
 
     # Per-symbol overrides + active gate: absent keys default to
     # no-overrides / all-enabled in both modes (rollout-safe for older
@@ -717,6 +727,7 @@ def interpret_settings(raw: dict | None, *, strict: bool) -> dict:
         "SESSION_WINDOWS": session_windows,
         "ENABLE_EMA_SLOPE_FILTER": bool(enable_ema_slope),
         "ENABLE_DYNAMIC_TP2": bool(enable_dynamic_tp2),
+        "MR_REQUIRE_3INDEX_CONFLUENCE": bool(mr_require_3index),
         "SYMBOL_OVERRIDES": symbol_overrides,
         "ACTIVE_SYMBOLS": active_symbols,
         "DISCORD_WEBHOOK_URL": webhook,
@@ -775,6 +786,7 @@ _CANONICAL_KEYS = {
     "SESSION_WINDOWS",
     "ENABLE_EMA_SLOPE_FILTER",
     "ENABLE_DYNAMIC_TP2",
+    "MR_REQUIRE_3INDEX_CONFLUENCE",
     "SYMBOL_OVERRIDES",
     "ACTIVE_SYMBOLS",
     "DISCORD_WEBHOOK_URL",

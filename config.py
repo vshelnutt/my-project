@@ -159,6 +159,13 @@ MIN_ATR15_PCT = 0.0
 SESSION_WINDOWS = []
 ENABLE_EMA_SLOPE_FILTER = True
 ENABLE_DYNAMIC_TP2 = True
+# 3-index MR confluence gate (backtest --test-confluence Variant B):
+# when True, an MR (TTF) entry requires MES+MNQ+M2K all aligned on
+# the signal bar; otherwise the setup logs SKIP_3INDEX_CONFLUENCE in
+# the scanner and never reaches the trader. Donchian trend entries
+# are untouched. Code fallback False; settings.json opts in (true)
+# for the Monday paper forward test.
+MR_REQUIRE_3INDEX_CONFLUENCE = False
 # Strategy mode switch (settings.json overrides; dashboard toggles live):
 # "mr_only" = TTF mean reversion only, "trend_only" = T3 Donchian only,
 # "both" = shared-capacity MR + T3 portfolio (see strategies/ + trader

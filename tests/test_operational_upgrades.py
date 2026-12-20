@@ -19,12 +19,22 @@ import pandas as pd
 
 import nightly_review
 from backtest import (
+    CONFLUENCE_BOOST4_SPLITS,
+    CONFLUENCE_BOOST6_SPLITS,
+    CONFLUENCE_VARIANTS,
     WALKFORWARD_VARIANTS,
     Bar,
+    GuardMode,
     Step,
+    _Position,
     _filter_steps_to_symbols,
+    anchor_bracket,
+    confluence_alignment,
+    confluence_breakdown,
     format_symbol_breakdown,
     format_symbol_walkforward,
+    format_test_confluence,
+    simulate_portfolio,
     symbol_breakdown,
     walkforward_period_stats,
 )
@@ -666,6 +676,249 @@ class SymbolWalkforwardTests(unittest.TestCase):
         self.assertIn("--symbol-breakdown", output)
         # Escaped %% in the source renders back as a single %.
         self.assertIn("15%", output)
+
+
+def _conf_row(symbol, rsi_value, close=10000.0, ema9_value=10010.0):
+    return {
+        "symbol": symbol,
+        "rsi": {1: rsi_value, 3: rsi_value, 5: rsi_value},
+        "ema9": {1: ema9_value},
+        "close": {1: close},
+        "avg_range": {1: 5.0},
+    }
+
+
+def _conf_step(moment, bars, alerts, rows):
+    return Step(
+        time=moment,
+        bars=bars,
+        alerts=alerts,
+        rows=rows,
+        trend5={},
+        ema50={"QQQ": 10000.0},
+    )
+
+
+class ConfluenceAlignmentTests(unittest.TestCase):
+    def _step(self, rows):
+        return Step(time=at(10, 0), bars={}, alerts=[], rows=rows, trend5={}, ema50={})
+
+    def test_counts_aligned_indexes_long_and_short(self):
+        settings = {"RSI_OVERSOLD": 30.0, "RSI_OVERBOUGHT": 70.0}
+        rows = [_conf_row("SPY", 20.0), _conf_row("QQQ", 25.0), _conf_row("IWM", 50.0)]
+        self.assertEqual(confluence_alignment(self._step(rows), "LONG", settings), 2)
+        short_rows = [
+            _conf_row("SPY", 80.0, close=10010.0, ema9_value=10000.0),
+            _conf_row("QQQ", 75.0, close=10010.0, ema9_value=10000.0),
+            _conf_row("IWM", 80.0, close=10010.0, ema9_value=10000.0),
+        ]
+        self.assertEqual(confluence_alignment(self._step(short_rows), "SHORT", settings), 3)
+
+    def test_ema9_leg_and_missing_inputs(self):
+        settings = {"RSI_OVERSOLD": 30.0, "RSI_OVERBOUGHT": 70.0}
+        # SPY close 0.20% above EMA9 breaks the LONG EMA leg.
+        rows = [
+            _conf_row("SPY", 20.0, close=10020.0, ema9_value=10000.0),
+            _conf_row("QQQ", 20.0),
+            _conf_row("IWM", 20.0),
+        ]
+        self.assertEqual(confluence_alignment(self._step(rows), "LONG", settings), 2)
+        # Missing RSI never aligns; missing EMA9 fails open.
+        rows = [
+            {"symbol": "SPY", "rsi": {1: None, 3: 20.0, 5: 20.0}},
+            _conf_row("QQQ", 20.0),
+            {"symbol": "IWM", "rsi": {1: 20.0, 3: 20.0, 5: 20.0}, "ema9": {1: None}, "close": {1: None}},
+        ]
+        self.assertEqual(confluence_alignment(self._step(rows), "LONG", settings), 2)
+        # No rows at all floors at the MNQ signal itself.
+        self.assertEqual(confluence_alignment(self._step([]), "LONG", settings), 1)
+
+    def test_breakdown_buckets_sum_and_split_at_boundary(self):
+        trades = [
+            {**_closed("QQQ", "mr", 10.0, day="2026-07-02"), "confluence_indexes": 1},
+            {**_closed("QQQ", "mr", 20.0, day="2026-07-03"), "confluence_indexes": 3},
+            {**_closed("QQQ", "mr", -5.0, day="2026-12-18"), "confluence_indexes": 3},
+            {**_closed("QQQ", "mr", 7.0, day="2026-07-03"), "confluence_indexes": 2},
+        ]
+        breakdown = confluence_breakdown(trades)
+        self.assertEqual(sum(b["trades"] for b in breakdown.values()), 4)
+        self.assertEqual(breakdown[1]["is_trades"], 1)
+        self.assertEqual(breakdown[3]["oos_trades"], 2)
+        self.assertEqual(breakdown[3]["net_pnl"], 15.0)
+        self.assertEqual(breakdown[2]["trades"], 1)
+
+
+class ConfluenceVariantReplayTests(unittest.TestCase):
+    def _settings(self):
+        from settings_store import coerce_settings
+
+        active = coerce_settings({})
+        active.update({"MAX_DAILY_LOSS": 999999.0, "MAX_CONCURRENT_POSITIONS": 2})
+        return coerce_settings(active)
+
+    def _steps(self):
+        alert = {
+            "symbol": "QQQ",
+            "direction": "LONG",
+            "type": "QQQ TTF OVERSOLD",
+            "reference_price": 10000.0,
+            "score": 3,
+            "ema9_1m": 10010.0,
+            "avg_range_1m": 5.0,
+        }
+        flat = Bar(open=10000.0, high=10001.0, low=9999.0, close=10000.0)
+        rows1 = [_conf_row("SPY", 50.0), _conf_row("QQQ", 20.0), _conf_row("IWM", 50.0)]
+        rows3 = [_conf_row("SPY", 20.0), _conf_row("QQQ", 20.0), _conf_row("IWM", 20.0)]
+        return [
+            _conf_step(at(10, 0), {"QQQ": flat}, [alert], rows1),
+            _conf_step(at(10, 1), {"QQQ": flat}, [], []),
+            _conf_step(
+                at(10, 2),
+                {"QQQ": Bar(open=9995.0, high=9996.0, low=9960.0, close=9970.0)},
+                [],
+                [],
+            ),
+            _conf_step(at(10, 30), {"QQQ": flat}, [alert], rows3),
+            _conf_step(at(10, 31), {"QQQ": flat}, [], []),
+            _conf_step(
+                at(10, 32),
+                {"QQQ": Bar(open=10010.0, high=10040.0, low=9995.0, close=10035.0)},
+                [],
+                [],
+            ),
+            _conf_step(
+                at(15, 15),
+                {"QQQ": Bar(open=10035.0, high=10036.0, low=10034.0, close=10035.0)},
+                [],
+                [],
+            ),
+        ]
+
+    def _run(self, steps, **kwargs):
+        guards = GuardMode(
+            "test", blackout=False, strike_lockout=False, ema_slope=False, max_same_side=1
+        )
+        result, _shield = simulate_portfolio(
+            steps,
+            [],
+            self._settings(),
+            guards,
+            stop_pct=0.30,
+            target_pct=0.30,
+            trail_pct=0.0,
+            dynamic_tp2=False,
+            adx_max=None,
+            atr15_min_pct=None,
+            mr_entry_windows=None,
+            confluence_tag=True,
+            **kwargs,
+        )
+        return result
+
+    def test_variants_filter_and_boost(self):
+        steps = self._steps()
+        base = self._run(steps)
+        self.assertEqual([t["confluence_indexes"] for t in base.trades], [1, 3])
+        self.assertEqual([t["quantity"] for t in base.trades], [3, 3])
+        self.assertLess(base.trades[0]["pnl"], 0.0)
+        self.assertGreater(base.trades[1]["pnl"], 0.0)
+
+        strict3 = self._run(steps, confluence_min_indexes=3)
+        self.assertEqual(len(strict3.trades), 1)
+        self.assertEqual(strict3.trades[0]["confluence_indexes"], 3)
+        self.assertGreaterEqual(strict3.blocks.get("SKIP_CONFLUENCE", 0), 1)
+
+        strict2 = self._run(steps, confluence_min_indexes=2)
+        self.assertEqual(len(strict2.trades), 1)
+        self.assertEqual(strict2.trades[0]["confluence_indexes"], 3)
+
+        boost4 = self._run(steps, confluence_boost_splits=CONFLUENCE_BOOST4_SPLITS)
+        self.assertEqual([t["quantity"] for t in boost4.trades], [3, 4])
+        legs4 = {leg["type"]: leg["qty"] for leg in boost4.trades[1]["legs"]}
+        self.assertEqual(legs4, {"TP1": 2, "TP2": 1, "FLATTEN": 1})
+        self.assertGreater(boost4.trades[1]["pnl"], base.trades[1]["pnl"])
+
+        boost6 = self._run(steps, confluence_boost_splits=CONFLUENCE_BOOST6_SPLITS)
+        self.assertEqual([t["quantity"] for t in boost6.trades], [3, 6])
+        legs6 = {leg["type"]: leg["qty"] for leg in boost6.trades[1]["legs"]}
+        self.assertEqual(legs6, {"TP1": 2, "TP2": 2, "FLATTEN": 2})
+        self.assertGreater(boost6.trades[1]["pnl"], boost4.trades[1]["pnl"])
+
+    def test_anchor_bracket_splits_and_position_open_qty(self):
+        default = anchor_bracket("QQQ", "BUY", 10000.0, 10000.0, None, 0.30, 0.30, dynamic_tp2=False)
+        self.assertEqual((default["tp1_qty"], default["tp2_qty"], default["runner_qty"]), (1, 1, 1))
+        boosted = anchor_bracket(
+            "QQQ", "BUY", 10000.0, 10000.0, None, 0.30, 0.30,
+            dynamic_tp2=False, splits=(2, 2, 2),
+        )
+        self.assertEqual((boosted["tp1_qty"], boosted["tp2_qty"], boosted["runner_qty"]), (2, 2, 2))
+        self.assertIsNone(
+            anchor_bracket(
+                "QQQ", "BUY", 10000.0, 10000.0, None, 0.30, 0.30,
+                dynamic_tp2=False, splits=(0, 0, 0),
+            )
+        )
+        pos = _Position(
+            symbol="QQQ", side="BUY", direction="LONG", entry_price=10000.0,
+            entry_time=at(10, 0), qty=4, tp1=10015.0, tp2=10030.0, stop=9970.0,
+            initial_stop=9970.0, tick=0.25, tp1_qty=2, tp2_qty=1, runner_qty=1,
+            stop_pct=0.30, trail_pct=0.0,
+        )
+        self.assertEqual(pos.open_qty(), 4)
+        pos.tp1_done = True
+        self.assertEqual(pos.open_qty(), 2)
+        pos.tp2_done = True
+        self.assertEqual(pos.open_qty(), 1)
+
+    def test_variant_specs_and_format(self):
+        keys = [key for key, _label, _min, _boost in CONFLUENCE_VARIANTS]
+        self.assertEqual(keys, ["A", "B", "C", "D", "E"])
+        by_key = {key: (label, mn, boost) for key, label, mn, boost in CONFLUENCE_VARIANTS}
+        self.assertEqual(by_key["B"][1], 3)
+        self.assertEqual(by_key["C"][1], 2)
+        self.assertEqual(by_key["D"][2], (2, 1, 1))
+        self.assertEqual(by_key["E"][2], (2, 2, 2))
+        trades = [{**_closed("QQQ", "mr", 10.0), "confluence_indexes": 3}]
+        rows = [
+            {
+                "key": "A",
+                "label": "A Baseline flat 3 (1/1/1)",
+                "periods": {
+                    "is": {"trades": 0, "net_pnl": 0.0, "profit_factor": 0.0, "max_drawdown": 0.0, "worst_day": 0.0},
+                    "oos": {"trades": 1, "net_pnl": 10.0, "profit_factor": float("inf"), "max_drawdown": 0.0, "worst_day": 10.0},
+                    "full": {"trades": 1, "net_pnl": 10.0, "profit_factor": float("inf"), "max_drawdown": 0.0, "worst_day": 10.0},
+                },
+                "full_max_drawdown": 0.0,
+                "full_worst_day_loss": 10.0,
+                "blocks": {},
+            }
+        ]
+        from datetime import date
+
+        info = {
+            "is_sessions": [date(2026, 7, 2)],
+            "oos_sessions": [date(2026, 7, 3)],
+            "boundary": date(2026, 7, 3),
+            "breakdown": confluence_breakdown(trades),
+        }
+        text = format_test_confluence(rows, info, {})
+        self.assertIn("3-index", text)
+        self.assertIn("IS", text)
+        self.assertIn("OOS", text)
+        self.assertIn("Full", text)
+        self.assertIn("settings.json is never written", text)
+
+    def test_help_lists_test_confluence(self):
+        import io
+        from contextlib import redirect_stdout
+
+        from backtest import main as backtest_main
+
+        buffer = io.StringIO()
+        with redirect_stdout(buffer), self.assertRaises(SystemExit) as caught:
+            backtest_main(["--help"])
+        self.assertEqual(caught.exception.code, 0)
+        self.assertIn("--test-confluence", buffer.getvalue())
 
 
 class SymbolOverrideSettingsTests(unittest.TestCase):

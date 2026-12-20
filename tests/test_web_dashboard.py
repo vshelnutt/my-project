@@ -16,7 +16,7 @@ from unittest import mock
 import pandas as pd
 
 import web_dashboard
-from checklist import build_donchian_checklist, select_primary_checklist
+from checklist import build_donchian_checklist, build_ttf_checklist, select_primary_checklist
 from main import _plain_rows
 from settings_store import SETTINGS_PATH, coerce_settings
 from signals import _donchian_channel_value
@@ -238,6 +238,95 @@ class DonchianBuilderTests(unittest.TestCase):
         self.assertEqual(select_primary_checklist("both", None, 35.0), "donchian")
         self.assertEqual(select_primary_checklist("both", None, 10.0), "ttf")
         self.assertEqual(select_primary_checklist("both", None), "dual")
+
+
+class ThreeIndexConfluenceDisplayTests(unittest.TestCase):
+    def test_builder_appends_item_only_when_required(self):
+        alignment = {
+            "direction": "LONG",
+            "count": 2,
+            "required": 3,
+            "aligned": False,
+            "indexes": {"MES": True, "MNQ": True, "M2K": False},
+        }
+        plain = build_ttf_checklist({"1": 25.0, "3": 26.0, "5": 27.0}, {}, mr_alignment=alignment)
+        self.assertNotIn("three_index_confluence", [i["key"] for i in plain["items"]])
+        required = build_ttf_checklist(
+            {"1": 25.0, "3": 26.0, "5": 27.0},
+            {},
+            mr_alignment=alignment,
+            require_3index_confluence=True,
+        )
+        item = [i for i in required["items"] if i["key"] == "three_index_confluence"][0]
+        self.assertFalse(item["passed"])
+        self.assertIn("MES ✓", item["detail"])
+        self.assertIn("MNQ ✓", item["detail"])
+        self.assertIn("M2K ✕", item["detail"])
+        self.assertIn("2/3", item["detail"])
+        self.assertEqual(required["score"], plain["score"])  # display item, score unchanged
+
+    def _api_with_flag(self, rows):
+        settings = _settings("both")
+        settings["MR_REQUIRE_3INDEX_CONFLUENCE"] = True
+        settings["mr_require_3index_confluence"] = True
+        synthetic = {
+            "timestamp": "2026-12-22 10:15:00 ET",
+            "symbols": rows,
+            "paper": {"positions": [], "fills": [], "daily_pnl": 0.0, "daily_pnl_date": "2026-12-22"},
+            "recent_alerts": [],
+            "active_alerts": [],
+        }
+        with (
+            mock.patch.object(web_dashboard, "read_state", return_value=synthetic),
+            mock.patch.object(web_dashboard, "load_settings", return_value=settings),
+        ):
+            return web_dashboard.api_state()
+
+    def test_api_state_shows_live_alignment_when_enabled(self):
+        def long_row():
+            row = _row(18.0, 0.30, "DOWN")
+            row["rsi"] = {"1": 25.0, "3": 26.0, "5": 27.0}
+            return row
+
+        neutral = long_row()
+        neutral["rsi"] = {"1": 50.0, "3": 50.0, "5": 50.0}
+        state = self._api_with_flag({"SPY": long_row(), "QQQ": long_row(), "IWM": neutral})
+        ttf = state["symbols"]["QQQ"]["ttf_checklist"]
+        item = [i for i in ttf["items"] if i["key"] == "three_index_confluence"][0]
+        self.assertFalse(item["passed"])
+        self.assertIn("2/3", item["detail"])
+        self.assertIn("M2K ✕", item["detail"])
+        # Flag off (default _api settings): no confluence item.
+        state_off = _api("both", {"QQQ": long_row()})
+        keys = [i["key"] for i in state_off["symbols"]["QQQ"]["ttf_checklist"]["items"]]
+        self.assertNotIn("three_index_confluence", keys)
+
+    def test_plain_rows_carry_alignment_and_item(self):
+        alignment = {
+            "direction": "LONG",
+            "count": 2,
+            "required": 3,
+            "aligned": False,
+            "indexes": {"MES": True, "MNQ": True, "M2K": False},
+        }
+        row = {
+            "symbol": "QQQ",
+            "rsi": {1: 25.0, 3: 26.0, 5: 27.0},
+            "close": {1: 10000.0, 3: 10000.0, 5: 10000.0},
+            "bar": {1: None, 3: None, 5: None},
+            "ema9": {1: 10010.0, 3: None, 5: None},
+            "mr_alignment": alignment,
+            "signal": "TTF OVERSOLD",
+        }
+        plain = _plain_rows([row], require_3index_confluence=True)
+        self.assertEqual(plain[0]["mr_alignment"]["count"], 2)
+        keys = [i["key"] for i in plain[0]["ttf_checklist"]["items"]]
+        self.assertIn("three_index_confluence", keys)
+        plain_off = _plain_rows([row])
+        self.assertNotIn(
+            "three_index_confluence",
+            [i["key"] for i in plain_off[0]["ttf_checklist"]["items"]],
+        )
 
 
 class RuntimeStateExposureTests(unittest.TestCase):

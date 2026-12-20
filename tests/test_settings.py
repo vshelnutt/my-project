@@ -98,6 +98,8 @@ class SettingsTests(unittest.TestCase):
                 "ENABLE_DYNAMIC_TP2",
                 "enable_dynamic_tp2",
                 "dynamic_tp2",
+                "MR_REQUIRE_3INDEX_CONFLUENCE",
+                "mr_require_3index_confluence",
                 "SYMBOL_OVERRIDES",
                 "symbol_overrides",
                 "ACTIVE_SYMBOLS",
@@ -140,6 +142,7 @@ class SettingsTests(unittest.TestCase):
         self.assertEqual(loaded["SESSION_WINDOWS"], [])
         self.assertTrue(loaded["ENABLE_EMA_SLOPE_FILTER"])
         self.assertTrue(loaded["ENABLE_DYNAMIC_TP2"])
+        self.assertFalse(loaded["MR_REQUIRE_3INDEX_CONFLUENCE"])  # config fallback off
         self.assertEqual(loaded["SYMBOL_OVERRIDES"], {})
         self.assertEqual(loaded["ACTIVE_SYMBOLS"], [])  # empty = all enabled
         self.assertEqual(loaded["EMA_SLOPE_ATR_MULTIPLIER"], 0.2)
@@ -190,6 +193,27 @@ class SettingsTests(unittest.TestCase):
             validate_settings({**base, "SESSION_WINDOWS": [["11:30", "08:50"]]})
         with self.assertRaises(ValueError):
             validate_settings({**base, "SESSION_WINDOWS": "not-a-window"})
+
+    def test_3index_confluence_flag_aliases_and_strict(self):
+        self.assertFalse(coerce_settings({})["MR_REQUIRE_3INDEX_CONFLUENCE"])
+        on = coerce_settings({"MR_REQUIRE_3INDEX_CONFLUENCE": True})
+        self.assertTrue(on["MR_REQUIRE_3INDEX_CONFLUENCE"])
+        self.assertTrue(on["mr_require_3index_confluence"])
+        alias_only = coerce_settings({"mr_require_3index_confluence": True})
+        self.assertTrue(alias_only["MR_REQUIRE_3INDEX_CONFLUENCE"])
+        self.assertFalse(
+            coerce_settings({"mr_require_3index_confluence": False})[
+                "MR_REQUIRE_3INDEX_CONFLUENCE"
+            ]
+        )
+        base = coerce_settings({})
+        cleaned = validate_settings({**base, "MR_REQUIRE_3INDEX_CONFLUENCE": True})
+        self.assertTrue(cleaned["MR_REQUIRE_3INDEX_CONFLUENCE"])
+        with self.assertRaises(ValueError):
+            validate_settings({**base, "MR_REQUIRE_3INDEX_CONFLUENCE": "yes-please"})
+        saved = save_settings({"MR_REQUIRE_3INDEX_CONFLUENCE": True}, self.path)
+        self.assertTrue(saved["MR_REQUIRE_3INDEX_CONFLUENCE"])
+        self.assertTrue(load_settings(self.path)["MR_REQUIRE_3INDEX_CONFLUENCE"])
 
     def test_save_roundtrip_and_reject_crossed_thresholds(self):
         saved = save_settings(

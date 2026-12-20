@@ -19,7 +19,7 @@ from fastapi.responses import FileResponse, HTMLResponse
 from jinja2 import Environment, FileSystemLoader, select_autoescape
 
 import eod_chart
-from checklist import build_donchian_checklist, build_ttf_checklist, select_primary_checklist
+from checklist import build_donchian_checklist, build_mr_alignment, build_ttf_checklist, select_primary_checklist
 from config import FUTURE_MULTIPLIER, FUTURE_TICK, IB_PAPER_PORT, MAX_DAILY_LOSS_USD, SYMBOLS, TRADE_SYMBOLS
 from regime import display_regime
 from settings_store import ET, active_symbol_roots, empty_state, load_settings, normalize_strategy_mode, normalize_symbol_overrides, read_state, request_flatten, save_settings
@@ -327,6 +327,37 @@ def _visible_state(state: dict) -> dict:
         _oversold = _threshold("RSI_OVERSOLD", "rsi_oversold", default=30.0)
         _overbought = _threshold("RSI_OVERBOUGHT", "rsi_overbought", default=70.0)
         _strategy_mode = normalize_strategy_mode(_settings.get("STRATEGY_MODE"))
+        _require_3index = bool(
+            _settings.get(
+                "MR_REQUIRE_3INDEX_CONFLUENCE",
+                _settings.get("mr_require_3index_confluence", False),
+            )
+        )
+
+        def _row_rsi(row_, minutes):
+            mapping = row_.get("rsi") if isinstance(row_.get("rsi"), dict) else {}
+            raw = mapping.get(minutes, mapping.get(str(minutes)))
+            try:
+                return float(raw)
+            except (TypeError, ValueError):
+                return None
+
+        # Per-root (RSI map, 1m close, 1m EMA9) for the live 3-index
+        # alignment readout; plain rows use "price", older rows "close".
+        _index_values = {}
+        for _sym, _r in (state.get("symbols") or {}).items():
+            _rt = SYMBOLS.get(str(_sym))
+            if not _rt or not isinstance(_r, dict):
+                continue
+            _closes = _r.get("price") if isinstance(_r.get("price"), dict) else {}
+            if not _closes and isinstance(_r.get("close"), dict):
+                _closes = _r["close"]
+            _emas = _r.get("ema9") if isinstance(_r.get("ema9"), dict) else {}
+            _index_values[_rt] = (
+                _r.get("rsi") if isinstance(_r.get("rsi"), dict) else {},
+                _closes.get("1", _closes.get(1)),
+                _emas.get("1", _emas.get(1)),
+            )
         for _name, row in state["symbols"].items():
             if isinstance(row, dict):
                 _root = SYMBOLS.get(str(_name))
@@ -374,11 +405,28 @@ def _visible_state(state: dict) -> dict:
                 row["donchian_breakout_status"] = _donchian["breakout_status"]
                 row["donchian_breakout_direction"] = _donchian["breakout_direction"]
                 row["donchian_is_breakout"] = _donchian["is_breakout"]
+                _alignment = row.get("mr_alignment") if isinstance(row.get("mr_alignment"), dict) else None
+                if _alignment is None and _require_3index:
+                    _rsi_values = [_row_rsi(row, m) for m in (1, 3, 5)]
+                    _direction = None
+                    if all(v is not None for v in _rsi_values):
+                        if all(v <= _oversold for v in _rsi_values):
+                            _direction = "LONG"
+                        elif all(v >= _overbought for v in _rsi_values):
+                            _direction = "SHORT"
+                    if _direction is not None:
+                        _alignment = build_mr_alignment(
+                            _index_values, _direction, _oversold, _overbought
+                        )
+                if _alignment is not None:
+                    row["mr_alignment"] = _alignment
                 _ttf = build_ttf_checklist(
                     row.get("rsi"),
                     row.get("entry") if isinstance(row.get("entry"), dict) else None,
                     oversold=_oversold,
                     overbought=_overbought,
+                    mr_alignment=_alignment,
+                    require_3index_confluence=_require_3index,
                 )
                 row["ttf_checklist"] = _ttf
                 row["checklists"] = {"donchian": _donchian, "ttf": _ttf}

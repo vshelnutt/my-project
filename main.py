@@ -53,6 +53,17 @@ def banner(settings: dict):
     )
 
 
+def _mr_require_3index(settings) -> bool:
+    """Variant B gate flag (canonical key wins, lowercase alias accepted)."""
+    if not isinstance(settings, dict):
+        return False
+    raw = settings.get(
+        "MR_REQUIRE_3INDEX_CONFLUENCE",
+        settings.get("mr_require_3index_confluence", False),
+    )
+    return bool(raw)
+
+
 def _plain_entry_thresholds(settings: dict) -> tuple[float, float]:
     def _pick(*keys, default):
         for key in keys:
@@ -69,7 +80,13 @@ def _plain_entry_thresholds(settings: dict) -> tuple[float, float]:
     )
 
 
-def _plain_rows(rows: list[dict], trend_adx_min: float = 30.0, oversold: float = 30.0, overbought: float = 70.0) -> list[dict]:
+def _plain_rows(
+    rows: list[dict],
+    trend_adx_min: float = 30.0,
+    oversold: float = 30.0,
+    overbought: float = 70.0,
+    require_3index_confluence: bool = False,
+) -> list[dict]:
     plain = []
     for row in rows:
         channel = row.get("donchian_channel") if isinstance(row.get("donchian_channel"), dict) else {}
@@ -86,7 +103,14 @@ def _plain_rows(rows: list[dict], trend_adx_min: float = 30.0, oversold: float =
             close_5m=channel_close,
             adx_min=trend_adx_min,
         )
-        ttf_checklist = build_ttf_checklist(row.get("rsi"), row.get("entry"), oversold=oversold, overbought=overbought)
+        ttf_checklist = build_ttf_checklist(
+            row.get("rsi"),
+            row.get("entry"),
+            oversold=oversold,
+            overbought=overbought,
+            mr_alignment=row.get("mr_alignment") if isinstance(row.get("mr_alignment"), dict) else None,
+            require_3index_confluence=bool(require_3index_confluence),
+        )
         plain.append(
             {
                 "symbol": row["symbol"],
@@ -126,6 +150,7 @@ def _plain_rows(rows: list[dict], trend_adx_min: float = 30.0, oversold: float =
                 "donchian_is_breakout": donchian_checklist["is_breakout"],
                 "donchian_checklist": donchian_checklist,
                 "ttf_checklist": ttf_checklist,
+                "mr_alignment": row.get("mr_alignment") if isinstance(row.get("mr_alignment"), dict) else None,
                 "regime": display_regime(row.get("adx15"), row.get("atr15_pct"), trend_adx_min),
                 "avg_range": row.get("avg_range"),
                 "trigger_range": row.get("trigger_range"),
@@ -181,13 +206,19 @@ def _ttf_alerts(alerts: list[dict]) -> list[dict]:
     return [alert for alert in alerts if "DIVERGENCE" not in str(alert.get("type") or "")]
 
 
-def _trade_alerts(alerts: list[dict], entries: dict | None) -> list[dict]:
+def _trade_alerts(alerts: list[dict], entries: dict | None, settings: dict | None = None) -> list[dict]:
     """Enrich TTF alerts with the confluence score and keep only score >= 2.
 
     An order may fire only while the triple-timeframe RSI direction is
     active (the TTF alert itself) and the master-entry score is at least 2.
     Raw score 0 or 1 TTF signals are blocked here and again in the trader.
+    With ``MR_REQUIRE_3INDEX_CONFLUENCE`` on (Variant B), an MR alert
+    additionally needs all of MES/MNQ/M2K aligned on the signal bar
+    (``signals.mr_alignment_for`` stamp); fewer than 3 logs
+    ``SKIP_3INDEX_CONFLUENCE`` and never reaches the trader. Donchian
+    trend alerts never pass through here and stay untouched.
     """
+    require_3index = _mr_require_3index(settings)
     ready: list[dict] = []
     for alert in _ttf_alerts(alerts):
         view = (entries or {}).get(alert.get("symbol") or "")
@@ -204,6 +235,20 @@ def _trade_alerts(alerts: list[dict], entries: dict | None) -> list[dict]:
             continue
         enriched = dict(alert)
         enriched["score"] = int(score)
+        if require_3index:
+            alignment = alert.get("mr_alignment") if isinstance(alert.get("mr_alignment"), dict) else {}
+            try:
+                aligned_count = int(alignment.get("count") or 0)
+            except (TypeError, ValueError):
+                aligned_count = 0
+            if aligned_count < 3:
+                print(
+                    f"SKIP_3INDEX_CONFLUENCE {alert.get('symbol')} {alert.get('direction')} "
+                    f"aligned={aligned_count}/3 MR_REQUIRE_3INDEX_CONFLUENCE=true",
+                    flush=True,
+                )
+                continue
+            enriched["mr_alignment_count"] = aligned_count
         ready.append(enriched)
     return ready
 
@@ -295,7 +340,14 @@ def _publish(rows, alerts, fresh, paper, settings, stamp, flatten_lines, trendli
     except (TypeError, ValueError):
         _trend_adx_min = 30.0
     _oversold, _overbought = _plain_entry_thresholds(settings)
-    plain = _plain_rows(rows, trend_adx_min=_trend_adx_min, oversold=_oversold, overbought=_overbought)
+    _require_3index = _mr_require_3index(settings)
+    plain = _plain_rows(
+        rows,
+        trend_adx_min=_trend_adx_min,
+        oversold=_oversold,
+        overbought=_overbought,
+        require_3index_confluence=_require_3index,
+    )
     for row in plain:
         view = (trendlines or {}).get(row["symbol"])
         if view:
@@ -304,7 +356,12 @@ def _publish(rows, alerts, fresh, paper, settings, stamp, flatten_lines, trendli
         if entry:
             row["entry"] = entry
             row["ttf_checklist"] = build_ttf_checklist(
-                row.get("rsi"), entry, oversold=_oversold, overbought=_overbought
+                row.get("rsi"),
+                entry,
+                oversold=_oversold,
+                overbought=_overbought,
+                mr_alignment=row.get("mr_alignment") if isinstance(row.get("mr_alignment"), dict) else None,
+                require_3index_confluence=_require_3index,
             )
     payload = assemble_state(
         rows=plain,
@@ -382,7 +439,7 @@ def _cycle(book: MasterBook, trader: PaperTrader) -> int:
         if view["state"] != "IDLE":
             print(f"{symbol} {view['label']}", flush=True)
 
-    qualifying = _trade_alerts(alerts, entries)
+    qualifying = _trade_alerts(alerts, entries, settings)
     # Strategy-mode routing: trend legs (T3 Donchian) join the shared
     # basket pool when the mode allows; mr_only never generates them.
     strategy_mode = normalize_strategy_mode(settings.get("STRATEGY_MODE"))
