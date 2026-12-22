@@ -14,10 +14,11 @@ from __future__ import annotations
 
 import math
 
-from regime import ATR15_PCT_MIN
+from regime import ATR15_PCT_MAX, ATR15_PCT_MIN
 
 DONCHIAN_ADX_MIN = 30.0
 DONCHIAN_ATR_MIN_PCT = float(ATR15_PCT_MIN)  # 0.15%
+DONCHIAN_ATR_MAX_PCT = float(ATR15_PCT_MAX)  # 0.75% crash-stress ceiling
 DONCHIAN_BARS = 20
 
 # 3-index MR confluence (Variant B, backtest --test-confluence): an
@@ -95,6 +96,9 @@ def build_donchian_checklist(
     breakout_status=None,
     breakout_direction=None,
     is_breakout=None,
+    atr_max=DONCHIAN_ATR_MAX_PCT,
+    prev_close_5m=None,
+    fresh_cross=None,
     **aliases,
 ) -> dict:
     """T3 Donchian checklist (score /4) over one symbol's live readings.
@@ -126,6 +130,17 @@ def build_donchian_checklist(
         atr_floor = DONCHIAN_ATR_MIN_PCT
     if not math.isfinite(atr_floor):
         atr_floor = DONCHIAN_ATR_MIN_PCT
+    try:
+        atr_ceiling = float(atr_max)
+    except (TypeError, ValueError):
+        atr_ceiling = DONCHIAN_ATR_MAX_PCT
+    if not math.isfinite(atr_ceiling):
+        atr_ceiling = DONCHIAN_ATR_MAX_PCT
+    prev_close = _price(prev_close_5m if prev_close_5m is not None else _first(aliases, "prev_close_5m"))
+    if fresh_cross is None and prev_close is not None and close_5m is not None:
+        _c, _h, _l = _finite(close_5m), _finite(donchian_high), _finite(donchian_low)
+        if None not in (_c, _h, _l):
+            fresh_cross = bool((_c > _h and prev_close <= _h) or (_c < _l and prev_close >= _l))
 
     high = _price(donchian_high)
     low = _price(donchian_low)
@@ -138,20 +153,26 @@ def build_donchian_checklist(
     if breakout_direction in ("LONG", "SHORT") and (close is None or high is None or low is None):
         aligned = str(breakout_direction)
     channel_passed = bool(is_breakout) if is_breakout is not None else aligned is not None
+    # Detector fires only on a fresh cross (prev 5m close inside the
+    # channel); a stale beyond-channel close must not read as passed.
+    if fresh_cross is False:
+        channel_passed = False
 
     adx_label = (
         "Trend Strength: 15m ADX(14) >= 30.0"
         if adx_floor == DONCHIAN_ADX_MIN
         else f"Trend Strength: 15m ADX(14) >= {adx_floor:.1f}"
     )
-    atr_label = (
-        "Volatility Floor: 15m ATR% >= 0.15%"
-        if atr_floor == DONCHIAN_ATR_MIN_PCT
-        else f"Volatility Floor: 15m ATR% >= {atr_floor:.2f}%"
-    )
+    atr_label = f"Volatility Band: 15m ATR% {atr_floor:.2f}%-{atr_ceiling:.2f}%"
     if high is not None and low is not None:
         close_text = f"{close:.2f}" if close is not None else "—"
         channel_detail = f"High {high:.2f} · Low {low:.2f} · Close 5m {close_text} · {status}"
+        if raw is not None:
+            if fresh_cross:
+                channel_detail += " · fresh cross"
+            elif fresh_cross is False:
+                prev_text = f"{prev_close:.2f}" if prev_close is not None else "—"
+                channel_detail += f" · no fresh cross (prev 5m {prev_text})"
     else:
         channel_detail = f"High — · Low — · {status}"
 
@@ -167,7 +188,7 @@ def build_donchian_checklist(
             "key": "volatility_floor",
             "label": atr_label,
             "detail": f"ATR15% {atr:.2f}%" if atr is not None else "ATR15% —",
-            "passed": bool(atr is not None and atr >= atr_floor),
+            "passed": bool(atr is not None and atr_floor <= atr <= atr_ceiling),
             "value": atr,
         },
         {
@@ -188,6 +209,8 @@ def build_donchian_checklist(
                 "close_5m": close,
                 "breakout_status": status,
                 "breakout_direction": aligned,
+                "prev_close_5m": prev_close,
+                "fresh_cross": fresh_cross,
             },
         },
     ]
@@ -204,6 +227,9 @@ def build_donchian_checklist(
         "trend15": trend,
         "adx_min": adx_floor,
         "atr_min_pct": atr_floor,
+        "atr_max_pct": atr_ceiling,
+        "donchian_prev_close_5m": prev_close,
+        "fresh_cross": fresh_cross,
         "donchian_high_20": high,
         "donchian_low_20": low,
         "donchian_close_5m": close,

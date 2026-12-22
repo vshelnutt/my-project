@@ -102,6 +102,8 @@ def _plain_rows(
             donchian_low=channel_low,
             close_5m=channel_close,
             adx_min=trend_adx_min,
+            prev_close_5m=channel.get("prev_close_5m"),
+            fresh_cross=channel.get("fresh_cross") if "fresh_cross" in channel else None,
         )
         ttf_checklist = build_ttf_checklist(
             row.get("rsi"),

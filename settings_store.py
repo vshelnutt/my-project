@@ -872,6 +872,25 @@ def assemble_state(
             "avg_range": row.get("avg_range"),
             "trigger_range": row.get("trigger_range"),
             "trigger_move": row.get("trigger_move"),
+            # Regime/Donchian display fields (2026-12-22 audit): plain
+            # rows carry these, but this whitelist dropped them, so
+            # runtime_state.json/dashboard showed null ADX/ATR/trend,
+            # 0/4 INSUFFICIENT DATA and DEAD TAPE while true values
+            # existed. Trading gates never read state; display only.
+            "adx15": row.get("adx15"),
+            "atr15_pct": row.get("atr15_pct"),
+            "trend15": row.get("trend15"),
+            "regime": row.get("regime"),
+            "donchian_channel": row.get("donchian_channel"),
+            "donchian_high_20": row.get("donchian_high_20"),
+            "donchian_low_20": row.get("donchian_low_20"),
+            "donchian_close_5m": row.get("donchian_close_5m"),
+            "donchian_breakout_status": row.get("donchian_breakout_status"),
+            "donchian_breakout_direction": row.get("donchian_breakout_direction"),
+            "donchian_is_breakout": row.get("donchian_is_breakout"),
+            "donchian_checklist": row.get("donchian_checklist"),
+            "ttf_checklist": row.get("ttf_checklist"),
+            "mr_alignment": row.get("mr_alignment"),
         }
         if row.get("trendline"):
             symbols[row["symbol"]]["trendline"] = row["trendline"]

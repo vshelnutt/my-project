@@ -397,6 +397,8 @@ def _visible_state(state: dict) -> dict:
                     breakout_status=row.get("donchian_breakout_status") or _existing_don.get("breakout_status"),
                     breakout_direction=row.get("donchian_breakout_direction") or _existing_don.get("breakout_direction"),
                     is_breakout=row.get("donchian_is_breakout", _existing_don.get("is_breakout")),
+                    prev_close_5m=_channel.get("prev_close_5m", _existing_don.get("donchian_prev_close_5m")),
+                    fresh_cross=_channel.get("fresh_cross", _existing_don.get("fresh_cross")),
                 )
                 row["donchian_checklist"] = _donchian
                 row["donchian_high_20"] = _donchian["donchian_high_20"]

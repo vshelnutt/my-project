@@ -594,14 +594,18 @@ function donchianChecklistFor(row, state) {
   const low = row && row.donchian_low_20 != null ? Number(row.donchian_low_20) : (channel.low_20 != null ? Number(channel.low_20) : null);
   const close = row && row.donchian_close_5m != null ? Number(row.donchian_close_5m) : (channel.close_5m != null ? Number(channel.close_5m) : null);
   const status = breakoutStatusFor(trend, close, high, low);
+  const freshCross = channel.fresh_cross != null ? !!channel.fresh_cross : null;
+  const prevClose = channel.prev_close_5m != null ? Number(channel.prev_close_5m) : null;
+  const freshNote = (status === "LONG BREAKOUT" || status === "SHORT BREAKOUT" || status === "ABOVE CHANNEL" || status === "BELOW CHANNEL")
+    ? (freshCross ? " · fresh cross" : (freshCross === false ? " · no fresh cross (prev 5m " + num(prevClose) + ")" : "")) : "";
   const adxLabel = Number(adxMin) === 30
     ? "Trend Strength: 15m ADX(14) >= 30.0"
     : "Trend Strength: 15m ADX(14) >= " + Number(adxMin).toFixed(1);
   const items = [
     { label: adxLabel, detail: adx == null ? "ADX15 —" : "ADX15 " + num(adx), passed: adx != null && adx >= adxMin },
-    { label: "Volatility Floor: 15m ATR% >= 0.15%", detail: atr == null ? "ATR15% —" : "ATR15% " + num(atr) + "%", passed: atr != null && atr >= 0.15 },
+    { label: "Volatility Band: 15m ATR% 0.15%-0.75%", detail: atr == null ? "ATR15% —" : "ATR15% " + num(atr) + "%", passed: atr != null && atr >= 0.15 && atr <= 0.75 },
     { label: "15m EMA Trend Alignment", detail: trend || "—", passed: trend != null },
-    { label: "5m 20-Bar Donchian Channel", detail: (high != null && low != null ? "High " + num(high) + " · Low " + num(low) + " · Close 5m " + num(close) + " · " + status : "High — · Low — · " + status), passed: status === "LONG BREAKOUT" || status === "SHORT BREAKOUT" },
+    { label: "5m 20-Bar Donchian Channel", detail: (high != null && low != null ? "High " + num(high) + " · Low " + num(low) + " · Close 5m " + num(close) + " · " + status + freshNote : "High — · Low — · " + status), passed: (status === "LONG BREAKOUT" || status === "SHORT BREAKOUT") && freshCross !== false },
   ];
   return { score: items.filter((item) => item.passed).length, max_score: 4, items: items };
 }

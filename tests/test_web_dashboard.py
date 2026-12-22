@@ -18,7 +18,7 @@ import pandas as pd
 import web_dashboard
 from checklist import build_donchian_checklist, build_ttf_checklist, select_primary_checklist
 from main import _plain_rows
-from settings_store import SETTINGS_PATH, coerce_settings
+from settings_store import SETTINGS_PATH, assemble_state, coerce_settings
 from signals import _donchian_channel_value
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -26,7 +26,7 @@ TEMPLATE = (ROOT / "templates" / "index.html").read_text(encoding="utf-8")
 
 DONCHIAN_LABELS = [
     "Trend Strength: 15m ADX(14) >= 30.0",
-    "Volatility Floor: 15m ATR% >= 0.15%",
+    "Volatility Band: 15m ATR% 0.15%-0.75%",
     "15m EMA Trend Alignment",
     "5m 20-Bar Donchian Channel",
 ]
@@ -64,9 +64,9 @@ def _row(adx15, atr15_pct, trend15, *, high=None, low=None, close=None, entry=No
             "high_20": high,
             "low_20": low,
             "close_5m": close,
-            "prev_close_5m": close,
+            "prev_close_5m": (high if close is not None and high is not None and close > high else close),
             "raw_breakout_direction": None,
-            "fresh_cross": False,
+            "fresh_cross": bool(close is not None and high is not None and close > high),
         }
         row["donchian_high_20"] = high
         row["donchian_low_20"] = low
@@ -227,6 +227,49 @@ class DonchianBuilderTests(unittest.TestCase):
         below = build_donchian_checklist(29.99, 0.149, "UP")
         self.assertFalse(below["items"][0]["passed"])
         self.assertFalse(below["items"][1]["passed"])
+
+    def test_atr_ceiling_and_fresh_cross(self):
+        # ATR% above the 0.75% crash-stress ceiling must not pass,
+        # and a beyond-channel close without a fresh cross must not
+        # read as a passed channel item (detector would not fire).
+        hot = build_donchian_checklist(35.0, 0.80, "UP", donchian_high=6100.0, donchian_low=6050.0, close_5m=6110.0, prev_close_5m=6090.0)
+        self.assertFalse(hot["items"][1]["passed"])
+        self.assertTrue(hot["items"][3]["passed"])
+        stale = build_donchian_checklist(35.0, 0.20, "UP", donchian_high=6100.0, donchian_low=6050.0, close_5m=6110.0, prev_close_5m=6105.0)
+        self.assertFalse(stale["items"][3]["passed"])
+        self.assertIn("no fresh cross", stale["items"][3]["detail"])
+        self.assertEqual(stale["score"], 3)
+
+    def test_assemble_state_keeps_regime_donchian_fields(self):
+        # Regression (2026-12-22 audit): assemble_state whitelisted
+        # row keys and dropped adx15/atr15_pct/trend15/donchian_*/
+        # mr_alignment/regime, so the dashboard showed nulls, 0/4
+        # INSUFFICIENT DATA and DEAD TAPE despite true values.
+        row = _strong_row()
+        row.update({
+            "symbol": "SPY",
+            "regime": "STRONG TREND",
+            "donchian_breakout_status": "LONG BREAKOUT",
+            "donchian_breakout_direction": "LONG",
+            "donchian_is_breakout": True,
+            "donchian_checklist": {"score": 4},
+            "ttf_checklist": {"score": 1},
+            "mr_alignment": {"count": 2, "aligned": False},
+        })
+        state = assemble_state(rows=[row], recent_alerts=[], paper={}, settings={}, ibkr={}, generated_at="t")
+        out = state["symbols"]["SPY"]
+        self.assertEqual(out["adx15"], 31.4)
+        self.assertEqual(out["atr15_pct"], 0.262)
+        self.assertEqual(out["trend15"], "UP")
+        self.assertEqual(out["regime"], "STRONG TREND")
+        self.assertEqual(out["donchian_high_20"], 6123.25)
+        self.assertEqual(out["donchian_low_20"], 6100.0)
+        self.assertEqual(out["donchian_close_5m"], 6130.0)
+        self.assertEqual(out["donchian_breakout_status"], "LONG BREAKOUT")
+        self.assertTrue(out["donchian_is_breakout"])
+        self.assertEqual(out["donchian_checklist"], {"score": 4})
+        self.assertEqual(out["mr_alignment"], {"count": 2, "aligned": False})
+        self.assertIn("fresh_cross", out["donchian_channel"])
 
     def test_select_primary_table(self):
         self.assertEqual(select_primary_checklist("trend_only", "ACTIVE RANGING CHOP"), "donchian")
@@ -399,7 +442,7 @@ class DashboardHtmlTests(unittest.TestCase):
             "DONCHIAN CONFLUENCE CHECKLIST",
             "TTF MEAN-REVERSION CHECKLIST",
             "Trend Strength: 15m ADX(14) >= 30.0",
-            "Volatility Floor: 15m ATR% >= 0.15%",
+            "Volatility Band: 15m ATR% 0.15%-0.75%",
             "15m EMA Trend Alignment",
             "5m 20-Bar Donchian Channel",
             "data-checklist-view='ttf'",
