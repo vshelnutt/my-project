@@ -15,11 +15,8 @@ reads those files and does not open its own IBKR connection.
 from __future__ import annotations
 
 import argparse
-import json
 import logging
 import sys
-import time
-from pathlib import Path
 from datetime import datetime
 
 from alerts import send_alert
@@ -31,7 +28,6 @@ from macd_curl import scan_macd_curl
 from master_entry import MasterBook, advance_book, entry_views
 from settings_store import assemble_state, consume_flatten, load_settings, read_state, symbol_is_active, symbol_override_for, write_state
 from regime import display_regime
-import shadow_ledger
 from signals import donchian_alerts, format_bar_time, format_status_table, scan
 from trader import PaperTrader, filter_alerts_by_active_symbols, filter_alerts_by_mode, format_setup_score, normalize_strategy_mode, rank_signals, select_basket_candidates, select_best_signals
 from trendline_bounce import scan_trendline
@@ -290,78 +286,7 @@ arbitrate_signals = _arbitrate
 
 # Last TREND_DONCHIAN signal close (ns) already emitted per symbol, so a
 # 5m breakout still newest next cycle does not re-alert/re-order.
-# Persisted to disk (2026-12-22): restarts used to forget this and
-# re-alert stale breakouts all day (e.g. 13:06 CT ref 27583 vs market
-# ~27796), saved from re-entry only by downstream guards.
-_TREND_SIGNAL_SEEN_PATH = Path(__file__).resolve().parent / "trend_signal_seen.json"
-# A Donchian cross that completed before this process started is stale
-# by definition (it filled/alerted in a previous life, or happened
-# during downtime at a price that no longer exists): after a restart,
-# only a fresh 5m cross completing after startup may alert/order.
-_PROCESS_START_NS = time.time_ns()
-
-
-def _load_trend_signal_seen(path=None) -> dict[str, int]:
-    """Persisted per-symbol last-emitted Donchian close_ns ({} if none)."""
-    target = Path(path) if path is not None else _TREND_SIGNAL_SEEN_PATH
-    try:
-        raw = json.loads(target.read_text())
-    except (OSError, ValueError):
-        return {}
-    if not isinstance(raw, dict):
-        return {}
-    seen: dict[str, int] = {}
-    for symbol, value in raw.items():
-        try:
-            seen[str(symbol)] = int(value)
-        except (TypeError, ValueError):
-            continue
-    return seen
-
-
-def _save_trend_signal_seen(seen: dict[str, int], path=None) -> None:
-    target = Path(path) if path is not None else _TREND_SIGNAL_SEEN_PATH
-    try:
-        target.write_text(json.dumps(seen, sort_keys=True))
-    except OSError:
-        logging.getLogger("scanner").debug("Trend signal seen save failed", exc_info=True)
-
-
-_TREND_SIGNAL_SEEN: dict[str, int] = _load_trend_signal_seen()
-
-
-def _filter_new_trend_alerts(alerts, seen=None, path=None, fresh_after_ns=None) -> list[dict]:
-    """Drop already-emitted/stale Donchian alerts; persist the watermark.
-
-    An alert passes only when its 5m cross close_ns is newer than both
-    the persisted per-symbol watermark and ``fresh_after_ns`` (process
-    start by default, so a restart requires a fresh cross). Dropped
-    stale alerts still advance the watermark so they are never
-    reconsidered. The watermark is saved before the caller alerts or
-    orders, so a crash mid-cycle cannot re-emit the same breakout.
-    """
-    if seen is None:
-        seen = _TREND_SIGNAL_SEEN
-    floor = _PROCESS_START_NS if fresh_after_ns is None else int(fresh_after_ns)
-    fresh: list[dict] = []
-    changed = False
-    for alert in alerts or []:
-        symbol = str(alert.get("symbol") or "")
-        try:
-            close_ns = int(alert.get("close_ns"))
-        except (TypeError, ValueError):
-            continue
-        if close_ns <= max(int(seen.get(symbol, 0)), floor):
-            if close_ns > int(seen.get(symbol, 0)):
-                seen[symbol] = close_ns
-                changed = True
-            continue
-        seen[symbol] = close_ns
-        changed = True
-        fresh.append(alert)
-    if changed:
-        _save_trend_signal_seen(seen, path)
-    return fresh
+_TREND_SIGNAL_SEEN: dict[str, int] = {}
 
 
 def _write_bars_cache(now: datetime) -> None:
@@ -516,28 +441,6 @@ def _cycle(book: MasterBook, trader: PaperTrader) -> int:
         if view["state"] != "IDLE":
             print(f"{symbol} {view['label']}", flush=True)
 
-    # Forward shadow ledger (2026-12-23): log MR signals at every
-    # 3-index alignment level and resolve hypothetical brackets.
-    # Log-only — never orders, never gates the live path below; a
-    # shadow failure must not break scanning/trading.
-    try:
-        shadow_bars = {}
-        for shadow_symbol in shadow_ledger.open_symbols():
-            frame = fetch_bars(shadow_symbol, 1)
-            if frame is not None and not frame.empty:
-                shadow_bars[shadow_symbol] = [
-                    {"time": row.date, "high": row.high,
-                     "low": row.low, "close": row.close}
-                    for row in frame.itertuples()
-                ]
-        for shadow_line in shadow_ledger.observe(
-                alerts, entries, rows, settings, now,
-                bars_by_symbol=shadow_bars):
-            print(shadow_line, flush=True)
-    except Exception:
-        logging.getLogger("scanner").warning(
-            "Shadow ledger failed", exc_info=True)
-
     qualifying = _trade_alerts(alerts, entries, settings)
     # Strategy-mode routing: trend legs (T3 Donchian) join the shared
     # basket pool when the mode allows; mr_only never generates them.
@@ -558,13 +461,15 @@ def _cycle(book: MasterBook, trader: PaperTrader) -> int:
                 for symbol in trend_frames
                 if "TREND_ADX_MIN" in symbol_override_for(settings, symbol)
             }
-            for trend_alert in _filter_new_trend_alerts(
-                donchian_alerts(
-                    trend_frames,
-                    adx_min=float(settings.get("TREND_ADX_MIN", 30.0)),
-                    adx_min_by_symbol=adx_min_by_symbol or None,
-                )
+            for trend_alert in donchian_alerts(
+                trend_frames,
+                adx_min=float(settings.get("TREND_ADX_MIN", 30.0)),
+                adx_min_by_symbol=adx_min_by_symbol or None,
             ):
+                seen_ns = _TREND_SIGNAL_SEEN.get(str(trend_alert["symbol"]), 0)
+                if int(trend_alert["close_ns"]) <= seen_ns:
+                    continue
+                _TREND_SIGNAL_SEEN[str(trend_alert["symbol"])] = int(trend_alert["close_ns"])
                 trend_live_alerts.append(trend_alert)
                 send_alert(trend_alert)
         except Exception:
