@@ -31,6 +31,7 @@ from macd_curl import scan_macd_curl
 from master_entry import MasterBook, advance_book, entry_views
 from settings_store import assemble_state, consume_flatten, load_settings, read_state, symbol_is_active, symbol_override_for, write_state
 from regime import display_regime
+import shadow_ledger
 from signals import donchian_alerts, format_bar_time, format_status_table, scan
 from trader import PaperTrader, filter_alerts_by_active_symbols, filter_alerts_by_mode, format_setup_score, normalize_strategy_mode, rank_signals, select_basket_candidates, select_best_signals
 from trendline_bounce import scan_trendline
@@ -514,6 +515,28 @@ def _cycle(book: MasterBook, trader: PaperTrader) -> int:
     for symbol, view in entries.items():
         if view["state"] != "IDLE":
             print(f"{symbol} {view['label']}", flush=True)
+
+    # Forward shadow ledger (2026-12-23): log MR signals at every
+    # 3-index alignment level and resolve hypothetical brackets.
+    # Log-only — never orders, never gates the live path below; a
+    # shadow failure must not break scanning/trading.
+    try:
+        shadow_bars = {}
+        for shadow_symbol in shadow_ledger.open_symbols():
+            frame = fetch_bars(shadow_symbol, 1)
+            if frame is not None and not frame.empty:
+                shadow_bars[shadow_symbol] = [
+                    {"time": row.date, "high": row.high,
+                     "low": row.low, "close": row.close}
+                    for row in frame.itertuples()
+                ]
+        for shadow_line in shadow_ledger.observe(
+                alerts, entries, rows, settings, now,
+                bars_by_symbol=shadow_bars):
+            print(shadow_line, flush=True)
+    except Exception:
+        logging.getLogger("scanner").warning(
+            "Shadow ledger failed", exc_info=True)
 
     qualifying = _trade_alerts(alerts, entries, settings)
     # Strategy-mode routing: trend legs (T3 Donchian) join the shared
