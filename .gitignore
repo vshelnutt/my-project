@@ -9,3 +9,4 @@ eod_state.json
 intraday_bars.json
 backtest_results.csv
 backtest_bars_cache.json
+trend_signal_seen.json

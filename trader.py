@@ -1311,6 +1311,102 @@ def entry_slippage(symbol: str, side: str, signal_price, fill_price, quantity) -
     }
 
 
+def exit_slippage(symbol: str, side: str, planned_price, fill_price, quantity) -> dict | None:
+    """Signed adverse exit slippage: actual fill vs the planned exit level.
+
+    ``side`` is the ENTRY side. Positive = worse than planned (a LONG
+    exit filled below its stop/TP, a SHORT exit filled above it);
+    negative is favourable. Mirrors ``entry_slippage``'s convention.
+    Returns None when either price is unusable.
+    """
+    try:
+        planned = float(planned_price)
+        fill = float(fill_price)
+        qty = float(quantity)
+    except (TypeError, ValueError):
+        return None
+    if planned <= 0 or fill <= 0 or qty <= 0 or not (math.isfinite(planned) and math.isfinite(fill)):
+        return None
+    root = SYMBOLS.get(symbol, symbol)
+    tick = float(FUTURE_TICK.get(root, 0.01) or 0.01)
+    multiplier = float(FUTURE_MULTIPLIER.get(root, 1.0) or 1.0)
+    direction = 1.0 if str(side).upper() in ("BUY", "LONG") else -1.0
+    adverse_points = -direction * (fill - planned)
+    return {
+        "ticks": round(adverse_points / tick, 4) if tick > 0 else 0.0,
+        "points": round(adverse_points, 4),
+        "pct": round(adverse_points / planned * 100.0, 6),
+        "usd": round(adverse_points * multiplier * qty, 2),
+    }
+
+
+def _planned_exit_price(trade: dict, kind) -> float | None:
+    """Planned level for an exit kind from the journal trade, if known."""
+    key = {"TP1": "tp1", "TP2": "tp2", "STOP": "stop"}.get(str(kind or "").upper())
+    if key is None:
+        return None
+    try:
+        value = float(trade.get(key))
+    except (TypeError, ValueError):
+        return None
+    return value if value > 0 else None
+
+
+def _execution_parts(fill) -> dict | None:
+    """One IBKR execution as plain fields (Fill object or dict)."""
+    if isinstance(fill, dict):
+        contract = fill.get("contract") if isinstance(fill.get("contract"), dict) else fill
+        execution = fill.get("execution") if isinstance(fill.get("execution"), dict) else fill
+        def _get(src, *keys):
+            for key in keys:
+                if isinstance(src, dict) and src.get(key) is not None:
+                    return src.get(key)
+            return None
+        root = _get(contract, "symbol", "root")
+        local_symbol = _get(contract, "localSymbol", "local_symbol")
+        moment_raw = _get(execution, "time", "timestamp", "date")
+        price_raw = _get(execution, "price", "avgPrice", "avg_price")
+        shares_raw = _get(execution, "shares", "quantity", "qty")
+        side = str(_get(execution, "side", "action") or "").upper()
+        exec_id = _get(execution, "execId", "exec_id", "id")
+    else:
+        contract = getattr(fill, "contract", None)
+        execution = getattr(fill, "execution", fill)
+        root = getattr(contract, "symbol", None)
+        local_symbol = getattr(contract, "localSymbol", None)
+        moment_raw = getattr(execution, "time", None)
+        price_raw = getattr(execution, "price", None) or getattr(execution, "avgPrice", None)
+        shares_raw = getattr(execution, "shares", None)
+        side = str(getattr(execution, "side", "") or "").upper()
+        exec_id = getattr(execution, "execId", None)
+    try:
+        price = float(price_raw)
+        shares = float(shares_raw)
+    except (TypeError, ValueError):
+        return None
+    if not root or price <= 0 or shares == 0:
+        return None
+    moment = moment_raw
+    if isinstance(moment, str):
+        try:
+            moment = datetime.fromisoformat(moment.replace("Z", "+00:00"))
+        except ValueError:
+            moment = None
+    if not isinstance(moment, datetime):
+        return None
+    if moment.tzinfo is None:
+        moment = moment.replace(tzinfo=ET)
+    return {
+        "root": str(root).upper(),
+        "local_symbol": local_symbol,
+        "time": moment,
+        "price": price,
+        "qty": int(round(abs(shares))),
+        "side": "BUY" if side in ("BOT", "BUY", "B") else "SELL",
+        "exec_id": str(exec_id) if exec_id else None,
+    }
+
+
 def has_working_protective_stop(state: dict | None, working_trades=None) -> bool:
     """True when an open bracket currently has live downside protection.
 
@@ -3406,6 +3502,8 @@ class PaperTrader:
             pnl = futures_pnl(
                 symbol, trade.get("side", ""), float(trade["entry_price"]), float(price), int(qty)
             )
+            planned = _planned_exit_price(trade, kind)
+            slip = exit_slippage(symbol, trade.get("side", ""), planned, float(price), int(qty))
             trade.setdefault("exits", []).append(
                 {
                     "type": str(kind).upper(),
@@ -3413,9 +3511,15 @@ class PaperTrader:
                     "price": round(float(price), 4),
                     "qty": int(qty),
                     "pnl": round(pnl, 2),
+                    "planned_price": planned,
+                    "exit_slippage_ticks": (None if not slip else slip["ticks"]),
+                    "exit_slippage_points": (None if not slip else slip["points"]),
+                    "exit_slippage_usd": (None if not slip else slip["usd"]),
                 }
             )
             trade["pnl"] = round(sum(float(item.get("pnl") or 0) for item in trade["exits"]), 2)
+            _slip_usd = [float(item["exit_slippage_usd"]) for item in trade["exits"] if item.get("exit_slippage_usd") is not None]
+            trade["exit_slippage_usd"] = round(sum(_slip_usd), 2) if _slip_usd else None
             exited = sum(int(item.get("qty") or 0) for item in trade["exits"])
             closed = exited >= int(trade.get("quantity") or 0)
             if closed:
@@ -3457,6 +3561,153 @@ class PaperTrader:
                     self._save_journal()
                     self.record_exit_cooldown(symbol, float(item.get("pnl") or 0), when)
                 return
+
+    def _reconcile_journal_exits(self, when=None, detail=None) -> list[str]:
+        """Close OPEN journal trades whose exits filled while we were down.
+
+        Restart case (2026-12-22): the stop filled at IBKR during a
+        scanner gap, so no live exit manager ever journaled it and the
+        trade stayed OPEN/pnl 0 forever — cooldown, 2-strike and the
+        nightly review all missed the loss. Every cycle, for each OPEN
+        journal trade whose remaining qty exceeds the live IBKR
+        position, pull executions (all client IDs) and journal the
+        missing closing fills after entry_time, with exit slippage vs
+        the planned stop/TP. Exec IDs dedupe re-runs; prices are never
+        invented — no matching fills means the trade stays OPEN.
+        """
+        actions: list[str] = []
+        if not self._is_connected():
+            return actions
+        when = self._as_wall(when)
+        open_trades = [t for t in self._trades if t.get("status") == "OPEN"]
+        if not open_trades:
+            return actions
+        if detail is None:
+            try:
+                detail = self._live_position_detail()
+            except Exception:
+                log.warning("Journal-exit reconciliation: positions unreadable", exc_info=True)
+                return actions
+        # Only fetch executions when some journal trade is missing qty.
+        pending = []
+        for trade in open_trades:
+            symbol = trade.get("symbol")
+            exited = sum(int(item.get("qty") or 0) for item in trade.get("exits") or [])
+            remaining = int(trade.get("quantity") or 0) - exited
+            held = 0
+            if symbol in (detail or {}):
+                try:
+                    held = int(round(abs(float(detail[symbol][0]))))
+                except (TypeError, ValueError, IndexError):
+                    held = 0
+            if remaining > held:
+                pending.append((trade, remaining - held))
+        if not pending:
+            return actions
+        fills = [parts for parts in (_execution_parts(f) for f in self._refresh_executions()) if parts]
+        if not fills:
+            return actions
+        fills.sort(key=lambda row: row["time"])
+        for trade, missing in pending:
+            symbol = trade.get("symbol")
+            root = str(trade.get("root") or SYMBOLS.get(symbol, "")).upper()
+            exit_side = "SELL" if str(trade.get("side") or "").upper() in ("BUY", "LONG") else "BUY"
+            try:
+                entry_time = datetime.fromisoformat(str(trade.get("entry_time")))
+            except (TypeError, ValueError):
+                continue
+            if entry_time.tzinfo is None:
+                entry_time = entry_time.replace(tzinfo=ET)
+            recorded_ids = {
+                str(item.get("exec_id"))
+                for item in trade.get("exits") or []
+                if item.get("exec_id")
+            }
+            recorded = 0
+            recorded_pnl = 0.0
+            last_price = None
+            last_kind = "EXIT"
+            for fill in fills:
+                if recorded >= missing:
+                    break
+                if fill["root"] != root or fill["side"] != exit_side:
+                    continue
+                if fill["time"] < entry_time:
+                    continue
+                local = trade.get("local_symbol")
+                if local and fill.get("local_symbol") and str(fill["local_symbol"]).upper() != str(local).upper():
+                    continue
+                if fill.get("exec_id") and fill["exec_id"] in recorded_ids:
+                    continue
+                qty = min(int(fill["qty"]), missing - recorded)
+                if qty <= 0:
+                    continue
+                # Classify by planned levels: at/past stop adverse =
+                # STOP, near a TP = that TP, else plain EXIT.
+                kind = "EXIT"
+                stop = _planned_exit_price(trade, "STOP")
+                is_long = exit_side == "SELL"
+                if stop is not None and (
+                    (is_long and fill["price"] <= stop)
+                    or (not is_long and fill["price"] >= stop)
+                    # Stop fills can print slightly inside the stop
+                    # (2026-12-22: 27816.50 vs stop 27821); near-stop
+                    # adverse fills are still the stop leg.
+                    or abs(fill["price"] - stop) <= max(1.0, stop * 0.001)
+                ):
+                    kind = "STOP"
+                else:
+                    for tp_kind in ("TP1", "TP2"):
+                        level = _planned_exit_price(trade, tp_kind)
+                        if level is not None and abs(fill["price"] - level) <= max(1.0, level * 0.001):
+                            kind = tp_kind
+                            break
+                planned = _planned_exit_price(trade, kind)
+                slip = exit_slippage(symbol, trade.get("side", ""), planned, fill["price"], qty)
+                pnl = futures_pnl(symbol, trade.get("side", ""), float(trade["entry_price"]), fill["price"], qty)
+                trade.setdefault("exits", []).append(
+                    {
+                        "type": kind,
+                        "time": self._as_wall(fill["time"]).isoformat(),
+                        "price": round(float(fill["price"]), 4),
+                        "qty": int(qty),
+                        "pnl": round(pnl, 2),
+                        "planned_price": planned,
+                        "exit_slippage_ticks": (None if not slip else slip["ticks"]),
+                        "exit_slippage_points": (None if not slip else slip["points"]),
+                        "exit_slippage_usd": (None if not slip else slip["usd"]),
+                        "exec_id": fill.get("exec_id"),
+                        "reconciled": True,
+                    }
+                )
+                recorded += qty
+                recorded_pnl += pnl
+                last_price = fill["price"]
+                last_kind = kind
+            if not recorded:
+                continue
+            trade["pnl"] = round(sum(float(item.get("pnl") or 0) for item in trade["exits"]), 2)
+            slip_usd = [float(item["exit_slippage_usd"]) for item in trade["exits"] if item.get("exit_slippage_usd") is not None]
+            trade["exit_slippage_usd"] = round(sum(slip_usd), 2) if slip_usd else None
+            exited_total = sum(int(item.get("qty") or 0) for item in trade["exits"])
+            closed = exited_total >= int(trade.get("quantity") or 0)
+            if closed:
+                trade["status"] = "CLOSED"
+                trade["closed_at"] = self._as_wall(when).isoformat()
+            self._save_journal()
+            actions.append(
+                f"journal exit reconciled {symbol} {last_kind} x{recorded} "
+                f"@ {last_price:g} pnl {recorded_pnl:+.2f} "
+                f"({'CLOSED' if closed else 'still OPEN'}; exit filled while scanner was down)"
+            )
+            self._notify_exit_filled(
+                symbol, last_kind, recorded, float(last_price or 0),
+                round(recorded_pnl, 2), when,
+                remaining_qty=max(0, int(trade.get("quantity") or 0) - exited_total),
+            )
+            if closed:
+                self._finish_journal_trade(symbol, when)
+        return actions
 
     def _reconcile_closed_trade_cooldowns(self, when=None) -> None:
         """Start deferred cooldowns for journal-closed trades now verified flat."""
@@ -5338,6 +5589,13 @@ class PaperTrader:
                 )
             except Exception:
                 log.warning("Reconcile failed for %s", symbol, exc_info=True)
+        # Exits that filled while the scanner was down never reach a
+        # live exit manager; journal them from IBKR executions so the
+        # trade closes and cooldown/2-strike/review see the result.
+        try:
+            actions.extend(self._reconcile_journal_exits(when, detail=detail))
+        except Exception:
+            log.warning("Journal-exit reconciliation failed", exc_info=True)
         return actions
 
     def _manage_scaled_exits(self, now: datetime | None = None, price_hints: dict | None = None) -> list[str]:
