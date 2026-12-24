@@ -13,3 +13,4 @@ trend_signal_seen.json
 shadow_ledger.json
 entry_state.json
 runtime_state.json
+bars_archive/

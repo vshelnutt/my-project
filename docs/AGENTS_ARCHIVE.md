@@ -130,3 +130,27 @@ vshelnutt/my-project main as 05bfc2b.
    branches containing `.env` deleted on remote. STRATEGY_MODE=both
    and random-entry baseline unchanged (baseline lives in the
    Dorsia alert suite; mode is a strategy decision).
+
+
+## Archived 2026-12-24 (stale Dec-19 next steps)
+
+- Exact next steps: (1) Monday morning restart dashboard + scanner
+  (`./venv/bin/python web_dashboard.py`, then `./venv/bin/python main.py`,
+  unsandboxed) and confirm front-month subscriptions, `/api/state`
+  advancing with ADX/session regime badge, flat `positions: []`;
+  (2) during Monday RTH confirm the live tokens — `SKIP_SESSION_WINDOW`
+  in the 11:30–13:30 gap, `SKIP_ADX_REGIME` when ADX15 ≥ 25,
+  `SKIP_LOW_ATR_REGIME` when ATR15% < 0.15 (dead tape),
+  `SKIP_OPEN_BLACKOUT` 08:30–08:50, `SKIP_2STRIKE_LOCKOUT` after a second
+  same-direction loss, `SKIP_BASKET_RANK` on simultaneous same-direction
+  setups (slope token stays dark while the filter is off),
+  `SKIP_STALE_DATA` if a symbol's 1m feed stalls >90s inside a window
+  (entries resume on the next fresh bar), NO MES/M2K entries at all
+  (`ACTIVE_SYMBOLS=["MNQ"]` — scanner log shows the active-filter
+  line; cards show MES/M2K inactive), and any `BRACKET_WATCHDOG`
+  missing-stop warning + Discord `SAFETY HALT` alert; confirm Discord
+  receives ONLY `ENTRY FILLED` / `EXIT —` / `SAFETY HALT` / EOD posts
+  (scanner alerts and SKIP lines stay in the log/dashboard), and the
+  EOD recap is trades-only with NO Regime Gates & Slippage section;
+  (3) judge the promoted config on forward paper evidence only — no
+  further retune from the in-sample window.

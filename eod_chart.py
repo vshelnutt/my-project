@@ -263,9 +263,23 @@ def normalize_trades(trades) -> list[dict]:
                 "status": "CLOSED" if closed else "OPEN",
                 "closed": closed,
                 "local_symbol": raw.get("local_symbol"),
+                # Leg tag from the journal (MR / TREND_DONCHIAN); IBKR
+                # reconstruction has no tag -> UNKNOWN, never guessed.
+                "strategy": str(
+                    _first_value(raw, "strategy", "strategy_tag", "leg")
+                    or "UNKNOWN"
+                ).strip().upper(),
             }
         )
     return normalized
+
+
+LEG_LABELS = {"MR": "MR (TTF)", "TREND_DONCHIAN": "Donchian",
+              "UNKNOWN": "Untagged"}
+# Journal-net approximation of the $750 daily-loss kill for reporting:
+# the live kill trips on IBKR daily PnL (incl. commissions/unrealized),
+# so a journal net at/past -$750 flags the day; near-misses can differ.
+DAILY_LOSS_KILL_USD = 750.0
 
 
 def summarize_trades(trades, for_date=None) -> dict:
@@ -304,6 +318,34 @@ def summarize_trades(trades, for_date=None) -> dict:
             "win_rate": round(subset_wins * 100.0 / len(subset), 2) if subset else 0.0,
             "net_pnl": net,
         }
+    # Leg-separated reporting (2026-12-24 audit): STRATEGY_MODE=both is
+    # a labeled experiment, so MR and Donchian P&L/trades are always
+    # reported apart, and a kill-switch day is flagged — a Donchian
+    # loss tripping the $750 kill blocks MR for the rest of the day
+    # and skews the MR sample if the legs are pooled.
+    per_leg: dict[str, dict] = {}
+    for leg in ("MR", "TREND_DONCHIAN", "UNKNOWN"):
+        entered = [row for row in rows if row.get("strategy") == leg]
+        if not entered:
+            continue
+        subset = [row for row in entered if row["closed"]]
+        subset_wins = sum(1 for row in subset if row["pnl"] > 0)
+        gross_win = sum(row["pnl"] for row in subset if row["pnl"] > 0)
+        gross_loss = -sum(row["pnl"] for row in subset if row["pnl"] < 0)
+        per_leg[leg] = {
+            "leg": leg,
+            "label": LEG_LABELS[leg],
+            "trades": len(entered),
+            "closed_trades": len(subset),
+            "wins": subset_wins,
+            "losses": sum(1 for row in subset if row["pnl"] < 0),
+            "win_rate": round(subset_wins * 100.0 / len(subset), 2) if subset else 0.0,
+            "net_pnl": round(sum(row["pnl"] for row in subset), 2),
+            "profit_factor": (round(gross_win / gross_loss, 4)
+                              if gross_loss > 0 else None),
+        }
+    net_pnl = round(sum(row["pnl"] for row in closed), 2)
+    kill_switch_day = bool(closed) and net_pnl <= -DAILY_LOSS_KILL_USD
     ranked = sorted(
         (row for row in per_symbol.values() if row["closed_trades"] > 0),
         key=lambda row: row["net_pnl"],
@@ -328,6 +370,9 @@ def summarize_trades(trades, for_date=None) -> dict:
         "worst_root": worst["root"] if worst else None,
         "worst_net_pnl": worst["net_pnl"] if worst else None,
         "per_symbol": per_symbol,
+        "per_leg": per_leg,
+        "kill_switch_day": kill_switch_day,
+        "daily_loss_kill_usd": DAILY_LOSS_KILL_USD,
     }
 
 
@@ -1290,6 +1335,27 @@ def format_discord_recap(summary_or_date, date_or_summary=None) -> str:
             )
         else:
             lines.append(f"• {SYMBOLS.get(label, label)} ({label}): $+0.00 · 0 trades · 0.0% win")
+    # Legs reported separately (both-mode experiment): pooling MR and
+    # Donchian hides which leg made/lost the money.
+    per_leg = summary.get("per_leg") or {}
+    for leg in ("MR", "TREND_DONCHIAN", "UNKNOWN"):
+        row = per_leg.get(leg)
+        if not row:
+            continue
+        pf = row.get("profit_factor")
+        lines.append(
+            f"Leg {row.get('label') or leg}: {_money(row.get('net_pnl'))} · "
+            f"{row.get('closed_trades', 0)} closed · "
+            f"{float(row.get('win_rate') or 0):.1f}% win · "
+            f"PF {'—' if pf is None else f'{pf:.2f}'}"
+        )
+    if summary.get("kill_switch_day"):
+        lines.append(
+            "⚠️ Kill-switch day: journal net at/past the "
+            f"-${float(summary.get('daily_loss_kill_usd') or 750):.0f} "
+            "daily-loss kill — new entries (incl. MR) blocked for the "
+            "rest of the day; MR sample that day is truncated."
+        )
     # Discord EOD is trades-only: regime-gate skip counters and other
     # nightly_review telemetry deliberately stay OUT of this recap
     # (local nightly_review CLI + dashboard only), even when summaries
@@ -2118,6 +2184,14 @@ def generate_and_post(
     if ib_daily_pnl is not None:
         stats["ib_daily_pnl"] = ib_daily_pnl
     _attach_nightly_review(stats, wanted)
+    # Archive today's 1m bars so the random-entry baseline universe
+    # accumulates (intraday_bars.json is overwritten daily).
+    try:
+        from random_baseline import archive_intraday_bars
+
+        archive_intraday_bars()
+    except Exception:
+        log.debug("Bar archive unavailable", exc_info=True)
     if bars_by_symbol is None:
         if bars_provider is not None:
             try:

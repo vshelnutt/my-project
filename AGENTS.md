@@ -650,6 +650,27 @@ concurrency toggle offers 1 Global / per-index caps.
   must run unsandboxed; the sandbox network namespace cannot reach
   `127.0.0.1:4002` and silently degrades to stale/fallback data.
 
+## Pre-Registered Review: 2027-01-13 (written 2026-12-24, before data)
+
+Pass/fail rules fixed now so the decision cannot drift. Applies per
+leg (MR and Donchian reported separately; kill-switch days flagged —
+a Donchian loss tripping the $750 kill truncates that day's MR
+sample). No retuning, no setting kept on <30 trades, before review.
+
+- Sample: ≥30 closed forward trades per leg (MR: shadow 3/3 slice +
+  live; Donchian: live journal). Fewer = extend, no verdict.
+- Profit factor ≥1.25 after costs (slippage + commissions).
+- Beats random entries: actual net >75th percentile of
+  `random_baseline.py` trials (same windows/bracket/costs, seed
+  20261224). Opposite-direction twins do not count as random.
+- Worst realized day > −$750 (kill never breached by one leg alone;
+  realized dollars, incl. stop-market slippage — see
+  `docs/dec22-donchian-stop-audit.md`).
+- Decision options only: keep as-is / loosen MR confluence to 2/3
+  (only if 2/3 shadow slice passes all rules above) / kill the
+  failing leg (`STRATEGY_MODE` mr_only or trend_only). Any other
+  change restarts the forward clock.
+
 ## Current Status & Next Steps (2026-12-19)
 
 - Regime winner PROMOTED to live paper config and merged to `main`
@@ -772,23 +793,4 @@ concurrency toggle offers 1 Global / per-index caps.
 - Full dated history (2026-12-14..20: front-month pin, scaled exits, EOD,
   flat-lock, standalone-exit root cause, watchdog, trend protection, basket
   ranking, backtester builds/runs): [docs/AGENTS_ARCHIVE.md](docs/AGENTS_ARCHIVE.md).
-- Exact next steps: (1) Monday morning restart dashboard + scanner
-  (`./venv/bin/python web_dashboard.py`, then `./venv/bin/python main.py`,
-  unsandboxed) and confirm front-month subscriptions, `/api/state`
-  advancing with ADX/session regime badge, flat `positions: []`;
-  (2) during Monday RTH confirm the live tokens — `SKIP_SESSION_WINDOW`
-  in the 11:30–13:30 gap, `SKIP_ADX_REGIME` when ADX15 ≥ 25,
-  `SKIP_LOW_ATR_REGIME` when ATR15% < 0.15 (dead tape),
-  `SKIP_OPEN_BLACKOUT` 08:30–08:50, `SKIP_2STRIKE_LOCKOUT` after a second
-  same-direction loss, `SKIP_BASKET_RANK` on simultaneous same-direction
-  setups (slope token stays dark while the filter is off),
-  `SKIP_STALE_DATA` if a symbol's 1m feed stalls >90s inside a window
-  (entries resume on the next fresh bar), NO MES/M2K entries at all
-  (`ACTIVE_SYMBOLS=["MNQ"]` — scanner log shows the active-filter
-  line; cards show MES/M2K inactive), and any `BRACKET_WATCHDOG`
-  missing-stop warning + Discord `SAFETY HALT` alert; confirm Discord
-  receives ONLY `ENTRY FILLED` / `EXIT —` / `SAFETY HALT` / EOD posts
-  (scanner alerts and SKIP lines stay in the log/dashboard), and the
-  EOD recap is trades-only with NO Regime Gates & Slippage section;
-  (3) judge the promoted config on forward paper evidence only — no
-  further retune from the in-sample window.
+- Exact next steps: judge promoted config on forward paper only; Jan 13 pre-registered review above governs.
