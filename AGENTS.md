@@ -728,6 +728,14 @@ sample). No retuning, no setting kept on <30 trades, before review.
   `--shadow-min-aligned 2`; labeled shadow evidence) /
   kill the failing leg (`STRATEGY_MODE` mr_only or trend_only).
   Any other change restarts the forward clock.
+- **2026-12-24 note (before more live trades): Jan 13 will be
+  "insufficient sample."** Live journal at writing: MR 0 closed
+  trades, Donchian 1 — neither leg can reach ≥30 trades over ≥10
+  days by 2027-01-13 at observed firing rates, so Jan 13 produces
+  **no verdict and no loosening** for either leg. Next review is
+  when **each leg** hits ≥30 closed live journal trades over ≥10
+  distinct days; judge each leg then under the rules above,
+  unchanged. No rule changes in between.
 
 ## Current Status & Next Steps (2026-12-19)
 
