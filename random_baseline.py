@@ -13,7 +13,7 @@ the live bot enforces. So:
   SAME number of trades per day, the SAME long/short sequence, at
   random entry times inside that leg's own entry windows, with that
   leg's own bracket: MR windows 08:50-11:30 / 13:30-14:45 CT,
-  stop 0.30% TP1 +0.15% TP2 +0.30% runner fixed stop; Donchian
+  stop 0.30% TP1 +0.15% TP2 +0.30% runner trail 0.12% after TP2; Donchian
   window 08:50-14:55 CT (08:30-08:50 opening blackout applies to
   both legs live), stop 0.40% TP1 +0.30% TP2 +0.60% runner
   trail 0.30%. Same costs (1-tick adverse slippage entry/market
@@ -144,8 +144,8 @@ LEGS = {
         "windows": ((dtime(8, 50), dtime(11, 30)),
                     (dtime(13, 30), dtime(14, 45))),
         "settings": {"STOP_LOSS_PCT": 0.30, "TAKE_PROFIT_PCT": 0.30,
-                     "TRAIL_PCT": 0.0},
-        "bracket_text": "stop 0.30% TP1 +0.15% TP2 +0.30% runner fixed stop",
+                     "TRAIL_PCT": 0.12},
+        "bracket_text": "stop 0.30% TP1 +0.15% TP2 +0.30% runner trail 0.12% after TP2",
         # Live MR gates (settings 2026-12-24): ADX chop gate +
         # ATR15% floor, both fail closed on missing values.
         "gate_text": "ADX15<25 and ATR15%>=0.15",

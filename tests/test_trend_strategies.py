@@ -343,7 +343,7 @@ class MeanReversionSpecTests(unittest.TestCase):
                 self.assertEqual(PROMOTED_MR[key], value, key)
         self.assertEqual(
             MR_BRACKET,
-            {"stop_pct": 0.30, "target_pct": 0.30, "trail_pct": 0.0, "dynamic_tp2": False},
+            {"stop_pct": 0.30, "target_pct": 0.30, "trail_pct": 0.12, "dynamic_tp2": False},
         )
 
 

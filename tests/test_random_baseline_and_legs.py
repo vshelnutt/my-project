@@ -85,38 +85,37 @@ def _actual(days, leg="MR", net=250.0):
 def test_pinned_seeded_mr_baseline_realistic_dataset():
     days = _realistic_days()
     result = rb.run_baseline(days, _actual(days), leg="MR", trials=200)
-    # 3 intended trades/day cannot fit under flat-before-reentry
-    # (runner to 15:05 expiry) + $750 kill: placement 45.7%. Round
-    # 6 expectancy verdict still answers (placement info-only);
-    # percentile from each trial's own average, not pooled/totals.
-    assert result["pooled_trades"] == 2741
+    # Re-pinned 2026-12-24 for the owner MR runner spec correction
+    # (TRAIL_PCT 0 -> 0.12 after TP2; bracket change, not a retune).
+    # 3 intended trades/day cannot all fit (cooldown/kill): placement
+    # 54.5%. Expectancy verdict, placement info-only, percentile from
+    # each trial's own average. Synthetic/invented: determinism only.
+    assert result["pooled_trades"] == 3270
     assert result["intended_trades"] == 6000
-    assert result["placement_ratio"] == 0.4568
-    assert result["entries_shifted"] == 3457
+    assert result["placement_ratio"] == 0.545
+    assert result["entries_shifted"] == 3230
     assert result["actual_per_trade_mean_usd"] == 8.33
     assert result["actual_profit_factor"] == 1.2941
     assert result["actual_win_rate"] == 0.3333
-    assert result["per_trade_mean_usd"] == -104.88
-    assert result["per_trade_median_usd"] == -188.04
-    assert result["per_trade_win_rate"] == 0.4177
-    assert result["per_trade_profit_factor"] == 0.537
-    assert result["trial_avg_mean_usd"] == -96.36
-    assert result["trial_avg_median_usd"] == -115.46
-    assert result["trial_avg_p5_usd"] == -260.06
-    assert result["trial_avg_p75_usd"] == -34.3
-    assert result["trial_avg_p95_usd"] == 94.5
-    assert result["trial_pf_median"] == 0.5127
-    assert result["trial_pf_p75"] == 0.8118
-    assert result["trial_net_mean_usd"] == -1437.37
-    assert result["trial_net_median_usd"] == -1579.81
-    assert result["actual_percentile"] == 83.5
-    assert result["trials_beating_actual_pct"] == 16.5
-    # 83.5th percentile: round-8 margin makes this INCONCLUSIVE,
-    # not PASS (gate bias could explain it).
-    assert result["verdict"].startswith("INCONCLUSIVE 75th-90th")
+    assert result["per_trade_mean_usd"] == -41.32
+    assert result["per_trade_median_usd"] == -136.26
+    assert result["per_trade_win_rate"] == 0.4489
+    assert result["per_trade_profit_factor"] == 0.8072
+    assert result["trial_avg_mean_usd"] == -38.99
+    assert result["trial_avg_median_usd"] == -36.46
+    assert result["trial_avg_p5_usd"] == -207.41
+    assert result["trial_avg_p75_usd"] == 23.3
+    assert result["trial_avg_p95_usd"] == 133.6
+    assert result["trial_pf_median"] == 0.8279
+    assert result["trial_pf_p75"] == 1.1374
+    assert result["trial_net_mean_usd"] == -675.64
+    assert result["trial_net_median_usd"] == -632.87
+    assert result["actual_percentile"] == 69.0
+    assert result["trials_beating_actual_pct"] == 31.0
+    assert result["verdict"] == "FAIL <75th percentile (expectancy)"
     text = rb.format_report(result)
-    assert "45.7% placement, information only" in text
-    assert "83.5th percentile of random-trial averages" in text
+    assert "54.5% placement, information only" in text
+    assert "69.0th percentile of random-trial averages" in text
 
 
 def test_pinned_seeded_donchian_baseline_own_bracket():

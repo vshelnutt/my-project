@@ -9,11 +9,10 @@ real orders in ``main._trade_alerts``; this module never places orders.
 
 Bracket mirrored from live MR settings: stop ``STOP_LOSS_PCT`` (0.30%),
 TP1 1 contract at +0.5x target (+0.15%), TP2 1 at +1.0x target
-(+0.30%), runner 1 protected by the fixed stop, or trailing
-``TRAIL_PCT`` after TP2 when live settings enable a trail (live
-``TRAIL_PCT=0`` since 2026-12-19, so the runner rides the fixed stop
-exactly like live; an earlier shadow version substituted a 0.12%
-trail live had off — fixed 2026-12-24). Costs mirror the backtester:
+(+0.30%), runner 1 trailing ``TRAIL_PCT`` (0.12%) armed only
+after BOTH TP1 and TP2 fill (owner spec restored 2026-12-24;
+2026-12-19..24 live TRAIL_PCT was 0 and the runner rode the
+fixed stop). Costs mirror the backtester:
 1-tick adverse slippage on entry and market exits (stop/runner/expiry;
 TP limits fill at their level), $0.62/contract/side commission.
 Documented simplifications vs live fills:

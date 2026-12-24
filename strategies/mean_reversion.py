@@ -32,7 +32,7 @@ PROMOTED_MR = {
     "RSI_OVERBOUGHT": 70.0,
     "STOP_LOSS_PCT": 0.30,
     "TAKE_PROFIT_PCT": 0.30,
-    "TRAIL_PCT": 0.0,
+    "TRAIL_PCT": 0.12,
     "MAX_CONCURRENT_POSITIONS": 2,
     "MAX_CONCURRENT_SAME_SIDE": 1,
     "SESSION_WINDOWS": [["08:50", "11:30"], ["13:30", "14:45"]],
@@ -45,11 +45,12 @@ PROMOTED_MR = {
 }
 
 # Scaled bracket: TP1 1 @ +0.15% (half target), TP2 1 @ +0.30% static,
-# 1 runner on the fixed stop (trail disabled). Anchored off the fill.
+# 1 runner with 0.12% trailing stop armed only after BOTH TP1+TP2 fill
+# (owner spec restored 2026-12-24). Anchored off the fill.
 MR_BRACKET = {
     "stop_pct": 0.30,
     "target_pct": 0.30,
-    "trail_pct": 0.0,
+    "trail_pct": 0.12,
     "dynamic_tp2": False,
 }
 

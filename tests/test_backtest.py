@@ -1078,7 +1078,7 @@ class PromotedValidationTests(unittest.TestCase):
         promoted = promoted_settings(base)
         self.assertEqual((promoted["RSI_OVERSOLD"], promoted["RSI_OVERBOUGHT"]), (30.0, 70.0))
         self.assertEqual((promoted["STOP_LOSS_PCT"], promoted["TAKE_PROFIT_PCT"]), (0.30, 0.30))
-        self.assertEqual(promoted["TRAIL_PCT"], 0.0)
+        self.assertEqual(promoted["TRAIL_PCT"], 0.12)
         self.assertEqual(promoted["MAX_CONCURRENT_POSITIONS"], 2)
         self.assertEqual(promoted["MAX_CONCURRENT_SAME_SIDE"], 1)
         self.assertEqual(promoted["ADX15_MAX_THRESHOLD"], 25.0)
