@@ -416,11 +416,13 @@ class SummarizeTests(unittest.TestCase):
         self.assertEqual(stats["wins"], 2)
         self.assertEqual(stats["losses"], 1)
         self.assertAlmostEqual(stats["win_rate"], 66.67)
-        # MES: 30+60+75=165. MNQ short stop: -10*3*2=-60. M2K: 2.5*5=12.5.
-        self.assertAlmostEqual(stats["net_pnl"], 117.50)
+        # Gross MES 165, MNQ -60, M2K 12.5 = 117.50; net subtracts
+        # $0.62/contract/side commissions (3.72+3.72+1.24=8.68).
+        self.assertAlmostEqual(stats["gross_pnl"], 117.50)
+        self.assertAlmostEqual(stats["net_pnl"], 108.82)
         self.assertEqual((stats["best_symbol"], stats["best_root"]), ("SPY", "MES"))
         self.assertEqual((stats["worst_symbol"], stats["worst_root"]), ("QQQ", "MNQ"))
-        self.assertAlmostEqual(stats["per_symbol"]["SPY"]["net_pnl"], 165.0)
+        self.assertAlmostEqual(stats["per_symbol"]["SPY"]["net_pnl"], 161.28)
 
     def test_open_and_other_day_trades_excluded_from_closed_stats(self):
         trades = self._trades()
@@ -441,7 +443,7 @@ class SummarizeTests(unittest.TestCase):
         trades = [_trade("MES", "LONG", 6000, [{"type": "TP1", "price": 6001, "qty": 1, "pnl": 9.5}], quantity=1)]
         stats = summarize_trades(trades, "2026-12-14")
         self.assertEqual(stats["best_symbol"], "SPY")
-        self.assertAlmostEqual(stats["net_pnl"], 9.5)
+        self.assertAlmostEqual(stats["net_pnl"], 8.26)  # 9.5 - 2*0.62
 
 
 class DiscordTests(unittest.TestCase):
@@ -450,7 +452,7 @@ class DiscordTests(unittest.TestCase):
 
     def test_recap_contains_required_fields(self):
         text = format_discord_recap(self._summary(), "2026-12-14")
-        self.assertIn("Net PnL: $+117.50", text)
+        self.assertIn("Net PnL: $+108.82", text)
         self.assertIn("Win Rate: 66.7%", text)
         self.assertIn("Total Trades: 3", text)
         self.assertIn("Best Symbol: MES (SPY)", text)
@@ -489,7 +491,7 @@ class DiscordTests(unittest.TestCase):
                 self.assertTrue(send_discord_webhook("https://discord.com/api/webhooks/x", png, recap, summary=summary))
             self.assertIn("files[0]", captured["files"])
             payload = json.loads(captured["data"]["payload_json"])
-            self.assertIn("Net PnL: $+117.50", payload["content"])
+            self.assertIn("Net PnL: $+108.82", payload["content"])
             self.assertEqual(payload["embeds"][0]["fields"][0]["name"], "Net PnL")
 
     def test_post_flexible_wrapper_and_failures(self):

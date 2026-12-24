@@ -246,6 +246,17 @@ def normalize_trades(trades) -> list[dict]:
             pnl = round(sum(item["pnl"] for item in exits), 2)
         else:
             pnl = round(_float_or_none(raw.get("pnl")) or 0.0, 2)
+        # Journal pnl is GROSS. Net subtracts commissions: journal
+        # commission field when present, else $0.62/contract/side on
+        # entry + exit qty (Dec 22: -$748.50 gross, -$752.16 IBKR net;
+        # gross alone would miss the $750 kill flag).
+        commission = _float_or_none(
+            _first_value(raw, "commission", "commissions", "commission_usd"))
+        if commission is None:
+            commission = COMMISSION_PER_CONTRACT_SIDE * (
+                (quantity or exited_qty) + (exited_qty or quantity))
+        commission = round(abs(commission), 2)
+        net_pnl = round(pnl - commission, 2)
         normalized.append(
             {
                 "symbol": label,
@@ -260,6 +271,9 @@ def normalize_trades(trades) -> list[dict]:
                 "quantity": quantity,
                 "exits": exits,
                 "pnl": pnl,
+                "gross_pnl": pnl,
+                "commission_usd": commission,
+                "net_pnl": net_pnl,
                 "status": "CLOSED" if closed else "OPEN",
                 "closed": closed,
                 "local_symbol": raw.get("local_symbol"),
@@ -280,6 +294,7 @@ LEG_LABELS = {"MR": "MR (TTF)", "TREND_DONCHIAN": "Donchian",
 # the live kill trips on IBKR daily PnL (incl. commissions/unrealized),
 # so a journal net at/past -$750 flags the day; near-misses can differ.
 DAILY_LOSS_KILL_USD = 750.0
+COMMISSION_PER_CONTRACT_SIDE = 0.62  # shadow/backtest cost model
 
 
 def summarize_trades(trades, for_date=None) -> dict:
@@ -298,23 +313,23 @@ def summarize_trades(trades, for_date=None) -> dict:
             if row["entry_time"] is not None and row["entry_time"].date() == wanted
         ]
     closed = [row for row in rows if row["closed"]]
-    wins = sum(1 for row in closed if row["pnl"] > 0)
-    losses = sum(1 for row in closed if row["pnl"] < 0)
+    wins = sum(1 for row in closed if row["net_pnl"] > 0)
+    losses = sum(1 for row in closed if row["net_pnl"] < 0)
     per_symbol: dict[str, dict] = {}
     for label in TRADE_SYMBOLS:
         entered = [row for row in rows if row["symbol"] == label]
         if not entered:
             continue
         subset = [row for row in entered if row["closed"]]
-        subset_wins = sum(1 for row in subset if row["pnl"] > 0)
-        net = round(sum(row["pnl"] for row in subset), 2)
+        subset_wins = sum(1 for row in subset if row["net_pnl"] > 0)
+        net = round(sum(row["net_pnl"] for row in subset), 2)
         per_symbol[label] = {
             "symbol": label,
             "root": SYMBOLS.get(label, ""),
             "trades": len(entered),
             "closed_trades": len(subset),
             "wins": subset_wins,
-            "losses": sum(1 for row in subset if row["pnl"] < 0),
+            "losses": sum(1 for row in subset if row["net_pnl"] < 0),
             "win_rate": round(subset_wins * 100.0 / len(subset), 2) if subset else 0.0,
             "net_pnl": net,
         }
@@ -329,22 +344,23 @@ def summarize_trades(trades, for_date=None) -> dict:
         if not entered:
             continue
         subset = [row for row in entered if row["closed"]]
-        subset_wins = sum(1 for row in subset if row["pnl"] > 0)
-        gross_win = sum(row["pnl"] for row in subset if row["pnl"] > 0)
-        gross_loss = -sum(row["pnl"] for row in subset if row["pnl"] < 0)
+        subset_wins = sum(1 for row in subset if row["net_pnl"] > 0)
+        gross_win = sum(row["net_pnl"] for row in subset if row["net_pnl"] > 0)
+        gross_loss = -sum(row["net_pnl"] for row in subset if row["net_pnl"] < 0)
         per_leg[leg] = {
             "leg": leg,
             "label": LEG_LABELS[leg],
             "trades": len(entered),
             "closed_trades": len(subset),
             "wins": subset_wins,
-            "losses": sum(1 for row in subset if row["pnl"] < 0),
+            "losses": sum(1 for row in subset if row["net_pnl"] < 0),
             "win_rate": round(subset_wins * 100.0 / len(subset), 2) if subset else 0.0,
-            "net_pnl": round(sum(row["pnl"] for row in subset), 2),
+            "net_pnl": round(sum(row["net_pnl"] for row in subset), 2),
+            "gross_pnl": round(sum(row["gross_pnl"] for row in subset), 2),
             "profit_factor": (round(gross_win / gross_loss, 4)
                               if gross_loss > 0 else None),
         }
-    net_pnl = round(sum(row["pnl"] for row in closed), 2)
+    net_pnl = round(sum(row["net_pnl"] for row in closed), 2)
     kill_switch_day = bool(closed) and net_pnl <= -DAILY_LOSS_KILL_USD
     ranked = sorted(
         (row for row in per_symbol.values() if row["closed_trades"] > 0),
@@ -362,7 +378,8 @@ def summarize_trades(trades, for_date=None) -> dict:
         "wins": wins,
         "losses": losses,
         "win_rate": round(wins * 100.0 / len(closed), 2) if closed else 0.0,
-        "net_pnl": round(sum(row["pnl"] for row in closed), 2),
+        "net_pnl": net_pnl,
+        "gross_pnl": round(sum(row["gross_pnl"] for row in closed), 2),
         "best_symbol": best["symbol"] if best else None,
         "best_root": best["root"] if best else None,
         "best_net_pnl": best["net_pnl"] if best else None,

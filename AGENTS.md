@@ -657,19 +657,34 @@ leg (MR and Donchian reported separately; kill-switch days flagged —
 a Donchian loss tripping the $750 kill truncates that day's MR
 sample). No retuning, no setting kept on <30 trades, before review.
 
-- Sample: ≥30 closed forward trades per leg (MR: shadow 3/3 slice +
-  live; Donchian: live journal). Fewer = extend, no verdict.
-- Profit factor ≥1.25 after costs (slippage + commissions).
-- Beats random entries: actual net >75th percentile of
-  `random_baseline.py` trials (same windows/bracket/costs, seed
-  20261224). Opposite-direction twins do not count as random.
-- Worst realized day > −$750 (kill never breached by one leg alone;
-  realized dollars, incl. stop-market slippage — see
-  `docs/dec22-donchian-stop-audit.md`).
+- Sample: ≥30 closed forward **live journal** trades per leg (MR and
+  Donchian separately). Shadow ledger is separate confluence-slice
+  evidence only — never pooled with live, never the baseline actual
+  (it skips live gates/risk rules). A leg under 30 on Jan 13 =
+  extend the forward test for that leg, **no verdict, no loosening**
+  based on it; the other leg is judged only if it independently
+  reaches 30.
+- Profit factor ≥1.25 **net of costs** (commissions subtracted;
+  journal gross P&L alone never counts).
+- Beats random entries, per leg: actual journal net >75th
+  percentile of `random_baseline.py` trials for that leg — random
+  entry times on the **same days** the leg's actual trades occurred,
+  same trades/day, same long/short sequence, leg's own windows and
+  bracket (MR 08:50–11:30/13:30–14:45 CT 0.30/0.30; Donchian
+  08:45–14:55 CT 0.40/0.60 trail 0.30), same costs, one-position /
+  cooldown / 2-strike / $750-kill simulated, seed 20261224.
+  Opposite-direction twins do not count as random. Percentile is
+  refused under 30 actual trades.
+- Worst realized day > −$750 **net of commissions**, checked **both
+  per leg and combined** (either breaching fails; kill-switch days
+  flagged in EOD on net, e.g. Dec 22 −$748.50 gross / −$752.16 net
+  flags). Realized dollars incl. stop-market slippage — see
+  `docs/dec22-donchian-stop-audit.md`.
 - Decision options only: keep as-is / loosen MR confluence to 2/3
-  (only if 2/3 shadow slice passes all rules above) / kill the
-  failing leg (`STRATEGY_MODE` mr_only or trend_only). Any other
-  change restarts the forward clock.
+  (only if the 2/3 shadow slice itself has ≥30 closed trades and
+  passes PF/net/worst-day rules above, labeled shadow evidence) /
+  kill the failing leg (`STRATEGY_MODE` mr_only or trend_only).
+  Any other change restarts the forward clock.
 
 ## Current Status & Next Steps (2026-12-19)
 

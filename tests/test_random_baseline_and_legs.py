@@ -1,5 +1,12 @@
-"""Random-entry baseline + leg-separated EOD reporting (2026-12-24)."""
+"""Random-entry baseline + leg-separated EOD reporting (2026-12-24).
+
+Round 4: actual = paper journal per leg (not shadow), matched
+days/trades-per-day/long-short sequence, Donchian baseline with own
+windows/bracket, percentile refused under 30 actual trades, kill
+flag on net-of-commission P&L, seeded pinned realistic dataset.
+"""
 import json
+import math
 from datetime import datetime, timedelta
 from zoneinfo import ZoneInfo
 
@@ -9,40 +16,126 @@ from eod_chart import format_discord_recap, summarize_trades
 CT = ZoneInfo("America/Chicago")
 
 
-def _flat_days(n=3, price=28000.0):
+def _realistic_days(n=10):
+    """Deterministic MNQ-like 1m bars: drifting sine + wicks."""
     days = {}
     for d in range(n):
-        day = f"2026-12-{14 + d}"
-        start = datetime(2026, 12, 14 + d, 8, 0, tzinfo=CT)
-        days[day] = [{
-            "time": start + timedelta(minutes=i),
-            "open": price, "high": price + 1, "low": price - 1,
-            "close": price,
-        } for i in range(420)]
+        day = f"2026-12-{7 + d:02d}"
+        start = datetime(2026, 12, 7 + d, 8, 0, tzinfo=CT)
+        bars, price = [], 28000 + 37 * d
+        for i in range(420):
+            drift = 1.8 * math.sin(i / 47 + d) + 0.9 * math.sin(i / 13 + d * 2)
+            o, c = price, price + drift
+            bars.append({
+                "time": start + timedelta(minutes=i), "open": o,
+                "high": max(o, c) + 1.5 + abs(math.sin(i / 7)) * 1.5,
+                "low": min(o, c) - 1.5 - abs(math.cos(i / 9)) * 1.5,
+                "close": c})
+            price = c
+        days[day] = bars
     return days
 
 
-def test_flat_market_random_trades_lose_exactly_costs():
-    result = rb.run_baseline(_flat_days(), trials=20, trades_per_trial=5,
-                             actual_net_usd=0.0)
-    # Per contract: 1-tick entry slip ($0.50) + 1-tick expiry slip
-    # ($0.50) + $1.24 commission round trip = $2.24; x3 = $6.72.
+def _actual(days, leg="MR", net=250.0):
+    return {"leg": leg, "trades": 3 * len(days), "net_usd": net,
+            "days": {day: ["LONG", "SHORT", "LONG"] for day in days}}
+
+
+def test_pinned_seeded_mr_baseline_realistic_dataset():
+    days = _realistic_days()
+    result = rb.run_baseline(days, _actual(days), leg="MR", trials=200)
+    assert result["pooled_trades"] == 2780
+    assert result["per_trade_mean_usd"] == -129.15
+    assert result["per_trade_median_usd"] == -241.41
+    assert result["per_trade_win_rate"] == 0.3853
+    assert result["per_trade_profit_factor"] == 0.4639
+    assert result["trial_net_mean_usd"] == -1795.17
+    assert result["trial_net_median_usd"] == -1679.74
+    assert result["trial_net_p5_usd"] == -4092.02
+    assert result["trial_net_p75_usd"] == -827.43
+    assert result["trial_net_p95_usd"] == 476.6
+    assert result["actual_percentile"] == 94.5
+    assert result["trials_beating_actual_pct"] == 5.5
+    assert result["verdict"] == "PASS >75th percentile"
+    assert result["insufficient_sample"] is False
+
+
+def test_pinned_seeded_donchian_baseline_own_bracket():
+    days = _realistic_days()
+    result = rb.run_baseline(days, _actual(days, "TREND_DONCHIAN"),
+                             leg="TREND_DONCHIAN", trials=200)
+    assert result["pooled_trades"] == 2614
+    assert result["per_trade_mean_usd"] == -58.69
+    assert result["per_trade_win_rate"] == 0.4698
+    assert result["trial_net_median_usd"] == -812.98
+    assert result["actual_percentile"] == 70.0
+    assert result["verdict"] == "FAIL <=75th percentile"
+    # Donchian spec: own window + wider bracket + trail.
+    assert rb.LEGS["TREND_DONCHIAN"]["settings"] == {
+        "STOP_LOSS_PCT": 0.40, "TAKE_PROFIT_PCT": 0.60, "TRAIL_PCT": 0.30}
+
+
+def test_percentile_refused_under_30_actual_trades():
+    days = _realistic_days(3)
+    actual = {"leg": "MR", "trades": 9, "net_usd": 0.0,
+              "days": {day: ["LONG"] * 3 for day in days}}
+    result = rb.run_baseline(days, actual, leg="MR", trials=20)
+    assert result["insufficient_sample"] is True
+    assert "actual_percentile" not in result
+    assert "verdict" not in result
+    text = rb.format_report(result)
+    assert "INSUFFICIENT SAMPLE: n=9" in text
+    assert "percentile of random" not in text
+
+
+def test_zero_actual_trades_no_fake_percentile():
+    result = rb.run_baseline(_realistic_days(2),
+                             {"leg": "MR", "trades": 0, "net_usd": 0.0,
+                              "days": {}}, leg="MR", trials=20)
+    assert "error" in result and "n=0" in result["error"]
+
+
+def test_missing_actual_day_bars_refused_not_substituted():
+    days = _realistic_days(2)
+    actual = {"leg": "MR", "trades": 30, "net_usd": 0.0,
+              "days": {"2026-12-01": ["LONG"] * 30}}
+    result = rb.run_baseline(days, actual, leg="MR", trials=20)
+    assert "error" in result and "2026-12-01" in result["error"]
+
+
+def test_journal_actuals_per_leg_net_of_commissions():
+    journal = [
+        {"strategy": "TREND_DONCHIAN", "status": "CLOSED", "pnl": -748.50,
+         "quantity": 3, "direction": "SHORT",
+         "entry_time": "2026-12-22T09:55:48-05:00",
+         "exits": [{"qty": 3, "pnl": -748.50}]},
+        {"strategy": "MR", "status": "CLOSED", "pnl": 100.0,
+         "quantity": 3, "direction": "LONG", "commission": 3.66,
+         "entry_time": "2026-12-22T10:00:00-06:00",
+         "exits": [{"qty": 3, "pnl": 100.0}]},
+        {"strategy": "MR", "status": "OPEN", "pnl": 50.0, "quantity": 3,
+         "direction": "LONG", "entry_time": "2026-12-22T11:00:00-06:00",
+         "exits": []},
+    ]
+    actuals = rb.journal_actuals(journal)
+    # -748.50 - 0.62*6 = -752.22 net; day is CT date of entry.
+    assert actuals["TREND_DONCHIAN"]["net_usd"] == -752.22
+    assert actuals["TREND_DONCHIAN"]["days"] == {"2026-12-22": ["SHORT"]}
+    assert actuals["MR"]["trades"] == 1
+    assert actuals["MR"]["net_usd"] == 96.34
+
+
+def test_flat_market_random_trade_loses_exactly_costs():
+    day = "2026-12-14"
+    start = datetime(2026, 12, 14, 8, 0, tzinfo=CT)
+    days = {day: [{"time": start + timedelta(minutes=i), "open": 28000.0,
+                   "high": 28001.0, "low": 27999.0, "close": 28000.0}
+                  for i in range(420)]}
+    actual = {"leg": "MR", "trades": 1, "net_usd": 0.0,
+              "days": {day: ["LONG"]}}
+    result = rb.run_baseline(days, actual, leg="MR", trials=20)
+    # 1-tick entry slip + 1-tick expiry slip + $1.24 commission, x3.
     assert result["per_trade_mean_usd"] == -6.72
-    assert result["trial_net_median_usd"] == -33.60
-    assert result["actual_percentile"] == 100.0
-    assert result["trials_beating_actual_pct"] == 0.0
-
-
-def test_baseline_deterministic_seed():
-    a = rb.run_baseline(_flat_days(), trials=10, trades_per_trial=5)
-    b = rb.run_baseline(_flat_days(), trials=10, trades_per_trial=5)
-    assert a == b
-
-
-def test_baseline_no_bars_is_honest_error():
-    assert "error" in rb.run_baseline({})
-    assert "no MNQ bars" in rb.format_report(rb.run_baseline({}),
-                                             {"trades": 0, "net_usd": 0})
 
 
 def test_archive_and_load_roundtrip(tmp_path):
@@ -69,17 +162,29 @@ def _trade(strategy, pnl, when="2026-12-22T09:55:48-05:00"):
     }
 
 
-def test_leg_separated_summary_and_kill_flag():
-    trades = [_trade("TREND_DONCHIAN", -748.50), _trade("MR", -10.0)]
-    summary = summarize_trades(trades, "2026-12-22")
-    assert summary["per_leg"]["TREND_DONCHIAN"]["net_pnl"] == -748.50
-    assert summary["per_leg"]["MR"]["net_pnl"] == -10.0
+def test_kill_flag_on_net_not_gross_dec22():
+    # Dec 22 shape: -$748.50 gross is inside the kill, net of
+    # commissions (-$752.22 at $0.62/side) breaches it -> must flag.
+    summary = summarize_trades([_trade("TREND_DONCHIAN", -748.50)],
+                               "2026-12-22")
+    assert summary["gross_pnl"] == -748.50
+    assert summary["net_pnl"] == -752.22
     assert summary["kill_switch_day"] is True
+    assert summary["per_leg"]["TREND_DONCHIAN"]["net_pnl"] == -752.22
+    assert summary["per_leg"]["TREND_DONCHIAN"]["gross_pnl"] == -748.50
     text = format_discord_recap(summary, "2026-12-22")
-    assert "Leg Donchian: $-748.50" in text
-    assert "Leg MR (TTF): $-10.00" in text
     assert "Kill-switch day" in text
     assert "MR sample that day is truncated" in text
+
+
+def test_leg_separated_summary_net():
+    trades = [_trade("TREND_DONCHIAN", -748.50), _trade("MR", -10.0)]
+    summary = summarize_trades(trades, "2026-12-22")
+    assert summary["per_leg"]["MR"]["net_pnl"] == -13.72
+    assert summary["kill_switch_day"] is True
+    text = format_discord_recap(summary, "2026-12-22")
+    assert "Leg Donchian: $-752.22" in text
+    assert "Leg MR (TTF): $-13.72" in text
 
 
 def test_no_kill_flag_on_normal_day_and_untagged_leg():
@@ -87,5 +192,5 @@ def test_no_kill_flag_on_normal_day_and_untagged_leg():
     del trade["strategy"]
     summary = summarize_trades([trade], "2026-12-22")
     assert summary["kill_switch_day"] is False
-    assert summary["per_leg"]["UNKNOWN"]["net_pnl"] == 120.0
+    assert summary["per_leg"]["UNKNOWN"]["net_pnl"] == 116.28
     assert "Kill-switch" not in format_discord_recap(summary, "2026-12-22")

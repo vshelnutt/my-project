@@ -1,38 +1,46 @@
-"""Random-entry baseline for the MR shadow ledger (2026-12-24 audit).
+"""Random-entry baseline vs REAL paper journal trades, per leg.
 
-An opposite-direction twin is not random: the opposite of a
-mean-reversion entry is a momentum entry and mostly mirrors the
-original. This baseline instead draws RANDOM entry times inside the
-same MR session windows (08:50-11:30, 13:30-14:45 CT), random
-direction, same MNQ 3-contract bracket (stop 0.30%, TP1 +0.15%,
-TP2 +0.30%, runner on the fixed stop while TRAIL_PCT=0), same costs
-(1-tick adverse slippage entry/market exits, $0.62/contract/side),
-resolved by the exact shadow-ledger resolver on completed 1m bars —
-like with like against shadow actuals.
+2026-12-24 audits, rounds 3-4. An opposite-direction twin is not
+random (the opposite of an MR entry is a momentum entry and mostly
+mirrors it), and shadow-ledger trades are not the actual either:
+they skip the ADX/ATR gates, cooldowns, 2-strike and position caps
+the live bot enforces. So:
 
-Risk rules modeled as feasible in a trial: one position at a time
-(a random entry drawn while a prior random trade is still open that
-day is skipped), entries only inside the session windows, expiry
-15:00 CT, and a trial stops taking entries for a day once its
-realized day P&L breaches the $750 daily-loss kill. Cooldown /
-2-strike / basket rank are signal-dependent and not modeled; the
-shadow ledger does not model them either, so the comparison stays
-matched. That limitation is printed with every report.
+- ACTUAL = closed paper journal trades (``trade_journal.json``),
+  split per leg (MR / TREND_DONCHIAN), net of commissions. Shadow
+  ledger is reported separately, labeled, never scored here.
+- Each trial replays the SAME days the actual trades happened, the
+  SAME number of trades per day, the SAME long/short sequence, at
+  random entry times inside that leg's own entry windows, with that
+  leg's own bracket: MR windows 08:50-11:30 / 13:30-14:45 CT,
+  stop 0.30% TP1 +0.15% TP2 +0.30% runner fixed stop; Donchian
+  window 08:45-14:55 CT, stop 0.40% TP1 +0.30% TP2 +0.60% runner
+  trail 0.30%. Same costs (1-tick adverse slippage entry/market
+  exits, $0.62/contract/side), resolved by the shadow-ledger
+  resolver on completed 1m bars.
+- Risk rules simulated in trials, matching live: one position at a
+  time (flat-before-entry), cooldown 5m after a win / 20m after a
+  loss before the next entry, 2-strike directional lockout (two
+  consecutive same-direction losses block that direction for the
+  rest of the day), no entries after the day breaches the $750
+  daily-loss kill. NOT simulated (signal-dependent, stated in every
+  report): ADX/ATR/active-symbol gates and basket ranking — actual
+  journal trades passed those gates, random entries are not
+  gate-filtered, which can bias the baseline either way.
+- Percentile/verdict refused under 30 actual closed trades per leg
+  (pre-registered minimum, AGENTS.md): the report prints n and
+  "insufficient sample" instead. $0 on zero trades is not the
+  100th percentile of anything.
 
-Bars: ``backtest_bars_cache.json`` (multi-day) merged with
-``intraday_bars.json`` (today), QQQ/MNQ only. Whatever days are on
-disk are the sampling universe — the report states the day count so
-a thin cache cannot masquerade as a deep one. Deterministic seed.
+Bars: ``backtest_bars_cache.json`` + ``intraday_bars.json`` +
+``bars_archive/`` (QQQ/MNQ 1m). If bars for an actual trade day are
+missing, the baseline refuses rather than substituting other days.
+Deterministic seed (20261224).
 
 CLI::
 
-    ./venv/bin/python random_baseline.py [--trials 2000] [--seed 20261224]
-        [--trades-per-trial N]   # default: shadow forward closed count
-
-Each trial draws that many random trades; the distribution of trial
-net P&L is compared with the shadow actual net (percentile, share of
-trials beating it). Pooled per-trade stats (mean/median/win%/PF)
-are reported too.
+    ./venv/bin/python random_baseline.py [--leg MR|TREND_DONCHIAN|both]
+        [--trials 2000] [--seed 20261224] [--archive-today]
 """
 
 from __future__ import annotations
@@ -56,15 +64,34 @@ from shadow_ledger import (
 
 CT = ZoneInfo("America/Chicago")
 ROOT = Path(__file__).resolve().parent
-SESSION_WINDOWS = ((dtime(8, 50), dtime(11, 30)), (dtime(13, 30), dtime(14, 45)))
 DAILY_LOSS_KILL_USD = 750.0
 DEFAULT_SEED = 20261224
-SETTINGS = {"STOP_LOSS_PCT": 0.30, "TAKE_PROFIT_PCT": 0.30, "TRAIL_PCT": 0.0}
+MIN_ACTUAL_TRADES = 30
+COOLDOWN_WIN_MINUTES = 5
+COOLDOWN_LOSS_MINUTES = 20
+
+LEGS = {
+    "MR": {
+        "label": "MR (TTF)",
+        "windows": ((dtime(8, 50), dtime(11, 30)),
+                    (dtime(13, 30), dtime(14, 45))),
+        "settings": {"STOP_LOSS_PCT": 0.30, "TAKE_PROFIT_PCT": 0.30,
+                     "TRAIL_PCT": 0.0},
+        "bracket_text": "stop 0.30% TP1 +0.15% TP2 +0.30% runner fixed stop",
+    },
+    "TREND_DONCHIAN": {
+        "label": "Donchian",
+        "windows": ((dtime(8, 45), dtime(14, 55)),),
+        "settings": {"STOP_LOSS_PCT": 0.40, "TAKE_PROFIT_PCT": 0.60,
+                     "TRAIL_PCT": 0.30},
+        "bracket_text": "stop 0.40% TP1 +0.30% TP2 +0.60% runner trail 0.30%",
+    },
+}
 
 
-def _in_window(moment: datetime) -> bool:
+def _in_windows(moment: datetime, windows) -> bool:
     clock = moment.timetz().replace(tzinfo=None)
-    return any(start <= clock <= end for start, end in SESSION_WINDOWS)
+    return any(start <= clock <= end for start, end in windows)
 
 
 ARCHIVE_DIR = ROOT / "bars_archive"
@@ -122,11 +149,72 @@ def load_mnq_bars(paths=None) -> dict[str, list[dict]]:
     days: dict[str, list[dict]] = {}
     for bar in sorted(by_stamp.values(), key=lambda b: b["time"]):
         days.setdefault(bar["time"].date().isoformat(), []).append(bar)
-    return {day: bars for day, bars in days.items()
-            if any(_in_window(bar["time"]) for bar in bars)}
+    return days
 
 
-def _trade_at(day, bars, bar, direction):
+def _trade_net_usd(trade: dict) -> float:
+    """Journal gross P&L minus commissions (actual field if present,
+    else $0.62/contract/side on entry + exit quantity)."""
+    gross = float(trade.get("pnl") or 0.0)
+    for key in ("commission", "commissions", "commission_usd"):
+        if trade.get(key) is not None:
+            return round(gross - abs(float(trade[key])), 2)
+    qty = int(trade.get("quantity") or trade.get("qty") or 0)
+    exit_qty = sum(int(e.get("qty") or e.get("quantity") or 0)
+                   for e in trade.get("exits") or [] if isinstance(e, dict))
+    sides = (qty or exit_qty) + (exit_qty or qty)
+    return round(gross - COMMISSION_PER_CONTRACT_SIDE * sides, 2)
+
+
+def journal_actuals(journal=None) -> dict[str, dict]:
+    """Closed paper journal trades per leg: count, net, day->directions.
+
+    This is THE actual for the baseline. Untagged trades are counted
+    under UNKNOWN and never scored (leg unknown = not evidence).
+    """
+    if journal is None:
+        try:
+            journal = json.loads((ROOT / "trade_journal.json").read_text())
+        except (OSError, ValueError):
+            journal = []
+    rows = journal.get("trades", []) if isinstance(journal, dict) else journal
+    actuals: dict[str, dict] = {}
+    for trade in rows or []:
+        if not isinstance(trade, dict):
+            continue
+        if str(trade.get("status") or "").upper() != "CLOSED":
+            continue
+        leg = str(trade.get("strategy") or "UNKNOWN").strip().upper()
+        try:
+            entered = datetime.fromisoformat(str(trade["entry_time"]))
+        except (KeyError, TypeError, ValueError):
+            continue
+        day = entered.astimezone(CT).date().isoformat()
+        side = str(trade.get("direction") or trade.get("side") or "").upper()
+        direction = "SHORT" if side in ("SELL", "SHORT") else "LONG"
+        bucket = actuals.setdefault(
+            leg, {"leg": leg, "trades": 0, "net_usd": 0.0, "days": {}})
+        bucket["trades"] += 1
+        bucket["net_usd"] = round(bucket["net_usd"] + _trade_net_usd(trade), 2)
+        bucket["days"].setdefault(day, []).append(direction)
+    for leg in LEGS:
+        actuals.setdefault(leg, {"leg": leg, "trades": 0,
+                                 "net_usd": 0.0, "days": {}})
+    return actuals
+
+
+def shadow_actual(ledger=None) -> dict:
+    """Forward closed shadow trades — reported separately, NOT scored
+    against the baseline (shadow skips live gates/risk rules)."""
+    if ledger is None:
+        ledger = load_ledger()
+    done = [e for e in ledger.get("entries", [])
+            if e.get("forward") and e.get("status") in ("closed", "expired")]
+    return {"trades": len(done),
+            "net_usd": round(sum(e.get("pnl_usd") or 0 for e in done), 2)}
+
+
+def _trade_at(day, bars, bar, direction, settings):
     sign = 1.0 if direction == "LONG" else -1.0
     tick = float(FUTURE_TICK.get("MNQ", 0.25))
     ref = bar["close"]
@@ -143,14 +231,14 @@ def _trade_at(day, bars, bar, direction):
             "completed_bars_only": True, "entry_minute_stop_only": True,
             "slippage_ticks": SLIPPAGE_TICKS,
             "commission_per_contract_side": COMMISSION_PER_CONTRACT_SIDE,
-            "trail_pct": 0.0, "risk_rules_modeled": "partial",
+            "trail_pct": settings["TRAIL_PCT"],
+            "risk_rules_modeled": "one-position+cooldown+2-strike+kill",
         },
         "multiplier": float(FUTURE_MULTIPLIER.get("MNQ", 2.0)),
-        "bracket": _bracket(direction, entry_price, SETTINGS),
+        "bracket": _bracket(direction, entry_price, settings),
         "status": "open", "remaining": 3, "legs": [],
         "runner_extreme": None, "last_bar_ct": None, "last_close": None,
     }
-    # Only bars from the entry minute onward can resolve it.
     resolve_entry(entry, [b for b in bars if b["time"] >= bar["time"]],
                   datetime.fromisoformat(day).replace(
                       hour=15, minute=5, tzinfo=CT))
@@ -161,55 +249,88 @@ def _trade_at(day, bars, bar, direction):
     return entry
 
 
-def run_baseline(days, trials=2000, trades_per_trial=30, seed=DEFAULT_SEED,
-                 actual_net_usd=None) -> dict:
-    """Distribution of random-trial net P&L vs the shadow actual.
+def run_baseline(days, actual, leg="MR", trials=2000,
+                 seed=DEFAULT_SEED) -> dict:
+    """Random-entry trials matched to one leg's journal actual.
 
-    A trial walks simulated days (bar days reshuffled, wrapping) and
-    takes random-window entries in time order: one position at a
-    time, no new entries after the day breaches the $750 kill.
+    Same days, same trades/day, same long/short sequence as the
+    actual; random entry times in the leg's windows; leg bracket;
+    one position, cooldown, 2-strike, $750 kill simulated. Refuses
+    percentile/verdict under MIN_ACTUAL_TRADES actual trades, and
+    refuses outright if bars for an actual day are missing (no
+    substituting other days).
     """
-    if not days:
-        return {"error": "no MNQ bars on disk (backtest_bars_cache.json / "
-                         "intraday_bars.json / bars_archive empty for QQQ "
-                         "session windows)"}
+    spec = LEGS[leg]
+    actual_days = actual.get("days") or {}
+    missing = [d for d in sorted(actual_days)
+               if not any(_in_windows(b["time"], spec["windows"])
+                          for b in days.get(d, []))]
+    if missing:
+        return {"leg": leg, "error":
+                f"no {spec['label']} window bars on disk for actual "
+                f"trade day(s) {', '.join(missing)} — baseline refuses "
+                "to substitute other days"}
+    if not actual_days:
+        return {"leg": leg, "error":
+                f"no closed journal {spec['label']} trades yet — "
+                "nothing to compare (n=0, insufficient sample)"}
     rng = random.Random(seed)
-    candidates = {day: [b for b in bars if _in_window(b["time"])]
-                  for day, bars in days.items()}
+    candidates = {day: [b for b in days[day]
+                        if _in_windows(b["time"], spec["windows"])]
+                  for day in actual_days}
     trial_nets, pooled = [], []
-    skipped_open = skipped_kill = 0
+    skipped = {"open": 0, "kill": 0, "strike": 0, "cooldown": 0}
     for _ in range(int(trials)):
-        net, taken = 0.0, 0
-        while taken < int(trades_per_trial):
-            order = sorted(days)
-            rng.shuffle(order)
-            for day in order:
-                if taken >= int(trades_per_trial):
-                    break
-                bars, pool = days[day], candidates[day]
-                if not pool:
+        net = 0.0
+        for day in sorted(actual_days):
+            bars, pool = days[day], candidates[day]
+            open_until = ""
+            earliest = ""  # cooldown gate (ISO stamp)
+            day_pnl = 0.0
+            loss_streak = {"LONG": 0, "SHORT": 0}
+            blocked = set()
+            for direction in actual_days[day]:
+                if day_pnl <= -DAILY_LOSS_KILL_USD:
+                    skipped["kill"] += 1
                     continue
-                draws = sorted(rng.sample(pool, min(4, len(pool))),
-                               key=lambda b: b["time"])
-                open_until, day_pnl = "", 0.0
-                for bar in draws:
-                    if taken >= int(trades_per_trial):
+                if direction in blocked:
+                    skipped["strike"] += 1
+                    continue
+                # Draw only from bars satisfying flat-before-entry and
+                # cooldown; count how much of the window they exclude.
+                gate = max(open_until, earliest)
+                eligible = [b for b in pool
+                            if b["time"].isoformat() >= gate]
+                if gate:
+                    skipped["open" if open_until >= earliest
+                            else "cooldown"] += len(pool) - len(eligible)
+                trade = None
+                for _attempt in range(40):
+                    if not eligible:
                         break
-                    if day_pnl <= -DAILY_LOSS_KILL_USD:
-                        skipped_kill += 1
+                    bar = rng.choice(eligible)
+                    trade = _trade_at(day, bars, bar, direction,
+                                      spec["settings"])
+                    if trade is not None:
                         break
-                    if bar["time"].isoformat() < open_until:
-                        skipped_open += 1
-                        continue
-                    trade = _trade_at(day, bars, bar,
-                                      rng.choice(("LONG", "SHORT")))
-                    if trade is None:
-                        continue
-                    open_until = trade["_close_stamp"]
-                    day_pnl += trade["pnl_usd"]
-                    net += trade["pnl_usd"]
-                    pooled.append(trade["pnl_usd"])
-                    taken += 1
+                if trade is None:
+                    continue
+                close_stamp = trade["_close_stamp"]
+                open_until = close_stamp
+                cooldown = (COOLDOWN_WIN_MINUTES if trade["pnl_usd"] > 0
+                            else COOLDOWN_LOSS_MINUTES)
+                if close_stamp:
+                    earliest = (datetime.fromisoformat(close_stamp)
+                                + timedelta(minutes=cooldown)).isoformat()
+                day_pnl += trade["pnl_usd"]
+                net += trade["pnl_usd"]
+                pooled.append(trade["pnl_usd"])
+                if trade["pnl_usd"] < 0:
+                    loss_streak[direction] += 1
+                    if loss_streak[direction] >= 2:
+                        blocked.add(direction)
+                else:
+                    loss_streak[direction] = 0
         trial_nets.append(round(net, 2))
     trial_nets.sort()
     wins = [p for p in pooled if p > 0]
@@ -219,10 +340,12 @@ def run_baseline(days, trials=2000, trades_per_trial=30, seed=DEFAULT_SEED,
         return trial_nets[min(len(trial_nets) - 1,
                               max(0, int(q * len(trial_nets))))]
 
+    n_actual = int(actual.get("trades") or 0)
     result = {
-        "seed": seed, "trials": len(trial_nets),
-        "trades_per_trial": int(trades_per_trial),
-        "bar_days": len(days), "bar_day_range": [min(days), max(days)],
+        "leg": leg, "seed": seed, "trials": len(trial_nets),
+        "actual_trades": n_actual,
+        "actual_days": len(actual_days),
+        "actual_net_usd": round(float(actual.get("net_usd") or 0), 2),
         "pooled_trades": len(pooled),
         "per_trade_mean_usd": round(statistics.fmean(pooled), 2) if pooled else None,
         "per_trade_median_usd": round(statistics.median(pooled), 2) if pooled else None,
@@ -233,45 +356,41 @@ def run_baseline(days, trials=2000, trades_per_trial=30, seed=DEFAULT_SEED,
         "trial_net_median_usd": round(statistics.median(trial_nets), 2),
         "trial_net_p5_usd": pct(0.05), "trial_net_p25_usd": pct(0.25),
         "trial_net_p75_usd": pct(0.75), "trial_net_p95_usd": pct(0.95),
-        "skipped_while_open": skipped_open, "skipped_after_kill": skipped_kill,
+        "skipped": skipped,
+        "insufficient_sample": n_actual < MIN_ACTUAL_TRADES,
     }
-    if actual_net_usd is not None:
-        result["actual_net_usd"] = round(float(actual_net_usd), 2)
+    if not result["insufficient_sample"]:
+        actual_net = result["actual_net_usd"]
         result["actual_percentile"] = round(
-            100.0 * sum(1 for n in trial_nets if n < actual_net_usd)
+            100.0 * sum(1 for n in trial_nets if n < actual_net)
             / len(trial_nets), 1)
         result["trials_beating_actual_pct"] = round(
-            100.0 * sum(1 for n in trial_nets if n > actual_net_usd)
+            100.0 * sum(1 for n in trial_nets if n > actual_net)
             / len(trial_nets), 1)
+        result["verdict"] = ("PASS >75th percentile"
+                             if result["actual_percentile"] > 75
+                             else "FAIL <=75th percentile")
     return result
 
 
-def shadow_actual(ledger=None) -> dict:
-    """Forward closed shadow trades: count + net (the actual to beat)."""
-    if ledger is None:
-        ledger = load_ledger()
-    done = [e for e in ledger.get("entries", [])
-            if e.get("forward") and e.get("status") in ("closed", "expired")]
-    return {"trades": len(done),
-            "net_usd": round(sum(e.get("pnl_usd") or 0 for e in done), 2)}
-
-
-def format_report(result: dict, actual: dict) -> str:
+def format_report(result: dict, shadow: dict | None = None) -> str:
+    spec = LEGS[result["leg"]]
+    head = (f"Random-entry baseline [{spec['label']}] vs paper journal "
+            f"actual (MNQ, leg windows, matched days/trades-per-day/"
+            f"long-short sequence, {spec['bracket_text']}, 1-tick "
+            f"slippage, $0.62/contract/side, seed {result.get('seed', DEFAULT_SEED)})")
     if result.get("error"):
-        return f"Random-entry baseline: {result['error']}"
+        return f"{head}\n{result['error']}"
     lines = [
-        "Random-entry baseline (MNQ, MR session windows 08:50-11:30 / "
-        "13:30-14:45 CT, random direction, 3-contract bracket "
-        "stop 0.30% TP1 +0.15% TP2 +0.30% runner fixed stop, 1-tick "
-        "slippage, $0.62/contract/side, seed "
-        f"{result['seed']})",
-        f"Bar universe: {result['bar_days']} day(s) "
-        f"{result['bar_day_range'][0]}..{result['bar_day_range'][1]} "
-        "on disk — thin cache = weak baseline, stated not hidden.",
-        f"Trials: {result['trials']} x {result['trades_per_trial']} trades "
-        f"({result['pooled_trades']} pooled; skipped while open "
-        f"{result['skipped_while_open']}, after $750 day kill "
-        f"{result['skipped_after_kill']})",
+        head,
+        f"Actual: {result['actual_trades']} closed journal trade(s) over "
+        f"{result['actual_days']} day(s), net ${result['actual_net_usd']:+.2f} "
+        "after commissions.",
+        f"Trials: {result['trials']} matched replays "
+        f"({result['pooled_trades']} pooled random trades; entries "
+        f"blocked 2-strike {result['skipped']['strike']}, after $750 "
+        f"kill {result['skipped']['kill']}; window bars excluded by "
+        f"open/cooldown gates {result['skipped']['open'] + result['skipped']['cooldown']})",
         f"Per random trade: mean ${result['per_trade_mean_usd']:+.2f} "
         f"median ${result['per_trade_median_usd']:+.2f} "
         f"win {result['per_trade_win_rate'] * 100:.1f}% "
@@ -282,41 +401,57 @@ def format_report(result: dict, actual: dict) -> str:
         f"p25 ${result['trial_net_p25_usd']:+.2f} "
         f"p75 ${result['trial_net_p75_usd']:+.2f} "
         f"p95 ${result['trial_net_p95_usd']:+.2f}",
-        f"Shadow actual: {actual['trades']} forward closed trade(s), "
-        f"net ${actual['net_usd']:+.2f}",
     ]
-    if "actual_percentile" in result:
+    if result["insufficient_sample"]:
+        lines.append(
+            f"INSUFFICIENT SAMPLE: n={result['actual_trades']} actual "
+            f"trades < {MIN_ACTUAL_TRADES} pre-registered minimum — "
+            "no percentile, no verdict. Extend the forward test.")
+    else:
         lines.append(
             f"Actual sits at the {result['actual_percentile']:.1f}th "
             f"percentile of random trials; "
-            f"{result['trials_beating_actual_pct']:.1f}% of random trials "
-            "beat it. Pre-registered bar (AGENTS.md): >75th percentile.")
+            f"{result['trials_beating_actual_pct']:.1f}% of random "
+            f"trials beat it. Verdict: {result['verdict']} "
+            "(pre-registered bar, AGENTS.md).")
+    if shadow is not None:
+        lines.append(
+            f"Shadow ledger (separate, not scored): {shadow['trades']} "
+            f"forward closed, net ${shadow['net_usd']:+.2f} — confluence-"
+            "slice evidence only.")
     lines.append(
-        "Not modeled (either side): cooldown, 2-strike, basket rank, "
-        "ADX/ATR/active-symbol gates. One position at a time and the "
-        "$750 daily kill ARE modeled in trials.")
+        "Simulated both sides: one position, cooldown 5m win/20m loss, "
+        "2-strike lockout, $750 daily kill. Not simulated: ADX/ATR/"
+        "active-symbol gates, basket rank (actual passed them, random "
+        "entries are not gate-filtered).")
     return "\n".join(lines)
 
 
 def main(argv=None) -> int:
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
+    parser.add_argument("--leg", choices=["MR", "TREND_DONCHIAN", "both"],
+                        default="both")
     parser.add_argument("--trials", type=int, default=2000)
     parser.add_argument("--seed", type=int, default=DEFAULT_SEED)
-    parser.add_argument("--trades-per-trial", type=int, default=None,
-                        help="default: shadow forward closed count (min 1)")
     parser.add_argument("--archive-today", action="store_true",
                         help="archive intraday_bars.json, then report")
     args = parser.parse_args(argv)
     if args.archive_today:
         archived = archive_intraday_bars()
         print(f"Archived: {archived}" if archived else "Archive failed")
-    actual = shadow_actual()
-    per_trial = args.trades_per_trial or max(1, actual["trades"])
-    result = run_baseline(load_mnq_bars(), trials=args.trials,
-                          trades_per_trial=per_trial, seed=args.seed,
-                          actual_net_usd=actual["net_usd"])
-    print(format_report(result, actual))
-    return 0 if not result.get("error") else 1
+    days = load_mnq_bars()
+    actuals = journal_actuals()
+    shadow = shadow_actual()
+    legs = list(LEGS) if args.leg == "both" else [args.leg]
+    exit_code = 0
+    for leg in legs:
+        result = run_baseline(days, actuals[leg], leg=leg,
+                              trials=args.trials, seed=args.seed)
+        print(format_report(result, shadow if leg == "MR" else None))
+        print()
+        if result.get("error"):
+            exit_code = 1
+    return exit_code
 
 
 if __name__ == "__main__":
