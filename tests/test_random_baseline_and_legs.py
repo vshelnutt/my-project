@@ -8,10 +8,15 @@ Round 5: blocked entries retry at next allowed time, placed/
 intended ratio reported, verdict refused under 95% placement,
 side sequence sorted by entry time, Donchian window 08:50
 (opening blackout both legs).
+Round 6: verdict is per-trade expectancy (actual avg net $/trade
++ PF vs each trial's own average; pooled set too narrow),
+placement information-only (95% gate would refuse almost any leg
+trading >1/day), retry picks a random allowed bar (not first
+open), minimums enforced in code: >=30 trades AND >=10 days.
 
-TODO (round 5): re-pin these seeded numbers on real archived MNQ
-bars once bars_archive/ holds session days (2026-12-24 archive is
-premarket only); synthetic sine data until then.
+TODO (round 6): re-pin these seeded numbers on real archived MNQ
+bars once bars_archive/ holds full session days (2026-12-24
+archive is premarket only); synthetic sine data until then.
 """
 import json
 import math
@@ -45,7 +50,12 @@ def _realistic_days(n=10):
 
 
 def _actual(days, leg="MR", net=250.0):
+    # 30 trades: 10x +110, 20x -42.50 -> net +250, avg +8.33,
+    # PF 1.2941, win rate 0.3333 (expectancy pins, round 6).
+    assert net == 250.0
+    pnls = [110.0] * 10 + [-42.50] * 20
     return {"leg": leg, "trades": 3 * len(days), "net_usd": net,
+            "pnls": pnls,
             "days": {day: ["LONG", "SHORT", "LONG"] for day in days}}
 
 
@@ -53,39 +63,55 @@ def test_pinned_seeded_mr_baseline_realistic_dataset():
     days = _realistic_days()
     result = rb.run_baseline(days, _actual(days), leg="MR", trials=200)
     # 3 intended trades/day cannot fit under flat-before-reentry
-    # (runner to 15:05 expiry) + $750 kill: placement 46.4%, so
-    # percentile/verdict refused (round 5), numbers still pinned.
-    assert result["pooled_trades"] == 2781
+    # (runner to 15:05 expiry) + $750 kill: placement 45.7%. Round
+    # 6 expectancy verdict still answers (placement info-only);
+    # percentile from each trial's own average, not pooled/totals.
+    assert result["pooled_trades"] == 2741
     assert result["intended_trades"] == 6000
-    assert result["placement_ratio"] == 0.4635
-    assert result["entries_shifted"] == 3223
-    assert result["per_trade_mean_usd"] == -152.72
-    assert result["per_trade_median_usd"] == -258.91
-    assert result["per_trade_win_rate"] == 0.3783
-    assert result["per_trade_profit_factor"] == 0.4156
-    assert result["trial_net_mean_usd"] == -2123.6
-    assert result["trial_net_median_usd"] == -2198.95
-    assert result["trial_net_p5_usd"] == -4638.18
-    assert result["trial_net_p75_usd"] == -1089.41
-    assert result["trial_net_p95_usd"] == 727.0
-    assert result["placement_ok"] is False
-    assert "actual_percentile" not in result
-    assert "verdict" not in result
-    assert "PLACEMENT TOO LOW: placed 2781/6000" in rb.format_report(result)
+    assert result["placement_ratio"] == 0.4568
+    assert result["entries_shifted"] == 3457
+    assert result["actual_per_trade_mean_usd"] == 8.33
+    assert result["actual_profit_factor"] == 1.2941
+    assert result["actual_win_rate"] == 0.3333
+    assert result["per_trade_mean_usd"] == -104.88
+    assert result["per_trade_median_usd"] == -188.04
+    assert result["per_trade_win_rate"] == 0.4177
+    assert result["per_trade_profit_factor"] == 0.537
+    assert result["trial_avg_mean_usd"] == -96.36
+    assert result["trial_avg_median_usd"] == -115.46
+    assert result["trial_avg_p5_usd"] == -260.06
+    assert result["trial_avg_p75_usd"] == -34.3
+    assert result["trial_avg_p95_usd"] == 94.5
+    assert result["trial_pf_median"] == 0.5127
+    assert result["trial_pf_p75"] == 0.8118
+    assert result["trial_net_mean_usd"] == -1437.37
+    assert result["trial_net_median_usd"] == -1579.81
+    assert result["actual_percentile"] == 83.5
+    assert result["trials_beating_actual_pct"] == 16.5
+    assert result["verdict"] == "PASS >75th percentile (expectancy)"
+    text = rb.format_report(result)
+    assert "45.7% placement, information only" in text
+    assert "83.5th percentile of random-trial averages" in text
 
 
 def test_pinned_seeded_donchian_baseline_own_bracket():
     days = _realistic_days()
     result = rb.run_baseline(days, _actual(days, "TREND_DONCHIAN"),
                              leg="TREND_DONCHIAN", trials=200)
-    assert result["pooled_trades"] == 2682
+    assert result["pooled_trades"] == 2637
     assert result["intended_trades"] == 6000
-    assert result["placement_ratio"] == 0.447
-    assert result["per_trade_mean_usd"] == -70.87
-    assert result["per_trade_win_rate"] == 0.4638
-    assert result["trial_net_median_usd"] == -900.59
-    assert result["placement_ok"] is False
-    assert "verdict" not in result
+    assert result["placement_ratio"] == 0.4395
+    assert result["actual_per_trade_mean_usd"] == 8.33
+    assert result["actual_profit_factor"] == 1.2941
+    assert result["per_trade_mean_usd"] == -50.16
+    assert result["per_trade_win_rate"] == 0.4839
+    assert result["trial_avg_mean_usd"] == -42.12
+    assert result["trial_avg_median_usd"] == -63.16
+    assert result["trial_avg_p75_usd"] == 77.8
+    assert result["trial_pf_median"] == 0.7744
+    assert result["trial_net_median_usd"] == -822.01
+    assert result["actual_percentile"] == 62.5
+    assert result["verdict"] == "FAIL <=75th percentile (expectancy)"
     # Donchian spec: own window (08:50 start, opening blackout
     # applies to both legs) + wider bracket + trail.
     assert rb.LEGS["TREND_DONCHIAN"]["windows"][0][0].hour == 8
@@ -100,9 +126,8 @@ def test_one_trade_per_day_places_fully_and_verdicts():
               "days": {day: ["LONG"] for day in days}}
     result = rb.run_baseline(days, actual, leg="MR", trials=200)
     assert result["placement_ratio"] == 1.0
-    assert result["placement_ok"] is True
-    assert "actual_percentile" in result
-    assert "verdict" in result
+    assert result["actual_percentile"] == 83.5
+    assert result["verdict"] == "PASS >75th percentile (expectancy)"
 
 
 def test_side_sequence_sorted_by_entry_time_not_file_order():
@@ -132,7 +157,25 @@ def test_percentile_refused_under_30_actual_trades():
     assert "verdict" not in result
     text = rb.format_report(result)
     assert "INSUFFICIENT SAMPLE: n=9" in text
-    assert "percentile of random" not in text
+    assert "minimums 30 trades and 10 days" in text
+    assert "percentile of random-trial" not in text
+
+
+def test_percentile_refused_under_10_actual_days():
+    # 30 trades but only 5 days: round 6 enforces the 10-day
+    # minimum in code, not just AGENTS.md.
+    days = _realistic_days(5)
+    actual = {"leg": "MR", "trades": 30, "net_usd": 250.0,
+              "pnls": [110.0] * 10 + [-42.50] * 20,
+              "days": {day: ["LONG", "SHORT", "LONG"] * 2
+                       for day in days}}
+    result = rb.run_baseline(days, actual, leg="MR", trials=20)
+    assert result["actual_days"] == 5
+    assert result["insufficient_sample"] is True
+    assert "actual_percentile" not in result
+    assert "verdict" not in result
+    assert "INSUFFICIENT SAMPLE: n=30 actual trades over 5 day(s)" \
+        in rb.format_report(result)
 
 
 def test_zero_actual_trades_no_fake_percentile():
@@ -170,6 +213,8 @@ def test_journal_actuals_per_leg_net_of_commissions():
     assert actuals["TREND_DONCHIAN"]["days"] == {"2026-12-22": ["SHORT"]}
     assert actuals["MR"]["trades"] == 1
     assert actuals["MR"]["net_usd"] == 96.34
+    assert actuals["MR"]["pnls"] == [96.34]
+    assert actuals["TREND_DONCHIAN"]["pnls"] == [-752.22]
 
 
 def test_flat_market_random_trade_loses_exactly_costs():

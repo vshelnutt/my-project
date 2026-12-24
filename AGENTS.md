@@ -668,19 +668,26 @@ sample). No retuning, no setting kept on <30 trades, before review.
   both minimums.
 - Profit factor ≥1.25 **net of costs** (commissions subtracted;
   journal gross P&L alone never counts).
-- Beats random entries, per leg: actual journal net >75th
-  percentile of `random_baseline.py` trials for that leg — random
+- Beats random entries, per leg, on **per-trade expectancy**
+  (2026-12-24 round 6): actual average net $/trade after costs
+  >75th percentile of `random_baseline.py` trials for that leg,
+  percentile built from **each trial's own average** net $/trade
+  (never pooled trades, never trial totals — totals shrink toward
+  zero when risk rules block entries and flatter the actual);
+  actual PF reported against the trial PF distribution. Random
   entry times on the **same days** the leg's actual trades occurred,
   same trades/day, same long/short sequence (entry-time order),
   leg's own windows and bracket (MR 08:50–11:30/13:30–14:45 CT
   0.30/0.30; Donchian 08:50–14:55 CT — opening blackout applies to
   both legs — 0.40/0.60 trail 0.30), same costs, one-position /
-  cooldown / 2-strike / $750-kill simulated, seed 20261224.
-  Blocked random entries retry at the next allowed time same day;
-  kill/2-strike/runner-to-expiry may make the matched count
-  unplaceable, counted unplaced. Percentile is refused under 30
-  actual trades, under 10 actual
-  days, or under 95% placed/intended random trades.
+  cooldown / 2-strike / $750-kill simulated on the random side,
+  seed 20261224. Blocked random entries retry at a **random**
+  allowed bar same day; kill/2-strike/runner-to-expiry may make
+  the matched count unplaceable, counted unplaced — placed/
+  intended placement is reported for information only and does
+  **not** gate the verdict (a 95% placement gate would refuse
+  almost any leg trading >1/day). Percentile/verdict refused in
+  code under 30 actual trades or under 10 distinct actual days.
   Opposite-direction twins do not count as random.
 - Worst realized day > −$750 **net of commissions**, checked **both
   per leg and combined** (either breaching fails; kill-switch days
@@ -690,10 +697,12 @@ sample). No retuning, no setting kept on <30 trades, before review.
 - Decision options only: keep as-is / loosen MR confluence to 2/3
   (only if the 2/3 shadow slice itself has ≥30 closed trades over
   ≥10 distinct days, passes PF/net/worst-day rules above, **and
-  beats the random-entry baseline** under the same matched method
-  applied to the shadow slice — same days/trades-per-day/side
-  sequence, MR windows/bracket/costs/risk rules, >75th percentile,
-  ≥95% placement; labeled shadow evidence) /
+  beats the random-entry baseline** under the same matched
+  expectancy method applied to the shadow slice — same
+  days/trades-per-day/side sequence, MR windows/bracket/costs/
+  risk rules, actual avg net $/trade >75th percentile of
+  per-trial averages, placement information-only; labeled shadow
+  evidence) /
   kill the failing leg (`STRATEGY_MODE` mr_only or trend_only).
   Any other change restarts the forward clock.
 

@@ -1,6 +1,6 @@
 """Random-entry baseline vs REAL paper journal trades, per leg.
 
-2026-12-24 audits, rounds 3-5. An opposite-direction twin is not
+2026-12-24 audits, rounds 3-6. An opposite-direction twin is not
 random (the opposite of an MR entry is a momentum entry and mostly
 mirrors it), and shadow-ledger trades are not the actual either:
 they skip the ADX/ATR gates, cooldowns, 2-strike and position caps
@@ -28,21 +28,32 @@ the live bot enforces. So:
   report): ADX/ATR/active-symbol gates and basket ranking — actual
   journal trades passed those gates, random entries are not
   gate-filtered, which can bias the baseline either way.
-- Percentile/verdict refused under 30 actual closed trades per leg
-  (pre-registered minimum, AGENTS.md): the report prints n and
-  "insufficient sample" instead. $0 on zero trades is not the
+- Percentile/verdict refused under 30 actual closed trades OR
+  under 10 distinct actual days per leg (pre-registered minimums,
+  AGENTS.md, enforced in code round 6): the report prints n/days
+  and "insufficient sample" instead. $0 on zero trades is not the
   100th percentile of anything.
+- Verdict is per-trade expectancy (round 6), not trial totals:
+  actual average net $/trade after costs (and actual profit
+  factor) vs the random side, percentile built from each trial's
+  OWN average net $/trade — a pooled set of every random trade is
+  far too narrow. Trial totals shrink toward zero when risk rules
+  block entries, which flatters the actual; per-trade averages do
+  not. Risk rules still filter the random side exactly as live.
 - Blocked random entries are retried, not dropped (round 5):
   dropping trades blocked by cooldown/open-position shrinks the
-  random sample toward zero and flatters the actual. A drawn entry
-  blocked by an open position or cooldown shifts to the next
-  allowed bar same day. Kill and 2-strike are day-terminal live
-  (no allowed time remains that day), and a runner held to the
-  15:05 expiry blocks later entries under flat-before-reentry, so
-  a day with several actual trades may truly not fit that many
-  random trades; those count as unplaced. Placed/intended ratio is
-  always reported, and percentile/verdict are refused under 95%
-  placement rather than comparing against a shrunken baseline.
+  random sample and flatters the actual. A drawn entry blocked by
+  an open position or cooldown shifts to a random allowed bar
+  same day (round 6: random, not the first open bar, so retried
+  entries do not bunch up right when a cooldown ends). Kill and
+  2-strike are day-terminal live (no allowed time remains that
+  day), and a runner held to the 15:05 expiry blocks later
+  entries under flat-before-reentry, so a day with several actual
+  trades may truly not fit that many random trades; those count
+  as unplaced. Placed/intended ratio is reported for information
+  only — with an expectancy verdict the trade count no longer
+  gates the comparison (round 5's 95% placement refusal would
+  refuse almost any leg trading more than once a day).
 
 Bars: ``backtest_bars_cache.json`` + ``intraday_bars.json`` +
 ``bars_archive/`` (QQQ/MNQ 1m). If bars for an actual trade day are
@@ -79,9 +90,9 @@ ROOT = Path(__file__).resolve().parent
 DAILY_LOSS_KILL_USD = 750.0
 DEFAULT_SEED = 20261224
 MIN_ACTUAL_TRADES = 30
+MIN_ACTUAL_DAYS = 10
 COOLDOWN_WIN_MINUTES = 5
 COOLDOWN_LOSS_MINUTES = 20
-MIN_PLACEMENT_RATIO = 0.95
 
 LEGS = {
     "MR": {
@@ -182,7 +193,8 @@ def _trade_net_usd(trade: dict) -> float:
 
 
 def journal_actuals(journal=None) -> dict[str, dict]:
-    """Closed paper journal trades per leg: count, net, day->directions.
+    """Closed paper journal trades per leg: count, net, per-trade
+    net list (expectancy/PF), day->directions.
 
     This is THE actual for the baseline. Untagged trades are counted
     under UNKNOWN and never scored (leg unknown = not evidence).
@@ -208,9 +220,12 @@ def journal_actuals(journal=None) -> dict[str, dict]:
         side = str(trade.get("direction") or trade.get("side") or "").upper()
         direction = "SHORT" if side in ("SELL", "SHORT") else "LONG"
         bucket = actuals.setdefault(
-            leg, {"leg": leg, "trades": 0, "net_usd": 0.0, "days": {}})
+            leg, {"leg": leg, "trades": 0, "net_usd": 0.0,
+                  "pnls": [], "days": {}})
         bucket["trades"] += 1
-        bucket["net_usd"] = round(bucket["net_usd"] + _trade_net_usd(trade), 2)
+        net = _trade_net_usd(trade)
+        bucket["pnls"].append(net)
+        bucket["net_usd"] = round(bucket["net_usd"] + net, 2)
         # Side sequence must follow entry-time order, not journal
         # file order (round 5); sorted below.
         bucket["days"].setdefault(day, []).append((entered, direction))
@@ -220,7 +235,7 @@ def journal_actuals(journal=None) -> dict[str, dict]:
             for day, entries in bucket["days"].items()}
     for leg in LEGS:
         actuals.setdefault(leg, {"leg": leg, "trades": 0,
-                                 "net_usd": 0.0, "days": {}})
+                                 "net_usd": 0.0, "pnls": [], "days": {}})
     return actuals
 
 
@@ -276,7 +291,8 @@ def _simulate_day(day, bars, pool, directions, settings, rng):
     counts intended trades that could not place, by reason (kill /
     strike are day-terminal live; open/cooldown means no allowed
     bar remained that day); shifted counts drawn entries retried
-    at the next allowed time."""
+    at a random allowed bar (seeded rng, round 6 — first-open-bar
+    retries bunch entries right when a cooldown ends)."""
     pnls = []
     skipped = {"open": 0, "kill": 0, "strike": 0, "cooldown": 0}
     shifted = 0
@@ -295,8 +311,9 @@ def _simulate_day(day, bars, pool, directions, settings, rng):
         gate = max(open_until, earliest)
         bar = rng.choice(pool)
         if bar["time"].isoformat() < gate:
-            # Retry at the next allowed time same day instead of
-            # dropping the trade.
+            # Retry at a random allowed bar same day instead of
+            # dropping the trade (not eligible[0]: first-open-bar
+            # retries bunch up right when a cooldown ends).
             shifted += 1
             eligible = [b for b in pool
                         if b["time"].isoformat() >= gate]
@@ -304,7 +321,7 @@ def _simulate_day(day, bars, pool, directions, settings, rng):
                 skipped["open" if open_until >= earliest
                         else "cooldown"] += 1
                 continue
-            bar = eligible[0]
+            bar = rng.choice(eligible)
         trade = _trade_at(day, bars, bar, direction, settings)
         attempts = 0
         while trade is None and attempts < 40:
@@ -336,6 +353,14 @@ def _simulate_day(day, bars, pool, directions, settings, rng):
     return pnls, skipped, shifted
 
 
+def _profit_factor(pnls):
+    """Gross wins / gross losses; None with no losses (undefined,
+    never faked as a big number)."""
+    wins = sum(p for p in pnls if p > 0)
+    losses = -sum(p for p in pnls if p < 0)
+    return round(wins / losses, 4) if losses else None
+
+
 def run_baseline(days, actual, leg="MR", trials=2000,
                  seed=DEFAULT_SEED) -> dict:
     """Random-entry trials matched to one leg's journal actual.
@@ -343,11 +368,14 @@ def run_baseline(days, actual, leg="MR", trials=2000,
     Same days, same trades/day, same long/short sequence as the
     actual; random entry times in the leg's windows; leg bracket;
     one position, cooldown, 2-strike, $750 kill simulated. Blocked
-    entries retry at the next allowed time same day (see module
-    docstring). Refuses percentile/verdict under MIN_ACTUAL_TRADES
-    actual trades or under MIN_PLACEMENT_RATIO placement, and
-    refuses outright if bars for an actual day are missing (no
-    substituting other days).
+    entries retry at a random allowed bar same day (see module
+    docstring). Verdict is per-trade expectancy: actual average
+    net $/trade vs each trial's own average (percentile), actual
+    PF reported against the trial PF distribution; placement is
+    information only. Refuses percentile/verdict under
+    MIN_ACTUAL_TRADES actual trades or MIN_ACTUAL_DAYS distinct
+    actual days, and refuses outright if bars for an actual day
+    are missing (no substituting other days).
     """
     spec = LEGS[leg]
     actual_days = actual.get("days") or {}
@@ -367,12 +395,12 @@ def run_baseline(days, actual, leg="MR", trials=2000,
     candidates = {day: [b for b in days[day]
                         if _in_windows(b["time"], spec["windows"])]
                   for day in actual_days}
-    trial_nets, pooled = [], []
+    trial_nets, trial_avgs, trial_pfs, pooled = [], [], [], []
     skipped = {"open": 0, "kill": 0, "strike": 0, "cooldown": 0}
     intended_per_trial = sum(len(v) for v in actual_days.values())
     shifted_total = 0
     for _ in range(int(trials)):
-        net = 0.0
+        trial_pnls = []
         for day in sorted(actual_days):
             pnls, day_skipped, shifted = _simulate_day(
                 day, days[day], candidates[day], actual_days[day],
@@ -380,26 +408,49 @@ def run_baseline(days, actual, leg="MR", trials=2000,
             for key in skipped:
                 skipped[key] += day_skipped[key]
             shifted_total += shifted
-            net += sum(pnls)
-            pooled.extend(pnls)
-        trial_nets.append(round(net, 2))
+            trial_pnls.extend(pnls)
+        pooled.extend(trial_pnls)
+        trial_nets.append(round(sum(trial_pnls), 2))
+        if trial_pnls:
+            # Each trial's OWN average — the expectancy percentile
+            # is built from these, never from the pooled set
+            # (pooled is far too narrow).
+            trial_avgs.append(statistics.fmean(trial_pnls))
+            pf = _profit_factor(trial_pnls)
+            if pf is not None:
+                trial_pfs.append(pf)
     intended_trades = intended_per_trial * int(trials)
     placement_ratio = (len(pooled) / intended_trades
                        if intended_trades else 0.0)
     trial_nets.sort()
+    trial_avgs.sort()
+    trial_pfs.sort()
     wins = [p for p in pooled if p > 0]
-    losses = [p for p in pooled if p < 0]
 
-    def pct(q):
-        return trial_nets[min(len(trial_nets) - 1,
-                              max(0, int(q * len(trial_nets))))]
+    def pct(sorted_vals, q):
+        if not sorted_vals:
+            return None
+        return sorted_vals[min(len(sorted_vals) - 1,
+                               max(0, int(q * len(sorted_vals))))]
 
     n_actual = int(actual.get("trades") or 0)
+    n_days = len(actual_days)
+    actual_pnls = [float(p) for p in actual.get("pnls") or []]
+    actual_net = round(float(actual.get("net_usd") or 0), 2)
+    actual_avg = (round(statistics.fmean(actual_pnls), 2)
+                  if actual_pnls else
+                  round(actual_net / n_actual, 2) if n_actual else None)
     result = {
         "leg": leg, "seed": seed, "trials": len(trial_nets),
+        "trials_with_trades": len(trial_avgs),
         "actual_trades": n_actual,
-        "actual_days": len(actual_days),
-        "actual_net_usd": round(float(actual.get("net_usd") or 0), 2),
+        "actual_days": n_days,
+        "actual_net_usd": actual_net,
+        "actual_per_trade_mean_usd": actual_avg,
+        "actual_profit_factor": _profit_factor(actual_pnls),
+        "actual_win_rate": (
+            round(sum(1 for p in actual_pnls if p > 0)
+                  / len(actual_pnls), 4) if actual_pnls else None),
         "pooled_trades": len(pooled),
         "intended_trades": intended_trades,
         "placement_ratio": round(placement_ratio, 4),
@@ -407,27 +458,44 @@ def run_baseline(days, actual, leg="MR", trials=2000,
         "per_trade_mean_usd": round(statistics.fmean(pooled), 2) if pooled else None,
         "per_trade_median_usd": round(statistics.median(pooled), 2) if pooled else None,
         "per_trade_win_rate": round(len(wins) / len(pooled), 4) if pooled else None,
-        "per_trade_profit_factor": (
-            round(sum(wins) / -sum(losses), 4) if losses else None),
+        "per_trade_profit_factor": _profit_factor(pooled),
+        "trial_avg_mean_usd": (
+            round(statistics.fmean(trial_avgs), 2) if trial_avgs else None),
+        "trial_avg_median_usd": (
+            round(statistics.median(trial_avgs), 2) if trial_avgs else None),
+        "trial_avg_p5_usd": (
+            round(pct(trial_avgs, 0.05), 2) if trial_avgs else None),
+        "trial_avg_p25_usd": (
+            round(pct(trial_avgs, 0.25), 2) if trial_avgs else None),
+        "trial_avg_p75_usd": (
+            round(pct(trial_avgs, 0.75), 2) if trial_avgs else None),
+        "trial_avg_p95_usd": (
+            round(pct(trial_avgs, 0.95), 2) if trial_avgs else None),
+        "trial_pf_median": (
+            round(statistics.median(trial_pfs), 4) if trial_pfs else None),
+        "trial_pf_p75": (
+            round(pct(trial_pfs, 0.75), 4) if trial_pfs else None),
         "trial_net_mean_usd": round(statistics.fmean(trial_nets), 2),
         "trial_net_median_usd": round(statistics.median(trial_nets), 2),
-        "trial_net_p5_usd": pct(0.05), "trial_net_p25_usd": pct(0.25),
-        "trial_net_p75_usd": pct(0.75), "trial_net_p95_usd": pct(0.95),
+        "trial_net_p5_usd": pct(trial_nets, 0.05),
+        "trial_net_p25_usd": pct(trial_nets, 0.25),
+        "trial_net_p75_usd": pct(trial_nets, 0.75),
+        "trial_net_p95_usd": pct(trial_nets, 0.95),
         "skipped": skipped,
-        "insufficient_sample": n_actual < MIN_ACTUAL_TRADES,
-        "placement_ok": placement_ratio >= MIN_PLACEMENT_RATIO,
+        "insufficient_sample": (n_actual < MIN_ACTUAL_TRADES
+                                or n_days < MIN_ACTUAL_DAYS),
     }
-    if not result["insufficient_sample"] and result["placement_ok"]:
-        actual_net = result["actual_net_usd"]
+    if not result["insufficient_sample"] and trial_avgs \
+            and actual_avg is not None:
         result["actual_percentile"] = round(
-            100.0 * sum(1 for n in trial_nets if n < actual_net)
-            / len(trial_nets), 1)
+            100.0 * sum(1 for a in trial_avgs if a < actual_avg)
+            / len(trial_avgs), 1)
         result["trials_beating_actual_pct"] = round(
-            100.0 * sum(1 for n in trial_nets if n > actual_net)
-            / len(trial_nets), 1)
-        result["verdict"] = ("PASS >75th percentile"
+            100.0 * sum(1 for a in trial_avgs if a > actual_avg)
+            / len(trial_avgs), 1)
+        result["verdict"] = ("PASS >75th percentile (expectancy)"
                              if result["actual_percentile"] > 75
-                             else "FAIL <=75th percentile")
+                             else "FAIL <=75th percentile (expectancy)")
     return result
 
 
@@ -443,44 +511,49 @@ def format_report(result: dict, shadow: dict | None = None) -> str:
         head,
         f"Actual: {result['actual_trades']} closed journal trade(s) over "
         f"{result['actual_days']} day(s), net ${result['actual_net_usd']:+.2f} "
-        "after commissions.",
+        f"after commissions; expectancy "
+        f"${result['actual_per_trade_mean_usd']:+.2f}/trade, "
+        f"PF {result['actual_profit_factor']}.",
         f"Trials: {result['trials']} matched replays "
         f"(placed {result['pooled_trades']}/{result['intended_trades']} "
-        f"intended random trades = {result['placement_ratio'] * 100:.1f}%; "
-        f"{result['entries_shifted']} blocked entries retried at "
-        f"next allowed time; unplaced: 2-strike "
+        f"intended random trades = {result['placement_ratio'] * 100:.1f}% "
+        f"placement, information only; "
+        f"{result['entries_shifted']} blocked entries retried at a "
+        f"random allowed bar; unplaced: 2-strike "
         f"{result['skipped']['strike']}, after $750 kill "
         f"{result['skipped']['kill']}, no allowed bar left "
         f"{result['skipped']['open'] + result['skipped']['cooldown']})",
-        f"Per random trade: mean ${result['per_trade_mean_usd']:+.2f} "
+        f"Per random trade (pooled, info): mean "
+        f"${result['per_trade_mean_usd']:+.2f} "
         f"median ${result['per_trade_median_usd']:+.2f} "
         f"win {result['per_trade_win_rate'] * 100:.1f}% "
         f"PF {result['per_trade_profit_factor']}",
-        f"Trial net: mean ${result['trial_net_mean_usd']:+.2f} "
-        f"median ${result['trial_net_median_usd']:+.2f} "
-        f"p5 ${result['trial_net_p5_usd']:+.2f} "
-        f"p25 ${result['trial_net_p25_usd']:+.2f} "
-        f"p75 ${result['trial_net_p75_usd']:+.2f} "
-        f"p95 ${result['trial_net_p95_usd']:+.2f}",
+        f"Trial expectancy (each trial's own avg $/trade): mean "
+        f"${result['trial_avg_mean_usd']:+.2f} "
+        f"median ${result['trial_avg_median_usd']:+.2f} "
+        f"p5 ${result['trial_avg_p5_usd']:+.2f} "
+        f"p25 ${result['trial_avg_p25_usd']:+.2f} "
+        f"p75 ${result['trial_avg_p75_usd']:+.2f} "
+        f"p95 ${result['trial_avg_p95_usd']:+.2f}; "
+        f"trial PF median {result['trial_pf_median']} "
+        f"p75 {result['trial_pf_p75']}",
     ]
     if result["insufficient_sample"]:
         lines.append(
             f"INSUFFICIENT SAMPLE: n={result['actual_trades']} actual "
-            f"trades < {MIN_ACTUAL_TRADES} pre-registered minimum — "
+            f"trades over {result['actual_days']} day(s); minimums "
+            f"{MIN_ACTUAL_TRADES} trades and {MIN_ACTUAL_DAYS} days — "
             "no percentile, no verdict. Extend the forward test.")
-    elif not result["placement_ok"]:
+    elif "actual_percentile" not in result:
         lines.append(
-            f"PLACEMENT TOO LOW: placed {result['pooled_trades']}/"
-            f"{result['intended_trades']} intended random trades "
-            f"({result['placement_ratio'] * 100:.1f}% < "
-            f"{MIN_PLACEMENT_RATIO * 100:.0f}%) — day schedules could "
-            "not fit the matched trade count under kill/cooldown/"
-            "2-strike rules, so the baseline would shrink toward "
-            "zero. No percentile, no verdict.")
+            "No random trial placed a trade — no percentile, "
+            "no verdict.")
     else:
         lines.append(
-            f"Actual sits at the {result['actual_percentile']:.1f}th "
-            f"percentile of random trials; "
+            f"Actual expectancy "
+            f"${result['actual_per_trade_mean_usd']:+.2f}/trade sits at "
+            f"the {result['actual_percentile']:.1f}th percentile of "
+            f"random-trial averages; "
             f"{result['trials_beating_actual_pct']:.1f}% of random "
             f"trials beat it. Verdict: {result['verdict']} "
             "(pre-registered bar, AGENTS.md).")
