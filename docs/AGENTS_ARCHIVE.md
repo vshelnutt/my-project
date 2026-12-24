@@ -72,3 +72,41 @@ unchanged; no orders from shadow signals. Tests
 isolation. Local commit 4ea8a4b on the Muse VM (push auth unavailable
 there); Ember prompt 3 written for the friend's PC. Judge after
 ~2-3 weeks of sessions.
+
+## 2026-12-24 — Grok audit bugs: journal double-count + shadow forming bars
+
+Both claims verified true and fixed; no settings/strategy change,
+paper only. Tests 556 passed (4 new regressions). Pushed to
+vshelnutt/my-project main as 05bfc2b.
+
+1. Restart journaling double-count: live exits (`_record_journal_exit`)
+   stored no exec ID, so `_reconcile_journal_exits` dedupe (exec-ID
+   only) re-journaled a TP1 that had filled while the scanner was up
+   and dropped a stop contract — a loss could record as a win,
+   corrupting cooldown/2-strike/review. Fix: live exits persist the
+   IBKR exec ID from the filled order trade where available
+   (`_trade_exec_id`, TP1/TP2/STOP/RUNNER paths), and reconcile first
+   claims fills already journaled live (classified kind + price
+   tolerance, qty-consumed) so legacy exits without exec IDs cannot
+   double-count either. Regression: short 3, live TP1, stop x2 while
+   down = TP1/STOP/STOP, -$370 (bug gave TP1/TP1/STOP, +$64).
+2. Shadow ledger forming bars: `resolve_entry` watermarked the
+   still-forming 1m bar from the keepUpToDate frame, missing its
+   final high/low. Fix: completed bars only (open + 1m <= now),
+   forming bar rechecked next cycle. Sub-claims: runner used a
+   substituted 0.12% trail while live TRAIL_PCT=0 (fixed — live value
+   as-is, runner rides fixed stop; trail only when enabled); no
+   slippage/fees (fixed — 1-tick adverse entry/market exits,
+   $0.62/contract/side, backtester cost model; bracket anchors off
+   slipped entry); entry timing is the forming-1m reference price
+   with resolution from the first bar opening after the alert
+   (entry-bar remainder unresolved — labeled, matches live trigger);
+   risk rules (cooldown/2-strike/daily kill/same-side cap/basket)
+   remain unmodeled by design and are now labeled in the entry
+   `assumptions` stamp + summary output. Pre-2026-12-24 entries have
+   no stamp and resolved under old rules — judge separately.
+3. Live signals vs backtest (reported, not changed): live 1m RSI/
+   reference price intentionally read the forming 1m bar
+   (`signals.select_bar_index`: 1m = -1, 3m/5m = last closed), while
+   the backtester uses completed bars and next-open fills. Changing
+   live to closed-1m is a strategy/behavior change needing user OK.
