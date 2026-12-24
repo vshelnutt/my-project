@@ -693,13 +693,18 @@ sample). No retuning, no setting kept on <30 trades, before review.
   code under 30 actual trades or under 10 distinct actual days
   (only days with trades count; empty days do not pad), and on
   inconsistent actual input (per-trade P&L count / day directions
-  / net must match trade count). Gate effect (rounds 7–8): ADX/ATR/
-  basket-rank gates are **not** applied to random entries —
-  expected to bias the actual percentile **upward**, size unknown;
-  the >90th PASS margin above is the pre-registered compensation.
-  Live gate state (ADX15/ATR15%/basket rank per minute) is archived
-  daily from 2026-12-24 (`gate_state` in `bars_archive/` files) so
-  a future baseline can draw gate-passing bars only. Baseline
+  / net must match trade count). Gate effect (rounds 7–9): live
+  gate state (ADX15/ATR15%/basket rank per minute) is archived
+  daily from 2026-12-24 (`gate_state` in `bars_archive/` files +
+  `gate_state_today.json`) and the baseline **reads it**: when it
+  covers every actual day, random entries draw only from
+  gate-passing bars (MR ADX15<25 + ATR15%≥0.15; Donchian ADX15≥30,
+  ATR15% 0.15–0.75, trend UP/DOWN); missing coverage or an empty
+  gate-passing pool = **ungated fallback**, labeled with reason in
+  every report (never mixed across days). Basket-rank never
+  applies to random entries. Either mode: residual bias **upward**,
+  size unknown, and the >90th PASS margin above still applies
+  until this review. Baseline
   method frozen 2026-12-24 until this review except re-pinning the seeded
   test on real archived MNQ bars + real journal at 2000 trials;
   pinned synthetic/invented-actual numbers are determinism checks,

@@ -34,7 +34,11 @@ applied to random bias the percentile upward, size unknown).
 Live gate state archived daily (gate_state in bars_archive) for
 future gate-matched draws. shadow_actual returns the full actual
 shape (per-trade list + days/side sequence) so the 2/3-loosening
-baseline can run on the shadow slice. Then freeze until Jan 13.
+baseline can run on the shadow slice.
+Round 9: gate_state read — gate-restricted random draws when it
+covers every actual day, ungated fallback labeled otherwise,
+margin applies both modes; gate-recording errors WARNING;
+empty shadow slice labeled shadow. Then freeze until Jan 13.
 """
 import json
 import math
@@ -450,3 +454,127 @@ def test_gate_state_record_and_archive_merge(tmp_path):
     archived = rb.archive_intraday_bars(source, tmp_path / "archive",
                                         gate_state_source=gate_path)
     assert "gate_state" not in json.loads(archived.read_text())
+
+
+def _gate_state(days, row, minutes=range(0, 420, 10)):
+    """Snapshots every 10m from 08:00 CT with one QQQ gate row."""
+    state = {}
+    for day in days:
+        start = datetime.fromisoformat(day).replace(
+            hour=8, minute=0, tzinfo=CT)
+        state[day] = [{
+            "time_ct": (start + timedelta(minutes=m)).isoformat(),
+            "symbols": {"QQQ": dict(row)}, "basket": []}
+            for m in minutes]
+    return state
+
+
+def test_gate_passes_per_leg_live_thresholds():
+    mr_ok = {"adx15": 24.9, "atr15_pct": 0.15, "trend15": None}
+    assert rb.gate_passes("MR", mr_ok)
+    assert not rb.gate_passes("MR", {**mr_ok, "adx15": 25.0})
+    assert not rb.gate_passes("MR", {**mr_ok, "atr15_pct": 0.149})
+    assert not rb.gate_passes("MR", {"adx15": None, "atr15_pct": 0.2})
+    don_ok = {"adx15": 30.0, "atr15_pct": 0.75, "trend15": "UP"}
+    assert rb.gate_passes("TREND_DONCHIAN", don_ok)
+    assert not rb.gate_passes("TREND_DONCHIAN", {**don_ok, "adx15": 29.9})
+    assert not rb.gate_passes("TREND_DONCHIAN",
+                              {**don_ok, "atr15_pct": 0.76})
+    assert not rb.gate_passes("TREND_DONCHIAN",
+                              {**don_ok, "trend15": None})
+    assert not rb.gate_passes("MR", None)
+
+
+def test_gate_restricted_draws_when_gate_state_covers_all_days():
+    days = _realistic_days()
+    # MR gates pass all day: every window bar is a candidate.
+    state = _gate_state(days, {"adx15": 20.0, "atr15_pct": 0.21,
+                               "trend15": "UP"})
+    result = rb.run_baseline(days, _actual(days), leg="MR", trials=20,
+                             gate_state=state)
+    gate = result["gate_effect"]
+    assert gate["mode"] == "gate_restricted"
+    assert gate["gates_applied_to_random"] is True
+    assert gate["gate_days_covered"] == 10
+    assert gate["gate_passing_bars"] == gate["window_candidate_bars"]
+    assert gate["margin_applies"] is True
+    assert gate["not_applied"] == ["basket_rank"]
+    text = rb.format_report(result)
+    assert "GATE-RESTRICTED" in text
+    assert "margin still applies until Jan 13" in text
+    # Half the day gate-failing (ADX 40 after 11:00) shrinks pool.
+    for day in days:
+        for snap in state[day]:
+            if snap["time_ct"][11:16] >= "11:00":
+                snap["symbols"]["QQQ"]["adx15"] = 40.0
+    result = rb.run_baseline(days, _actual(days), leg="MR", trials=20,
+                             gate_state=state)
+    gate = result["gate_effect"]
+    assert gate["mode"] == "gate_restricted"
+    assert 0 < gate["gate_passing_bars"] < gate["window_candidate_bars"]
+
+
+def test_gate_fallback_labeled_missing_or_empty_coverage():
+    days = _realistic_days()
+    # No gate_state at all.
+    result = rb.run_baseline(days, _actual(days), leg="MR", trials=20)
+    gate = result["gate_effect"]
+    assert gate["mode"] == "ungated_fallback"
+    assert gate["gates_applied_to_random"] is False
+    assert "UNGATED fallback" in rb.format_report(result)
+    # Partial coverage: never mix modes across days.
+    state = _gate_state(list(days)[:9], {"adx15": 20.0,
+                                         "atr15_pct": 0.21,
+                                         "trend15": "UP"})
+    result = rb.run_baseline(days, _actual(days), leg="MR", trials=20,
+                             gate_state=state)
+    gate = result["gate_effect"]
+    assert gate["mode"] == "ungated_fallback"
+    assert gate["gate_days_covered"] == 9
+    assert list(days)[9] in gate["fallback_reason"]
+    # Full coverage but no gate-passing bars (ADX too high for MR).
+    state = _gate_state(days, {"adx15": 40.0, "atr15_pct": 0.21,
+                               "trend15": "UP"})
+    result = rb.run_baseline(days, _actual(days), leg="MR", trials=20,
+                             gate_state=state)
+    gate = result["gate_effect"]
+    assert gate["mode"] == "ungated_fallback"
+    assert gate["gate_passing_bars"] == 0
+    assert "no gate-passing bars" in gate["fallback_reason"]
+
+
+def test_load_gate_state_archive_and_today(tmp_path):
+    archive = tmp_path / "2026-12-23.json"
+    archive.write_text(json.dumps({"date": "2026-12-23", "gate_state": [
+        {"time_ct": "2026-12-23T09:30:00-06:00",
+         "symbols": {"QQQ": {"adx15": 20.0, "atr15_pct": 0.21}},
+         "basket": []}]}))
+    today = tmp_path / "gate_state_today.json"
+    today.write_text(json.dumps({"date": "2026-12-24", "gate_state": [
+        {"time_ct": "2026-12-24T08:02:00-06:00",
+         "symbols": {"QQQ": {"adx15": 16.6, "atr15_pct": 0.097}},
+         "basket": []}]}))
+    state = rb.load_gate_state([archive, today])
+    assert sorted(state) == ["2026-12-23", "2026-12-24"]
+    assert len(state["2026-12-23"]) == 1
+    assert rb.load_gate_state([tmp_path / "missing.json"]) == {}
+
+
+def test_empty_shadow_slice_uses_shadow_label():
+    actual = rb.shadow_actual({"entries": []}, min_aligned=2,
+                              gate_passing=True)
+    result = rb.run_baseline(_realistic_days(2), actual, leg="MR",
+                             trials=20)
+    assert "no closed shadow MR (TTF) trades yet" in result["error"]
+    assert "journal" not in result["error"]
+    # Journal actual keeps the journal label.
+    result = rb.run_baseline(_realistic_days(2),
+                             {"leg": "MR", "trades": 0, "net_usd": 0.0,
+                              "days": {}}, leg="MR", trials=20)
+    assert "no closed journal MR (TTF) trades yet" in result["error"]
+
+
+def test_gate_state_recording_errors_log_warning():
+    source = (rb.ROOT / "main.py").read_text()
+    assert '.warning("Gate-state archive failed"' in source
+    assert '.debug("Gate-state archive failed"' not in source

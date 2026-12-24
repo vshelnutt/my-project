@@ -715,7 +715,7 @@ def _cycle(book: MasterBook, trader: PaperTrader) -> int:
         ]
         record_gate_state(rows, basket=basket, now=now)
     except Exception:
-        logging.getLogger("scanner").debug("Gate-state archive failed", exc_info=True)
+        logging.getLogger("scanner").warning("Gate-state archive failed", exc_info=True)
     actions = trader.process(ranked, settings=settings)
     for line in actions:
         print(line, flush=True)
