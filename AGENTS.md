@@ -852,3 +852,16 @@ sample). No retuning, no setting kept on <30 trades, before review.
   flat-lock, standalone-exit root cause, watchdog, trend protection, basket
   ranking, backtester builds/runs): [docs/AGENTS_ARCHIVE.md](docs/AGENTS_ARCHIVE.md).
 - Exact next steps: judge promoted config on forward paper only; Jan 13 pre-registered review above governs.
+- Backtest cache data fix (2026-12-24, commit 003c2ce): expired
+  quarterly contracts failed qualify without `includeExpired=True`, so
+  the splicer substituted thin back months (Z6/H7) and IS results on
+  that cache (incl. Donchian IS PF 1.44, gate pins) are INVALID.
+  Fixed: includeExpired everywhere, hard abort on fetched!=front month
+  (no substitution, substituted-cache resume refused), `--data-quality`
+  flat-bar report. Refetched 365d exact contracts (355,880 bars/symbol,
+  259 sessions; QQQ/SPY flat ~0%, M2K flat overnight-only genuine).
+  New replay: TOTAL PF 1.06 (was 1.33), Donchian PF 1.05 (was 1.26),
+  MNQ Donchian PF 1.18 (was 1.56), MNQ MR PF 1.38 IS-negative/OOS-strong.
+  ETF-proxy Donchian study also fails random baseline. No retuning;
+  Jan 13 forward-paper rules unchanged. Detail:
+  docs/backtest-cache-fix-2026-12-24.md, docs/donchian-etf-long-history.md.
