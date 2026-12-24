@@ -88,7 +88,7 @@ never here.
 Live `settings.json` snapshot (2026-12-19, Monday paper-forward promotion):
 `ENABLE_AUTO_TRADE=true`, `RSI_OVERSOLD=30`, `RSI_OVERBOUGHT=70`,
 `STOP_LOSS_PCT=0.30`, `TAKE_PROFIT_PCT=0.30` (TP1 1 @ +0.15%, TP2 1 @
-+0.30%), `TRAIL_PCT=0.0` (runner trail disabled — fixed stop held),
++0.30%), `TRAIL_PCT=0.12` (runner trail armed after TP1+TP2; owner spec restored 2026-12-24, commit `46189dd` — Dec 19–24 it was 0.0, unapproved),
 `MAX_SHARES_PER_TRADE/order_qty=3`, `MAX_CONCURRENT_POSITIONS=2` (config
 default 3; **1 = global lock**), `MAX_CONCURRENT_SAME_SIDE=1`,
 `RTH_START_CT=08:45`, `RTH_END_CT=14:55` (legacy fallback),
@@ -300,9 +300,7 @@ EMA slope → same-side cap → basket rank (selection, upstream).
   same orderId in place; if live price crosses the target, the TP2 leg
   market-closes x1. TP1/STOP stay fill-anchored at entry.
 - No trailing before TP2. The fixed stop protects all remaining contracts
-  (resized 3→2 on TP1 using **live** qty). `TRAIL_PCT=0` disables the trail
-  entirely: the resized fixed stop is held for the runner and never
-  cancelled (Monday paper config). Only after **both** TP1 and TP2
+  (resized 3→2 on TP1 using **live** qty). Only after **both** TP1 and TP2
   fill is the fixed stop cancelled and a `TRAIL` placed on the runner at
   `TRAIL_PCT=0.12%`, tightening to 0.06% once runner profit exceeds
   +0.40% (`RUNNER_TRAIL_TIGHTEN_*`).
@@ -736,6 +734,16 @@ sample). No retuning, no setting kept on <30 trades, before review.
   when **each leg** hits ≥30 closed live journal trades over ≥10
   distinct days; judge each leg then under the rules above,
   unchanged. No rule changes in between.
+- **2026-12-24 exit-spec restoration:** owner MR spec (TP1 1 @
+  +0.15%, TP2 1 @ +0.30%, runner 1 with 0.12% trail armed only
+  after both TPs fill; tighten to 0.06% past +0.40% as coded)
+  restored in commit `46189dd` (spec correction, not a retune;
+  Dec 19 `80c33d5` had set TRAIL_PCT=0 unapproved). The MR
+  live-journal count for this pre-registered review **starts
+  from commit `46189dd`**; earlier MR journal trades (none
+  closed at writing) do not count. Review rules unchanged; no
+  other retuning. Backtest/audit: `docs/mr-runner-trail-2026-12-24.md`,
+  `docs/settings-audit-2026-12-24.md`.
 
 ## Current Status & Next Steps (2026-12-19)
 
