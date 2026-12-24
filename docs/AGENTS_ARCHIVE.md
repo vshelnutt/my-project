@@ -110,3 +110,23 @@ vshelnutt/my-project main as 05bfc2b.
    (`signals.select_bar_index`: 1m = -1, 3m/5m = last closed), while
    the backtester uses completed bars and next-open fills. Changing
    live to closed-1m is a strategy/behavior change needing user OK.
+
+## 2026-12-24 — Grok audit round 2 fixes (tests 559 passed)
+
+1. Remaining exit paths now persist exec IDs: watchdog/flatten/
+   TP2-crossed/missed-TP2 pass the placed trade's exec ID (brief
+   sleep so the fill lands), and `_record_journal_exit` falls back
+   to `_lookup_exit_exec_id` (account-wide executions matched on
+   root/exit-side/time/price/qty, excluding journaled IDs) for
+   inferred deficit exits with no order trade. Regression tests for
+   lookup + distinct-ID claiming.
+2. Shadow ledger entry minute: entry bar resolves STOP-ONLY once
+   completed (stop touched in entry minute counts, TPs never
+   credited; `entry_minute_stop_only` assumption stamp). Grok
+   scenario regression: short 10:00:30, stop run before 10:01 logs
+   STOP x3, not a later TP1.
+3. Repo tidy: `__pycache__`, `entry_state.json`, `runtime_state.json`
+   untracked (local files kept, gitignored). Merged stale feature
+   branches containing `.env` deleted on remote. STRATEGY_MODE=both
+   and random-entry baseline unchanged (baseline lives in the
+   Dorsia alert suite; mode is a strategy decision).

@@ -138,11 +138,13 @@ class JournalExitReconcileTests(unittest.TestCase):
         ]
         with tempfile.TemporaryDirectory() as tmp:
             trader, _journal = self._trader(tmp, fills)
-            # Live TP1 journaling (pre-fix shape: no exec_id stored).
+            # Live TP1 journaling with no order trade at hand (the
+            # inferred/watchdog/flatten paths): exec ID is looked up
+            # from account-wide executions and persisted (round 2).
             trader._record_journal_exit("QQQ", "TP1", 27627.25, 1, tp1_at)
             trade = trader.load_trade_journal()[0]
             self.assertEqual(len(trade["exits"]), 1)
-            self.assertIsNone(trade["exits"][0].get("exec_id"))
+            self.assertEqual(trade["exits"][0].get("exec_id"), "tp1-exec")
             actions = trader._reconcile_journal_exits(
                 datetime(2026, 12, 22, 9, 30, tzinfo=CT), detail={}
             )
@@ -172,6 +174,25 @@ class JournalExitReconcileTests(unittest.TestCase):
             self.assertEqual([e["type"] for e in trade["exits"]],
                              ["TP1", "STOP"])
             self.assertAlmostEqual(trade["pnl"], -370.0, places=2)
+
+    def test_inferred_exit_exec_id_lookup_excludes_recorded(self):
+        # Round 2: two same-price exit fills; each inferred leg must
+        # claim a distinct exec ID, never re-claim a journaled one.
+        tp1_at = datetime(2026, 12, 22, 9, 0, tzinfo=CT)
+        fills = [
+            _fill("MNQ", "MNQH7", "BOT", 1, 27627.25, tp1_at, "tp1-a"),
+            _fill("MNQ", "MNQH7", "BOT", 1, 27627.25, tp1_at, "tp1-b"),
+            # Entry-side / wrong-root / pre-entry fills never match.
+            _fill("MNQ", "MNQH7", "SLD", 1, 27627.25, tp1_at, "entry-side"),
+            _fill("MES", "MESH7", "BOT", 1, 27627.25, tp1_at, "wrong-root"),
+        ]
+        with tempfile.TemporaryDirectory() as tmp:
+            trader, _journal = self._trader(tmp, fills)
+            trader._record_journal_exit("QQQ", "TP1", 27627.25, 1, tp1_at)
+            trader._record_journal_exit("QQQ", "TP2", 27627.25, 1, tp1_at)
+            exits = trader.load_trade_journal()[0]["exits"]
+            self.assertEqual({e["exec_id"] for e in exits},
+                             {"tp1-a", "tp1-b"})
 
     def test_no_matching_fills_leaves_trade_open(self):
         with tempfile.TemporaryDirectory() as tmp:

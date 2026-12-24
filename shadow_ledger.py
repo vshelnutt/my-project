@@ -20,9 +20,13 @@ Documented simplifications vs live fills:
 
 - Entry is the alert reference price (forming 1m close, same trigger
   live trades on) slipped 1 tick adverse; bracket anchors off that
-  slipped entry like live fill anchoring. Resolution starts with the
-  first 1m bar opening after the alert — the remainder of the entry
-  bar is not resolved (live brackets rest during it).
+  slipped entry like live fill anchoring. The entry bar itself is
+  resolved STOP-ONLY once completed: intrabar order after a
+  mid-minute signal is unknown, so a stop touched anywhere in the
+  entry minute counts against the trade and TPs in that minute are
+  never credited (conservative; 2026-12-24 audit round 2 — skipping
+  the entry minute flattered forward results). Full resolution
+  starts with the first 1m bar opening after the alert.
 - Only COMPLETED 1m bars resolve (bar open + 1m <= now); a forming
   bar is rechecked next cycle, never watermarked early
   (2026-12-24 audit, Bug 2).
@@ -194,9 +198,10 @@ def resolve_entry(entry: dict, bars: list[dict], now_ct: datetime) -> bool:
     """Advance one open shadow over new 1m bars. True when it closes.
 
     ``bars`` are dicts with tz-aware ``time`` (any tz), high/low/close.
-    Only bars after the entry bar and at/before the 15:00 CT expiry on
-    the entry date are consumed; each bar is processed once via the
-    persisted ``last_bar_ct`` watermark.
+    The entry bar is consumed stop-only (see module docstring);
+    later bars resolve fully. Only bars at/before the 15:00 CT expiry
+    on the entry date are consumed; each bar is processed once via
+    the persisted ``last_bar_ct`` watermark.
     """
     if entry.get("status") != "open":
         return False
@@ -213,8 +218,17 @@ def resolve_entry(entry: dict, bars: list[dict], now_ct: datetime) -> bool:
         if bar_ct + timedelta(minutes=1) > now_ct:
             continue
         stamp = bar_ct.isoformat()
-        if stamp <= last_seen or stamp <= entry["opened_at_ct"]:
+        if stamp <= last_seen:
             continue
+        try:
+            opened_ct = _ct(datetime.fromisoformat(entry["opened_at_ct"]))
+        except (TypeError, ValueError):
+            opened_ct = None
+        entry_bar = bool(opened_ct is not None
+                         and bar_ct <= opened_ct
+                         < bar_ct + timedelta(minutes=1))
+        if opened_ct is not None and bar_ct + timedelta(minutes=1) <= opened_ct:
+            continue  # bar entirely before the signal
         if bar_ct.date().isoformat() != entry_date or bar_ct.time() > EXPIRY_CT:
             continue
         entry["last_bar_ct"] = stamp
@@ -227,12 +241,16 @@ def resolve_entry(entry: dict, bars: list[dict], now_ct: datetime) -> bool:
             return sign * (price - level) >= 0
 
         # Stop first when a bar touches both sides (conservative).
+        # Entry bar included: a stop touched in the entry minute
+        # counts even though the signal fired mid-bar.
         if entry["remaining"] > 0 and sign * (adverse - bracket["stop"]) <= 0:
             while entry["remaining"] > 0:
                 entry["legs"].append(_leg(entry, "STOP", bracket["stop"], stamp))
                 entry["remaining"] -= 1
             _finalize(entry, "closed")
             return True
+        if entry_bar:
+            continue  # TPs in the entry minute are never credited
         if entry["remaining"] == 3 and _hit(bracket["tp1"], favorable):
             entry["legs"].append(_leg(entry, "TP1", bracket["tp1"], stamp))
             entry["remaining"] = 2
@@ -384,6 +402,7 @@ def observe(alerts, entry_views, rows, settings, now, bars_by_symbol=None,
                 "tick": tick,
                 "assumptions": {
                     "completed_bars_only": True,
+                    "entry_minute_stop_only": True,
                     "slippage_ticks": SLIPPAGE_TICKS,
                     "commission_per_contract_side":
                         COMMISSION_PER_CONTRACT_SIDE,
@@ -525,7 +544,8 @@ def main() -> int:
     print("Meaningful sample: ~2-3 weeks of sessions; judge 1/3 vs 2/3 "
           "vs 3/3 on PF/net, not single mornings.")
     print("Assumptions (entries stamped 2026-12-24+): completed 1m bars "
-          "only, 1-tick adverse slippage entry/market exits, "
+          "only, entry minute resolved stop-only (TPs not credited), "
+          "1-tick adverse slippage entry/market exits, "
           "$0.62/contract/side, live TRAIL_PCT (0 = fixed-stop runner). "
           "Risk rules (cooldown/2-strike/daily kill/same-side cap) NOT "
           "modeled. Pre-stamp entries used a 0.12% trail, no costs, "

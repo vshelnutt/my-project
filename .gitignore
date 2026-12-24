@@ -11,3 +11,5 @@ backtest_results.csv
 backtest_bars_cache.json
 trend_signal_seen.json
 shadow_ledger.json
+entry_state.json
+runtime_state.json

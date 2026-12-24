@@ -3506,6 +3506,53 @@ class PaperTrader:
                 return str(exec_id)
         return None
 
+    def _lookup_exit_exec_id(self, symbol, trade, price, qty) -> str | None:
+        """IBKR exec ID for an exit fill matching this journal leg.
+
+        Exit paths that infer a fill (quantity deficit after restart,
+        watchdog/flatten market orders) have no filled order trade to
+        read the exec ID from; without one, restart reconciliation
+        falls back to kind/price/qty claiming, which is inexact
+        (2026-12-24 audit round 2). Match account-wide executions on
+        root, exit side, time >= entry, price tolerance, and qty,
+        excluding exec IDs already journaled. Latest match wins.
+        """
+        try:
+            root = str(trade.get("root") or SYMBOLS.get(symbol, "")).upper()
+            exit_side = "SELL" if str(trade.get("side") or "").upper() \
+                in ("BUY", "LONG") else "BUY"
+            try:
+                entry_time = datetime.fromisoformat(str(trade.get("entry_time")))
+            except (TypeError, ValueError):
+                entry_time = None
+            if entry_time is not None and entry_time.tzinfo is None:
+                entry_time = entry_time.replace(tzinfo=ET)
+            recorded = {str(item.get("exec_id"))
+                        for item in trade.get("exits") or []
+                        if item.get("exec_id")}
+            price = float(price)
+            best = None
+            for fill in self._refresh_executions():
+                parts = _execution_parts(fill)
+                if not parts or not parts.get("exec_id"):
+                    continue
+                if parts["exec_id"] in recorded:
+                    continue
+                if parts["root"] != root or parts["side"] != exit_side:
+                    continue
+                if entry_time is not None and parts["time"] < entry_time:
+                    continue
+                if parts["qty"] < int(qty):
+                    continue
+                if abs(parts["price"] - price) > max(1.0, price * 0.001):
+                    continue
+                if best is None or parts["time"] >= best["time"]:
+                    best = parts
+            return best["exec_id"] if best else None
+        except Exception:
+            log.debug("Exit exec-ID lookup failed", exc_info=True)
+            return None
+
     def _record_journal_exit(self, symbol, kind, price, qty, when,
                              exec_id=None) -> dict | None:
         """Append one scaled exit. Returns the trade when it just closed, else None."""
@@ -3513,6 +3560,8 @@ class PaperTrader:
             trade = self._open_journal_trade(symbol)
             if trade is None or price is None or float(price) <= 0 or int(qty) <= 0:
                 return None
+            if not exec_id:
+                exec_id = self._lookup_exit_exec_id(symbol, trade, price, qty)
             if any(str(item.get("type") or "").upper() == str(kind).upper() for item in trade.get("exits") or []):
                 return None
             pnl = futures_pnl(
@@ -4809,6 +4858,8 @@ class PaperTrader:
         tp1_done = "TP1" in exit_types
         tp2_done = "TP2" in exit_types
         # Infer journal-missed TP fills from the live quantity deficit.
+        # No order trade survives the restart; _record_journal_exit
+        # looks the exec ID up from account-wide executions.
         if journal is not None and entry > 0:
             deficit = quantity - exited_qty - int(abs(qty))
             if deficit >= tp1_qty and not tp1_done and tp1:
@@ -5247,7 +5298,8 @@ class PaperTrader:
             symbol, price, stop_price, side, held,
         )
         cancelled = self._cancel_working_orders_for_symbol(symbol)
-        self._place(contract, MarketOrder(exit_side, held))
+        flatten_trade = self._place(contract, MarketOrder(exit_side, held))
+        self.ib.sleep(0.5)  # let the fill land so its exec ID journals
         # Journal: account every not-yet-exited contract as STOP at the
         # breach price so the trade closes (TP1 x1 + STOP x2 after TP1).
         journal = self._open_journal_trade(symbol)
@@ -5255,9 +5307,13 @@ class PaperTrader:
             recorded = sum(int(item.get("qty") or 0) for item in journal.get("exits") or [])
             total = int(journal.get("quantity") or state.get("quantity") or held)
             account_qty = max(held, total - recorded) if total else held
-            closed = self._record_journal_exit(symbol, "STOP", float(price), account_qty, when)
+            closed = self._record_journal_exit(
+                symbol, "STOP", float(price), account_qty, when,
+                exec_id=self._trade_exec_id(flatten_trade))
             if closed is None and self._open_journal_trade(symbol) is not None:
-                self._record_journal_exit(symbol, "FLATTEN", float(price), account_qty, when)
+                self._record_journal_exit(
+                    symbol, "FLATTEN", float(price), account_qty, when,
+                    exec_id=self._trade_exec_id(flatten_trade))
         self._scaled_positions.pop(symbol, None)
         self._finish_journal_trade(symbol, when)
         return [
@@ -5396,14 +5452,18 @@ class PaperTrader:
                     if tp1_done and not state.get("tp1_done"):
                         state["tp1_done"] = True
                         self._record_journal_exit(
-                            symbol, "TP1", state.get("tp1_price"), int(state.get("tp1_qty") or 0), when
+                            symbol, "TP1", state.get("tp1_price"),
+                            int(state.get("tp1_qty") or 0), when,
+                            exec_id=self._trade_exec_id(state.get("tp1_trade")),
                         )
                     state["tp2_price"] = float(new_tp2)
                     state["tp2_done"] = True
                     tp2_done = True
                     tp2_price = float(new_tp2)
                     state["tp2_trade"] = close_trade
-                    self._record_journal_exit(symbol, "TP2", float(new_tp2), tp2_qty, when)
+                    self._record_journal_exit(
+                        symbol, "TP2", float(new_tp2), tp2_qty, when,
+                        exec_id=self._trade_exec_id(close_trade))
                     remaining_after_tp2 = max(0, held - tp2_qty)
                     actions.append(
                         f"TP2 crossed {symbol}: live {price:g} past updated 1m 50-EMA "
@@ -5484,7 +5544,9 @@ class PaperTrader:
                 )
             state["tp2_done"] = True
             state["tp2_trade"] = close_trade
-            self._record_journal_exit(symbol, "TP2", tp2_price, tp2_qty, when)
+            self._record_journal_exit(
+                symbol, "TP2", tp2_price, tp2_qty, when,
+                exec_id=self._trade_exec_id(close_trade))
             remaining = max(1, held - tp2_qty)
             actions.append(
                 f"TP2 missed {symbol}: price {price:g} past TP2 {tp2_price:g} with x{held} open; "
@@ -6023,14 +6085,16 @@ class PaperTrader:
         order.tif = "GTC"
         order.orderRef = ORDER_REF
         order.account = self.account or ""
-        self.ib.placeOrder(contract, order)
+        flatten_trade = self.ib.placeOrder(contract, order)
         log.error(
             "Flatten %s %s %s localSymbol=%s @ %s",
             side, abs(int(quantity)), symbol, contract_label(contract), limit,
         )
-        self._record_journal_exit(symbol, "FLATTEN", float(limit), abs(int(quantity)), now)
+        self.ib.sleep(0.5)  # let the fill land so its exec ID journals
+        self._record_journal_exit(
+            symbol, "FLATTEN", float(limit), abs(int(quantity)), now,
+            exec_id=self._trade_exec_id(flatten_trade))
         self._finish_journal_trade(symbol, now)
-        self.ib.sleep(0.5)
 
     def _reference_price(self, symbol: str, quantity: float) -> float:
         assert self.ib is not None

@@ -172,6 +172,40 @@ class ShadowLedgerTests(unittest.TestCase):
                          ["STOP", "STOP", "STOP"])
         self.assertLess(entry["pnl_usd"], -500)
 
+    def test_entry_minute_stop_counts_tp_not_credited(self):
+        # 2026-12-24 audit round 2 (Grok): short fires 10:00:30,
+        # price runs through the stop before 10:01. Skipping the
+        # entry minute logged a later TP1 instead of the stop.
+        fired = datetime(2026, 12, 23, 10, 0, 30, tzinfo=CT)
+        self._observe([_alert(aligned=2)], now=fired)
+        entry_bar = {"time": datetime(2026, 12, 23, 10, 0, tzinfo=CT),
+                     "high": 28100, "low": 27950, "close": 28090}
+        tp_bar = {"time": datetime(2026, 12, 23, 10, 1, tzinfo=CT),
+                  "high": 28010, "low": 27950, "close": 27960}
+        lines = self._observe(
+            [], now=datetime(2026, 12, 23, 10, 2, tzinfo=CT),
+            bars={"QQQ": [entry_bar, tp_bar]})
+        self.assertEqual(len(lines), 1)
+        entry = shadow.load_ledger(self.path)["entries"][0]
+        self.assertEqual(entry["status"], "closed")
+        self.assertEqual([leg["kind"] for leg in entry["legs"]],
+                         ["STOP", "STOP", "STOP"])
+        self.assertLess(entry["pnl_usd"], -500)
+        self.assertTrue(entry["assumptions"]["entry_minute_stop_only"])
+
+    def test_entry_minute_tp_alone_not_credited(self):
+        fired = datetime(2026, 12, 23, 10, 0, 30, tzinfo=CT)
+        self._observe([_alert(aligned=2)], now=fired)
+        entry_bar = {"time": datetime(2026, 12, 23, 10, 0, tzinfo=CT),
+                     "high": 28010, "low": 27950, "close": 27960}  # TP1 only
+        lines = self._observe(
+            [], now=datetime(2026, 12, 23, 10, 1, tzinfo=CT),
+            bars={"QQQ": [entry_bar]})
+        self.assertEqual(lines, [])
+        entry = shadow.load_ledger(self.path)["entries"][0]
+        self.assertEqual(entry["status"], "open")
+        self.assertEqual(entry["legs"], [])
+
     def test_stop_first_when_bar_touches_both(self):
         self._observe([_alert(aligned=3)])
         bars = {"QQQ": [_bar(1, 28100, 27900, 28050)]}  # stop + TPs touched
