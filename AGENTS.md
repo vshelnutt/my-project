@@ -687,8 +687,19 @@ sample). No retuning, no setting kept on <30 trades, before review.
   intended placement is reported for information only and does
   **not** gate the verdict (a 95% placement gate would refuse
   almost any leg trading >1/day). Percentile/verdict refused in
-  code under 30 actual trades or under 10 distinct actual days.
-  Opposite-direction twins do not count as random.
+  code under 30 actual trades or under 10 distinct actual days
+  (only days with trades count; empty days do not pad), and on
+  inconsistent actual input (per-trade P&L count / day directions
+  / net must match trade count). Gate effect (round 7): ADX/ATR/
+  basket-rank gates are **not** applied to random entries (archive
+  stores no gate state; single-day recompute would not match live
+  warmup) — expected to bias the actual percentile **upward**,
+  size unknown, so a marginal PASS is suspect. Baseline method
+  frozen 2026-12-24 until this review except re-pinning the seeded
+  test on real archived MNQ bars + real journal at 2000 trials;
+  pinned synthetic/invented-actual numbers are determinism checks,
+  not discrimination evidence. Opposite-direction twins do not
+  count as random.
 - Worst realized day > −$750 **net of commissions**, checked **both
   per leg and combined** (either breaching fails; kill-switch days
   flagged in EOD on net, e.g. Dec 22 −$748.50 gross / −$752.16 net
