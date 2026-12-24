@@ -7108,6 +7108,94 @@ def _load_cache_progress(path: Path | None = None) -> set[str]:
     return {str(key) for key in progress}
 
 
+def spliced_contract_mismatches(meta: dict | None) -> list[str]:
+    """Segments where ``fetched_local_symbol`` != intended ``local_symbol``.
+
+    Empty when the cache detail is absent or every recorded segment
+    fetched its exact front month. A non-empty result means the cache
+    was built by back-month substitution and its bars (mostly flat
+    h == l in thin deferred contracts) must not be trusted.
+    """
+    out: list[str] = []
+    spliced = (meta or {}).get("spliced_contracts")
+    if not isinstance(spliced, dict):
+        return out
+    for root, rows in spliced.items():
+        for row in rows or []:
+            if not isinstance(row, dict):
+                continue
+            intended = str(row.get("local_symbol") or "")
+            fetched = str(row.get("fetched_local_symbol") or "")
+            if fetched and intended and fetched != intended:
+                out.append(f"{root}:{intended}!={fetched}")
+    return out
+
+
+def cache_data_quality(grouped: dict | None, flat_flag_pct: float = 5.0) -> list[dict]:
+    """Flat-bar (h == l) share per symbol per month.
+
+    Accepts normalized rows (time/high/low) or raw cache rows
+    (t/h/l). Returns rows ``{symbol, month, bars, flat, flat_pct,
+    flagged}`` sorted by symbol/month; ``flagged`` above
+    ``flat_flag_pct`` percent flat — the signature of a thin
+    substituted back month.
+    """
+    counts: dict[tuple[str, str], list[int]] = {}
+    for symbol, rows in (grouped or {}).items():
+        for row in rows or []:
+            if not isinstance(row, dict):
+                continue
+            stamp = row.get("time", row.get("t"))
+            month = str(stamp)[:7]
+            high = row.get("high", row.get("h"))
+            low = row.get("low", row.get("l"))
+            if high is None or low is None or len(month) < 7:
+                continue
+            bucket = counts.setdefault((str(symbol), month), [0, 0])
+            bucket[0] += 1
+            if float(high) == float(low):
+                bucket[1] += 1
+    out = []
+    for (symbol, month), (bars, flat) in sorted(counts.items()):
+        pct = 100.0 * flat / bars if bars else 0.0
+        out.append(
+            {
+                "symbol": symbol,
+                "month": month,
+                "bars": bars,
+                "flat": flat,
+                "flat_pct": pct,
+                "flagged": pct > float(flat_flag_pct),
+            }
+        )
+    return out
+
+
+def format_cache_data_quality(
+    grouped: dict | None, meta: dict | None = None, flat_flag_pct: float = 5.0
+) -> str:
+    """Human-readable flat-bar report + spliced-contract mismatch flags."""
+    lines = ["Backtest cache data quality (flat bars h == l, flag > "
+             f"{float(flat_flag_pct):.0f}%)"]
+    mismatches = spliced_contract_mismatches(meta)
+    if mismatches:
+        lines.append(
+            "  !! SUBSTITUTED SEGMENTS (fetched != front month): "
+            + ", ".join(mismatches)
+        )
+    rows = cache_data_quality(grouped, flat_flag_pct=flat_flag_pct)
+    if not rows:
+        lines.append("  (no bars)")
+        return "\n".join(lines)
+    for row in rows:
+        mark = "  !! FLAG" if row["flagged"] else ""
+        lines.append(
+            f"  {row['symbol']} {row['month']}: {row['bars']} bars, "
+            f"{row['flat']} flat ({row['flat_pct']:.1f}%){mark}"
+        )
+    return "\n".join(lines)
+
+
 def flatten_ohlc_download(frame: pd.DataFrame) -> pd.DataFrame:
     """Turn a yfinance download into lowercase OHLC columns ``normalize_bars`` reads.
 
@@ -7432,13 +7520,14 @@ def _resolve_quarterly_contract(ib, root: str, year: int, month: int):
     """Qualify one explicit quarterly contract (e.g. MES Dec 2026).
 
     Returns the qualified contract, or None when IBKR will not qualify
-    it. IBKR purges security definitions for expired contracts
-    (probed live 2026-12-19: M6/U6/H6/Z5 all fail qualify with Error
-    200 "No security definition has been found"), so an expired front
-    month cannot be requested at all; callers fall back to a
-    still-defined substitute (see ``_segment_contract``). A qualify
-    *exception* (transient) keeps the unqualified explicit-month
-    future, matching the live resolver's degrade-don't-drop style.
+    it. ``includeExpired=True`` is load-bearing: without it expired
+    quarterly contracts fail qualify with Error 200 (probed live
+    2026-12-19: M6/U6/H6/Z5), which previously made the splicer
+    substitute a thin still-listed back month and produced mostly
+    flat (h == l) bars for whole segments. IBKR serves expired
+    futures for about two years after expiry when asked. A qualify
+    *exception* also returns None: callers must abort loudly rather
+    than fetch an unqualified or substitute contract.
     """
     from ib_insync import Future
 
@@ -7447,12 +7536,13 @@ def _resolve_quarterly_contract(ib, root: str, year: int, month: int):
         lastTradeDateOrContractMonth=f"{int(year):04d}{int(month):02d}",
         exchange=CME_EXCHANGE,
         currency="USD",
+        includeExpired=True,
     )
     try:
         qualified = ib.qualifyContracts(contract)
     except Exception as exc:
         print(f"IBKR 24h qualify failed for {root} {year}-{month:02d}: {exc}", flush=True)
-        return contract
+        return None
     if qualified:
         return qualified[0]
     print(
@@ -7463,16 +7553,18 @@ def _resolve_quarterly_contract(ib, root: str, year: int, month: int):
 
 
 def _defined_contracts_by_expiry(ib, root: str) -> list:
-    """Currently defined contracts for ``root``, earliest expiry first.
+    """Defined contracts for ``root`` incl. expired, earliest expiry first.
 
-    IBKR keeps definitions only for unexpired listings (plus, briefly,
-    one just expired). Contract-details expiries are YYYYMMDD, so plain
-    string order is chronological.
+    ``includeExpired=True`` so expired quarterly listings are returned
+    too (IBKR retains them about two years). Contract-details expiries
+    are YYYYMMDD, so plain string order is chronological.
     """
     from ib_insync import Future
 
     try:
-        details = ib.reqContractDetails(Future(root, exchange=CME_EXCHANGE, currency="USD"))
+        details = ib.reqContractDetails(
+            Future(root, exchange=CME_EXCHANGE, currency="USD", includeExpired=True)
+        )
     except Exception as exc:
         print(f"IBKR 24h contract details failed for {root}: {exc}", flush=True)
         return []
@@ -7489,49 +7581,53 @@ def _defined_contracts_by_expiry(ib, root: str) -> list:
     return contracts
 
 
-def _segment_contract(ib, root: str, window: dict, defined_cache: dict):
-    """Contract to actually fetch for one spliced front-month segment.
+class SplicedContractMismatch(RuntimeError):
+    """A spliced segment resolved to a contract other than its front month.
 
-    Prefers the exact quarterly front contract. When IBKR has purged
-    its definition (every segment older than the current quarter),
-    substitutes the earliest-expiry still-defined contract that
-    qualifies — the closest available proxy for that window, since
-    still-listed deferred contracts were trading then and IBKR retains
-    their 1m history far back. Returns ``(contract, fetched_label)``
-    or ``(None, "")``. Segment rows are clipped to the front window
-    either way, and the fetched label is recorded in the cache detail
-    so the substitution is never silent.
+    Raised instead of substituting a still-listed back month: the old
+    substitution silently produced degenerate flat bars and invalid
+    backtest results. Fetching must abort, never degrade.
+    """
+
+
+def _segment_contract(ib, root: str, window: dict, defined_cache: dict | None = None):
+    """Exact front-month contract for one spliced segment, or abort.
+
+    Qualifies the explicit quarterly contract with
+    ``includeExpired=True`` and hard-checks the qualified
+    ``localSymbol`` against the intended front month. Any mismatch or
+    failed qualify raises :class:`SplicedContractMismatch` — there is
+    deliberately no substitute-contract fallback. ``defined_cache`` is
+    accepted for call-site compatibility and ignored.
+    Returns ``(contract, fetched_label)``.
     """
     from data_fetcher import contract_label
 
+    intended = _quarter_local_symbol(root, window["year"], window["month"])
     exact = _resolve_quarterly_contract(ib, root, window["year"], window["month"])
-    if exact is not None:
-        label = contract_label(exact)
-        if "(" in label:
-            label = _quarter_local_symbol(root, window["year"], window["month"])
-        return exact, label
-    if root not in defined_cache:
-        defined_cache[root] = _defined_contracts_by_expiry(ib, root)
-    for candidate in defined_cache[root]:
-        try:
-            qualified = ib.qualifyContracts(candidate)
-        except Exception:
-            continue
-        if qualified:
-            chosen = qualified[0]
-            label = contract_label(chosen)
-            if "(" in label:
-                label = str(getattr(chosen, "localSymbol", "") or "") or _quarter_local_symbol(
-                    root, window["year"], window["month"]
-                )
-            print(
-                f"IBKR 24h {root} segment {window['contract_month']} front "
-                f"{_quarter_local_symbol(root, window['year'], window['month'])} purged; "
-                f"substituting {label}",
-                flush=True,
-            )
-            return chosen, label
-    return None, ""
+    if exact is None:
+        raise SplicedContractMismatch(
+            f"IBKR 24h {root} segment {window['contract_month']}: exact front "
+            f"contract {intended} would not qualify (includeExpired=True); "
+            "aborting fetch instead of substituting a back month"
+        )
+    label = contract_label(exact)
+    local = str(getattr(exact, "localSymbol", "") or "")
+    month = str(getattr(exact, "lastTradeDateOrContractMonth", "") or "")
+    if local:
+        fetched = local
+    elif month.startswith(str(window["contract_month"])):
+        # Unqualified-but-explicit contract (fake IB in tests): the
+        # contract month itself pins the intended front month.
+        fetched = intended
+    else:
+        fetched = label
+    if fetched != intended:
+        raise SplicedContractMismatch(
+            f"IBKR 24h {root} segment {window['contract_month']}: fetched "
+            f"{fetched!r} != intended front month {intended!r}; aborting fetch"
+        )
+    return exact, fetched
 
 
 def _fetch_ibkr_24h(
@@ -7562,12 +7658,13 @@ def _fetch_ibkr_24h(
     segments (:func:`quarterly_front_windows`, H/M/U/Z contracts rolling
     ``rollover_days`` before the third-Friday expiry) and each segment
     is fetched from its own explicit contract, clipped to the segment
-    so no contract's prices bleed across a roll. IBKR purges expired
-    contract definitions (Error 200), so segments whose front month is
-    no longer defined substitute the earliest-expiry still-defined
-    contract that qualifies; the fetched contract per segment is
-    recorded in the cache detail (``fetched_local_symbol``) alongside
-    the intended front month. The returned label per root joins every
+    so no contract's prices bleed across a roll. Expired front months
+    are qualified with ``includeExpired=True``; a segment that cannot
+    resolve to its exact front month aborts the fetch
+    (:class:`SplicedContractMismatch`) — no back-month substitution.
+    The fetched contract per segment is recorded in the cache detail
+    (``fetched_local_symbol``) alongside the intended front month and
+    hard-checked equal. The returned label per root joins every
     spliced front ``localSymbol`` in window order. Passing
     ``contracts`` pins one contract per root for the whole window (the
     legacy single-contract path, kept for tests/callers that already
@@ -7596,6 +7693,13 @@ def _fetch_ibkr_24h(
     progress: set[str] = set()
     spliced_detail: dict[str, list] = {}
     if target_path is not None and resume:
+        mismatches = spliced_contract_mismatches(_load_cache_meta(target_path))
+        if mismatches:
+            raise SplicedContractMismatch(
+                "refusing to resume from cache with substituted segments "
+                f"(fetched != front month): {mismatches}; delete/move the "
+                "cache and refetch with includeExpired=True"
+            )
         progress = _load_cache_progress(target_path)
         seeded = _load_backtest_cache(target_path)
         for symbol in TRADE_SYMBOLS:
@@ -7649,8 +7753,15 @@ def _fetch_ibkr_24h(
         # queries against older dates frequently hang past the client
         # timeout, so a 60s retry mostly waits twice for the same stall
         # (probed live 2026-12-19 during the 365-day pull). Daily "1 D"
-        # requests answer or fail fast and tile the same window.
-        chunk = _ibkr_request_rows(ib, contract, anchor, f"{int(chunk_days)} D")
+        # requests answer or fail fast and tile the same window. For
+        # anchors more than 30 days before the fetch end the weekly
+        # attempt is skipped outright (probed 2026-12-24: every old
+        # weekly request burned the full 30s timeout, then daily tiling
+        # succeeded in about the same time).
+        if anchor >= end - timedelta(days=30):
+            chunk = _ibkr_request_rows(ib, contract, anchor, f"{int(chunk_days)} D")
+        else:
+            chunk = []
         if not chunk:
             cursor = anchor
             daily: list[dict] = []
@@ -7814,6 +7925,8 @@ def _fetch_ibkr_24h(
                 grouped[symbol] = [merged[key] for key in sorted(merged)]
                 print(f"IBKR 24h {root}: {len(grouped[symbol])} bars total", flush=True)
                 _persist()
+    except SplicedContractMismatch:
+        raise
     except Exception as exc:
         print(f"IBKR 24h fetch failed: {exc}", flush=True)
         if spliced:
@@ -7845,6 +7958,7 @@ def _load_ibkr_network(days: int, cache_path: Path | None = None) -> dict[str, l
                 grouped, cache_path, contracts=contracts, extra_meta=extra or None
             )
             print(f"saved IBKR 24h bars to {target}", flush=True)
+            print(format_cache_data_quality(grouped, meta), flush=True)
         except (OSError, TypeError, ValueError) as exc:
             print(f"warning: could not save backtest bar cache: {exc}", flush=True)
     return grouped
@@ -8213,6 +8327,15 @@ def main(argv: list[str] | None = None) -> int:
             "deterministic offline bars. Default: --days. 0 disables the fallback"
         ),
     )
+    parser.add_argument(
+        "--data-quality",
+        action="store_true",
+        help=(
+            "Offline: print flat-bar (h == l) share per symbol/month for the "
+            "backtest bar cache (flag >5%%) plus any substituted-segment "
+            "mismatches, then exit (1 when anything is flagged)"
+        ),
+    )
     parser.add_argument("--commission", type=float, default=DEFAULT_COMMISSION_PER_CONTRACT)
     parser.add_argument("--slippage-ticks", type=int, default=DEFAULT_SLIPPAGE_TICKS)
     parser.add_argument("--csv", default=str(ROOT / "backtest_results.csv"))
@@ -8225,6 +8348,13 @@ def main(argv: list[str] | None = None) -> int:
             "replay still refuses entries the way the live guard does",
             flush=True,
         )
+    if args.data_quality:
+        dq_path = Path(args.bars_cache) if args.bars_cache else BACKTEST_BARS_CACHE_PATH
+        dq_grouped = _load_backtest_cache(dq_path)
+        dq_meta = _load_cache_meta(dq_path)
+        print(format_cache_data_quality(dq_grouped, dq_meta), flush=True)
+        flagged = any(row["flagged"] for row in cache_data_quality(dq_grouped))
+        return 1 if flagged or spliced_contract_mismatches(dq_meta) else 0
     if args.synthetic_days is not None and args.synthetic_days < 0:
         print("--synthetic-days must be >= 0", flush=True)
         return 2

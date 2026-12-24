@@ -68,6 +68,12 @@ from backtest import (
     _save_backtest_cache,
     _gap_overlaps_rth,
     _segment_contract,
+    SplicedContractMismatch,
+    _defined_contracts_by_expiry,
+    _resolve_quarterly_contract,
+    cache_data_quality,
+    format_cache_data_quality,
+    spliced_contract_mismatches,
     _trade_bucket_stats,
     _pattern_stats,
     _trade_leg_pattern,
@@ -871,7 +877,7 @@ class IbkrCacheTests(unittest.TestCase):
             self.assertEqual(_load_cache_progress(path), {"MES:202612:a->b"})
             self.assertEqual(list(Path(tmp).iterdir()), [path])
 
-    def test_segment_contract_substitutes_earliest_defined_when_front_purged(self):
+    def test_segment_contract_aborts_instead_of_substituting_back_month(self):
         from types import SimpleNamespace
 
         z6 = SimpleNamespace(
@@ -879,31 +885,118 @@ class IbkrCacheTests(unittest.TestCase):
             localSymbol="MESZ6",
             lastTradeDateOrContractMonth="20261218",
         )
-        h7 = SimpleNamespace(
-            symbol="MES",
-            localSymbol="MESH7",
-            lastTradeDateOrContractMonth="20270319",
-        )
 
         class _FakeDefinedIB:
+            def __init__(self):
+                self.seen = []
+
             def qualifyContracts(self, contract):
-                # The purged Sep-2026 front month never qualifies; the
-                # still-defined listings do.
+                self.seen.append(contract)
+                # Expired Sep-2026 front month does not qualify even
+                # though a still-defined Dec contract exists.
                 if str(getattr(contract, "lastTradeDateOrContractMonth", "")) == "202609":
                     return []
-                return [contract]
+                return [z6]
 
             def reqContractDetails(self, contract):
-                return [SimpleNamespace(contract=h7), SimpleNamespace(contract=z6)]
+                self.seen.append(contract)
+                return [SimpleNamespace(contract=z6)]
 
         window = quarterly_front_windows(
             datetime(2026, 6, 20, 17, 0, tzinfo=CT),
             datetime(2026, 9, 12, 17, 0, tzinfo=CT),
         )[0]
         self.assertEqual(window["contract_month"], "202609")
-        chosen, label = _segment_contract(_FakeDefinedIB(), "MES", window, {})
-        self.assertIs(chosen, z6)
-        self.assertEqual(label, "MESZ6")
+        fake = _FakeDefinedIB()
+        with self.assertRaises(SplicedContractMismatch):
+            _segment_contract(fake, "MES", window, {})
+        for contract in fake.seen:
+            self.assertTrue(getattr(contract, "includeExpired", False))
+
+    def test_segment_contract_aborts_on_fetched_local_symbol_mismatch(self):
+        from types import SimpleNamespace
+
+        class _WrongContractIB:
+            def qualifyContracts(self, contract):
+                return [
+                    SimpleNamespace(
+                        symbol="MES",
+                        localSymbol="MESZ6",
+                        lastTradeDateOrContractMonth="20261218",
+                    )
+                ]
+
+        window = quarterly_front_windows(
+            datetime(2026, 6, 20, 17, 0, tzinfo=CT),
+            datetime(2026, 9, 12, 17, 0, tzinfo=CT),
+        )[0]
+        with self.assertRaises(SplicedContractMismatch):
+            _segment_contract(_WrongContractIB(), "MES", window, {})
+
+    def test_include_expired_on_every_future_call(self):
+        from types import SimpleNamespace
+
+        class _RecordingIB:
+            def __init__(self):
+                self.seen = []
+
+            def qualifyContracts(self, contract):
+                self.seen.append(contract)
+                return [contract]
+
+            def reqContractDetails(self, contract):
+                self.seen.append(contract)
+                return [
+                    SimpleNamespace(
+                        contract=SimpleNamespace(
+                            symbol="MES",
+                            localSymbol="MESU6",
+                            lastTradeDateOrContractMonth="20260918",
+                        )
+                    )
+                ]
+
+        fake = _RecordingIB()
+        self.assertIsNotNone(_resolve_quarterly_contract(fake, "MES", 2026, 9))
+        self.assertEqual(len(_defined_contracts_by_expiry(fake, "MES")), 1)
+        window = quarterly_front_windows(
+            datetime(2026, 6, 20, 17, 0, tzinfo=CT),
+            datetime(2026, 9, 12, 17, 0, tzinfo=CT),
+        )[0]
+        _contract, label = _segment_contract(fake, "MES", window, {})
+        self.assertEqual(label, "MESU6")
+        self.assertGreaterEqual(len(fake.seen), 3)
+        for contract in fake.seen:
+            self.assertTrue(
+                getattr(contract, "includeExpired", False),
+                f"includeExpired missing on {contract!r}",
+            )
+
+    def test_cache_data_quality_flags_flat_months_and_substitutions(self):
+        grouped = {
+            "SPY": [
+                {"time": datetime(2026, 1, 5, 9, 30, tzinfo=CT), "high": 10.0, "low": 10.0},
+                {"time": datetime(2026, 1, 5, 9, 31, tzinfo=CT), "high": 10.0, "low": 10.0},
+                {"time": datetime(2026, 2, 2, 9, 30, tzinfo=CT), "high": 11.0, "low": 10.0},
+            ]
+        }
+        rows = cache_data_quality(grouped)
+        self.assertEqual(
+            [(r["month"], r["flat_pct"], r["flagged"]) for r in rows],
+            [("2026-01", 100.0, True), ("2026-02", 0.0, False)],
+        )
+        meta = {
+            "spliced_contracts": {
+                "MES": [
+                    {"local_symbol": "MESU6", "fetched_local_symbol": "MESZ6"},
+                    {"local_symbol": "MESZ6", "fetched_local_symbol": "MESZ6"},
+                ]
+            }
+        }
+        self.assertEqual(spliced_contract_mismatches(meta), ["MES:MESU6!=MESZ6"])
+        report = format_cache_data_quality(grouped, meta)
+        self.assertIn("SUBSTITUTED SEGMENTS", report)
+        self.assertIn("FLAG", report)
 
     def test_gap_overlaps_rth_distinguishes_structural_overnight_holes(self):
         overnight = (
