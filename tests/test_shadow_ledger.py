@@ -103,24 +103,74 @@ class ShadowLedgerTests(unittest.TestCase):
         self.assertEqual(lines, [])
         self.assertEqual(shadow.load_ledger(self.path)["entries"], [])
 
-    def test_bracket_tp1_tp2_runner_trail(self):
+    def test_bracket_tp1_tp2_fixed_stop_runner(self):
+        # Live TRAIL_PCT=0: runner rides the fixed stop (2026-12-24
+        # audit — shadow previously substituted a 0.12% trail).
         self._observe([_alert(aligned=2)])
-        # Short ref 28000: TP1 27958, TP2 27916, stop 28084.
+        # Short ref 28000, slipped entry 27999.75: TP1 ~27957.8,
+        # TP2 ~27915.8, stop ~28083.7.
         bars = {"QQQ": [
             _bar(1, 28010, 27950, 27960),   # TP1
-            _bar(2, 27970, 27910, 27920),   # TP2, runner extreme 27916
-            _bar(3, 27930, 27880, 27890),   # trail stop ~27949.6 not hit
-            _bar(4, 27960, 27900, 27940),   # adverse 27960 > trail -> exit
+            _bar(2, 27970, 27910, 27920),   # TP2
+            _bar(3, 27960, 27900, 27940),   # adverse 27960 < stop: runner rides
         ]}
+        lines = self._observe([], now=NOW + timedelta(minutes=4), bars=bars)
+        self.assertEqual(lines, [])
+        entry = shadow.load_ledger(self.path)["entries"][0]
+        self.assertEqual(entry["status"], "open")
+        self.assertEqual([leg["kind"] for leg in entry["legs"]],
+                         ["TP1", "TP2"])
+        self.assertEqual(entry["assumptions"]["trail_pct"], 0.0)
+        self.assertFalse(entry["assumptions"]["risk_rules_modeled"])
+        # Runner finally stops at the fixed stop.
+        bars = {"QQQ": [_bar(4, 28100, 28090, 28095)]}
         lines = self._observe([], now=NOW + timedelta(minutes=5), bars=bars)
         self.assertEqual(len(lines), 1)
-        self.assertIn("SHADOW_CLOSE", lines[0])
+        entry = shadow.load_ledger(self.path)["entries"][0]
+        self.assertEqual(entry["status"], "closed")
+        self.assertEqual([leg["kind"] for leg in entry["legs"]],
+                         ["TP1", "TP2", "STOP"])
+
+    def test_runner_trail_only_when_live_trail_enabled(self):
+        settings = dict(SETTINGS, TRAIL_PCT=0.12)
+        shadow.observe([_alert(aligned=2)], _views(), _rows(), settings,
+                       NOW, path=self.path)
+        bars = {"QQQ": [
+            _bar(1, 28010, 27950, 27960),   # TP1
+            _bar(2, 27970, 27910, 27920),   # TP2, runner extreme ~27915.8
+            _bar(3, 27930, 27880, 27890),   # trail stop ~27949 not hit
+            _bar(4, 27960, 27900, 27940),   # adverse 27960 > trail -> exit
+        ]}
+        shadow.observe([], _views(), _rows(), settings,
+                       NOW + timedelta(minutes=5), bars_by_symbol=bars,
+                       path=self.path)
         entry = shadow.load_ledger(self.path)["entries"][0]
         self.assertEqual(entry["status"], "closed")
         self.assertEqual([leg["kind"] for leg in entry["legs"]],
                          ["TP1", "TP2", "RUNNER_TRAIL"])
         self.assertGreater(entry["pnl_usd"], 0)
-        self.assertGreater(entry["r_multiple"], 0)
+
+    def test_forming_bar_not_watermarked_final_high_low_counts(self):
+        # 2026-12-24 audit Bug 2: a bar seen mid-minute touching TP1
+        # must not watermark; its final high can still stop the trade.
+        self._observe([_alert(aligned=2)])
+        partial = {"QQQ": [_bar(1, 28010, 27950, 27960)]}  # TP1 touched
+        lines = self._observe([], now=NOW + timedelta(seconds=90),
+                              bars=partial)
+        self.assertEqual(lines, [])
+        entry = shadow.load_ledger(self.path)["entries"][0]
+        self.assertEqual(entry["status"], "open")
+        self.assertEqual(entry["legs"], [])
+        self.assertIsNone(entry["last_bar_ct"])
+        # Same bar completed: final high 28100 touched the stop too,
+        # stop-first wins over the TP1 the partial bar showed.
+        final = {"QQQ": [_bar(1, 28100, 27950, 28095)]}
+        lines = self._observe([], now=NOW + timedelta(minutes=2), bars=final)
+        self.assertEqual(len(lines), 1)
+        entry = shadow.load_ledger(self.path)["entries"][0]
+        self.assertEqual([leg["kind"] for leg in entry["legs"]],
+                         ["STOP", "STOP", "STOP"])
+        self.assertLess(entry["pnl_usd"], -500)
 
     def test_stop_first_when_bar_touches_both(self):
         self._observe([_alert(aligned=3)])
@@ -129,9 +179,10 @@ class ShadowLedgerTests(unittest.TestCase):
         entry = shadow.load_ledger(self.path)["entries"][0]
         self.assertEqual([leg["kind"] for leg in entry["legs"]],
                          ["STOP", "STOP", "STOP"])
-        # 3 contracts x 84 pts x $2 = -$504, R = -1.
-        self.assertAlmostEqual(entry["pnl_usd"], -504.0, places=1)
-        self.assertAlmostEqual(entry["r_multiple"], -1.0, places=3)
+        # Slipped entry 27999.75, stop leg slipped to 28084:
+        # 3 x -84.25 pts x $2 = -$505.50, less $3.72 commissions.
+        self.assertAlmostEqual(entry["pnl_usd"], -509.22, places=2)
+        self.assertAlmostEqual(entry["r_multiple"], -1.01, places=2)
 
     def test_expiry_marks_to_last_close(self):
         self._observe([_alert(aligned=1)])
@@ -144,7 +195,9 @@ class ShadowLedgerTests(unittest.TestCase):
         self.assertEqual(entry["status"], "expired")
         self.assertEqual([leg["kind"] for leg in entry["legs"]],
                          ["EXPIRED_MARK"] * 3)
-        self.assertAlmostEqual(entry["pnl_usd"], -60.0, places=1)
+        # Mark 28010 slipped to 28010.25 vs entry 27999.75:
+        # 3 x -10.5 pts x $2 = -$63, less $3.72 commissions.
+        self.assertAlmostEqual(entry["pnl_usd"], -66.72, places=2)
 
     def test_summary_by_alignment_excludes_pre_ledger(self):
         self._observe([_alert(aligned=1)])

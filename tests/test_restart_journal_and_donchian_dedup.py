@@ -121,6 +121,58 @@ class JournalExitReconcileTests(unittest.TestCase):
             self.assertEqual(again, [])
             self.assertEqual(len(trader.load_trade_journal()[0]["exits"]), 3)
 
+    def test_live_tp1_not_double_counted_on_restart_reconcile(self):
+        # 2026-12-24 audit Bug 1: TP1 filled + journaled live (no
+        # exec_id on the recorded exit), then the stop filled x2
+        # while the scanner was down. Reconcile must journal only
+        # the two stop contracts, not TP1 again + one stop.
+        # Short 3 @ 27710.25, TP1 27627.25 (+83 pts), stop fills
+        # 27844.25 (-134 pts): true pnl = (83 - 268) x $2 = -$370.
+        # The bug recorded TP1 twice + one stop = +$64 (a fake win).
+        tp1_at = datetime(2026, 12, 22, 9, 0, tzinfo=CT)
+        stop_at = datetime(2026, 12, 22, 9, 21, tzinfo=CT)
+        fills = [
+            _fill("MNQ", "MNQH7", "BOT", 1, 27627.25, tp1_at, "tp1-exec"),
+            _fill("MNQ", "MNQH7", "BOT", 1, 27844.25, stop_at, "stop-1"),
+            _fill("MNQ", "MNQH7", "BOT", 1, 27844.25, stop_at, "stop-2"),
+        ]
+        with tempfile.TemporaryDirectory() as tmp:
+            trader, _journal = self._trader(tmp, fills)
+            # Live TP1 journaling (pre-fix shape: no exec_id stored).
+            trader._record_journal_exit("QQQ", "TP1", 27627.25, 1, tp1_at)
+            trade = trader.load_trade_journal()[0]
+            self.assertEqual(len(trade["exits"]), 1)
+            self.assertIsNone(trade["exits"][0].get("exec_id"))
+            actions = trader._reconcile_journal_exits(
+                datetime(2026, 12, 22, 9, 30, tzinfo=CT), detail={}
+            )
+            self.assertEqual(len(actions), 1)
+            trade = trader.load_trade_journal()[0]
+            self.assertEqual(trade["status"], "CLOSED")
+            self.assertEqual([e["type"] for e in trade["exits"]],
+                             ["TP1", "STOP", "STOP"])
+            self.assertAlmostEqual(trade["pnl"], -370.0, places=2)
+
+    def test_live_exit_persists_exec_id_and_dedupes(self):
+        tp1_at = datetime(2026, 12, 22, 9, 0, tzinfo=CT)
+        stop_at = datetime(2026, 12, 22, 9, 21, tzinfo=CT)
+        fills = [
+            _fill("MNQ", "MNQH7", "BOT", 1, 27627.25, tp1_at, "tp1-exec"),
+            _fill("MNQ", "MNQH7", "BOT", 2, 27844.25, stop_at, "stop-exec"),
+        ]
+        with tempfile.TemporaryDirectory() as tmp:
+            trader, _journal = self._trader(tmp, fills)
+            trader._record_journal_exit(
+                "QQQ", "TP1", 27627.25, 1, tp1_at, exec_id="tp1-exec")
+            trade = trader.load_trade_journal()[0]
+            self.assertEqual(trade["exits"][0]["exec_id"], "tp1-exec")
+            trader._reconcile_journal_exits(
+                datetime(2026, 12, 22, 9, 30, tzinfo=CT), detail={})
+            trade = trader.load_trade_journal()[0]
+            self.assertEqual([e["type"] for e in trade["exits"]],
+                             ["TP1", "STOP"])
+            self.assertAlmostEqual(trade["pnl"], -370.0, places=2)
+
     def test_no_matching_fills_leaves_trade_open(self):
         with tempfile.TemporaryDirectory() as tmp:
             trader, _journal = self._trader(tmp, [])

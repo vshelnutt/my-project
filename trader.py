@@ -3491,7 +3491,23 @@ class PaperTrader:
         except Exception:
             log.debug("Journal open-trade record failed", exc_info=True)
 
-    def _record_journal_exit(self, symbol, kind, price, qty, when) -> dict | None:
+    @staticmethod
+    def _trade_exec_id(trade) -> str | None:
+        """First IBKR execution ID on a filled order trade, if present.
+
+        Persisted on live journal exits so restart reconciliation can
+        dedupe by exec ID instead of re-journaling a TP that already
+        filled while the scanner was up (2026-12-24 audit, Bug 1).
+        """
+        for fill in getattr(trade, "fills", None) or []:
+            execution = getattr(fill, "execution", fill)
+            exec_id = getattr(execution, "execId", None)
+            if exec_id:
+                return str(exec_id)
+        return None
+
+    def _record_journal_exit(self, symbol, kind, price, qty, when,
+                             exec_id=None) -> dict | None:
         """Append one scaled exit. Returns the trade when it just closed, else None."""
         try:
             trade = self._open_journal_trade(symbol)
@@ -3515,6 +3531,7 @@ class PaperTrader:
                     "exit_slippage_ticks": (None if not slip else slip["ticks"]),
                     "exit_slippage_points": (None if not slip else slip["points"]),
                     "exit_slippage_usd": (None if not slip else slip["usd"]),
+                    "exec_id": (str(exec_id) if exec_id else None),
                 }
             )
             trade["pnl"] = round(sum(float(item.get("pnl") or 0) for item in trade["exits"]), 2)
@@ -3623,28 +3640,10 @@ class PaperTrader:
                 for item in trade.get("exits") or []
                 if item.get("exec_id")
             }
-            recorded = 0
-            recorded_pnl = 0.0
-            last_price = None
-            last_kind = "EXIT"
-            for fill in fills:
-                if recorded >= missing:
-                    break
-                if fill["root"] != root or fill["side"] != exit_side:
-                    continue
-                if fill["time"] < entry_time:
-                    continue
-                local = trade.get("local_symbol")
-                if local and fill.get("local_symbol") and str(fill["local_symbol"]).upper() != str(local).upper():
-                    continue
-                if fill.get("exec_id") and fill["exec_id"] in recorded_ids:
-                    continue
-                qty = min(int(fill["qty"]), missing - recorded)
-                if qty <= 0:
-                    continue
+
+            def _classify(fill) -> str:
                 # Classify by planned levels: at/past stop adverse =
                 # STOP, near a TP = that TP, else plain EXIT.
-                kind = "EXIT"
                 stop = _planned_exit_price(trade, "STOP")
                 is_long = exit_side == "SELL"
                 if stop is not None and (
@@ -3655,13 +3654,69 @@ class PaperTrader:
                     # adverse fills are still the stop leg.
                     or abs(fill["price"] - stop) <= max(1.0, stop * 0.001)
                 ):
-                    kind = "STOP"
-                else:
-                    for tp_kind in ("TP1", "TP2"):
-                        level = _planned_exit_price(trade, tp_kind)
-                        if level is not None and abs(fill["price"] - level) <= max(1.0, level * 0.001):
-                            kind = tp_kind
-                            break
+                    return "STOP"
+                for tp_kind in ("TP1", "TP2"):
+                    level = _planned_exit_price(trade, tp_kind)
+                    if level is not None and abs(fill["price"] - level) <= max(1.0, level * 0.001):
+                        return tp_kind
+                return "EXIT"
+
+            def _eligible(fill) -> bool:
+                if fill["root"] != root or fill["side"] != exit_side:
+                    return False
+                if fill["time"] < entry_time:
+                    return False
+                local = trade.get("local_symbol")
+                if local and fill.get("local_symbol") and str(fill["local_symbol"]).upper() != str(local).upper():
+                    return False
+                return not (fill.get("exec_id") and fill["exec_id"] in recorded_ids)
+
+            # Claim fills already journaled live (2026-12-24 audit,
+            # Bug 1): live exits recorded before exec IDs were
+            # persisted have no exec_id to dedupe on, so without this
+            # a TP1 that filled while the scanner was up is journaled
+            # a second time here and a stop contract is dropped.
+            # Each recorded exit claims matching fill qty (same
+            # classified kind, price within tolerance of the recorded
+            # price); only unclaimed fill qty is journaled below.
+            claimed: dict[int, int] = {}
+            for item in trade.get("exits") or []:
+                if item.get("exec_id"):
+                    continue  # deduped by exec ID in _eligible
+                want = int(item.get("qty") or 0)
+                kind_want = str(item.get("type") or "").upper()
+                try:
+                    price_want = float(item.get("price"))
+                except (TypeError, ValueError):
+                    continue
+                for idx, fill in enumerate(fills):
+                    if want <= 0:
+                        break
+                    if not _eligible(fill):
+                        continue
+                    if kind_want in ("TP1", "TP2", "STOP") \
+                            and _classify(fill) != kind_want:
+                        continue
+                    if abs(fill["price"] - price_want) > max(1.0, price_want * 0.001):
+                        continue
+                    take = min(want, int(fill["qty"]) - claimed.get(idx, 0))
+                    if take > 0:
+                        claimed[idx] = claimed.get(idx, 0) + take
+                        want -= take
+            recorded = 0
+            recorded_pnl = 0.0
+            last_price = None
+            last_kind = "EXIT"
+            for idx, fill in enumerate(fills):
+                if recorded >= missing:
+                    break
+                if not _eligible(fill):
+                    continue
+                qty = min(int(fill["qty"]) - claimed.get(idx, 0),
+                          missing - recorded)
+                if qty <= 0:
+                    continue
+                kind = _classify(fill)
                 planned = _planned_exit_price(trade, kind)
                 slip = exit_slippage(symbol, trade.get("side", ""), planned, fill["price"], qty)
                 pnl = futures_pnl(symbol, trade.get("side", ""), float(trade["entry_price"]), fill["price"], qty)
@@ -5424,7 +5479,8 @@ class PaperTrader:
             if tp1_done and not state.get("tp1_done"):
                 state["tp1_done"] = True
                 self._record_journal_exit(
-                    symbol, "TP1", state.get("tp1_price"), int(state.get("tp1_qty") or 0), when
+                    symbol, "TP1", state.get("tp1_price"), int(state.get("tp1_qty") or 0), when,
+                    exec_id=self._trade_exec_id(state.get("tp1_trade")),
                 )
             state["tp2_done"] = True
             state["tp2_trade"] = close_trade
@@ -5663,7 +5719,8 @@ class PaperTrader:
                 if not runner_qty:
                     runner_qty = int(state.get("trailing_qty") or state.get("runner_qty") or 0)
                 if runner_qty:
-                    self._record_journal_exit(symbol, "RUNNER", runner_price, runner_qty, when)
+                    self._record_journal_exit(symbol, "RUNNER", runner_price, runner_qty, when,
+                                          exec_id=self._trade_exec_id(state.get("trailing_trade")))
                 self._finish_journal_trade(symbol, when)
                 self._scaled_positions.pop(symbol, None)
                 continue
@@ -5680,7 +5737,8 @@ class PaperTrader:
                     int(state.get("quantity") or 0), bool(state.get("tp1_done")), bool(state.get("tp2_done"))
                 )
                 if remaining:
-                    self._record_journal_exit(symbol, "STOP", stop_price, remaining, when)
+                    self._record_journal_exit(symbol, "STOP", stop_price, remaining, when,
+                                          exec_id=self._trade_exec_id(state.get("stop_trade")))
                 self._finish_journal_trade(symbol, when)
                 self._scaled_positions.pop(symbol, None)
                 continue
@@ -5707,13 +5765,15 @@ class PaperTrader:
             if tp1_new:
                 state["tp1_done"] = True
                 self._record_journal_exit(
-                    symbol, "TP1", state.get("tp1_price"), int(state.get("tp1_qty") or 0), when
+                    symbol, "TP1", state.get("tp1_price"), int(state.get("tp1_qty") or 0), when,
+                    exec_id=self._trade_exec_id(state.get("tp1_trade")),
                 )
                 actions.append(f"TP1 filled {symbol}")
             if tp2_new:
                 state["tp2_done"] = True
                 self._record_journal_exit(
-                    symbol, "TP2", state.get("tp2_price"), int(state.get("tp2_qty") or 0), when
+                    symbol, "TP2", state.get("tp2_price"), int(state.get("tp2_qty") or 0), when,
+                    exec_id=self._trade_exec_id(state.get("tp2_trade")),
                 )
                 actions.append(f"TP2 filled {symbol}")
             if tp1_new or tp2_new:

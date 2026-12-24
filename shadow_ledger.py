@@ -9,16 +9,36 @@ real orders in ``main._trade_alerts``; this module never places orders.
 
 Bracket mirrored from live MR settings: stop ``STOP_LOSS_PCT`` (0.30%),
 TP1 1 contract at +0.5x target (+0.15%), TP2 1 at +1.0x target
-(+0.30%), runner 1 trailing ``TRAIL_PCT`` after TP2 (live settings run
-trail disabled at 0; the shadow uses 0.12% then, per the forward-test
-spec, tightening to 0.06% past +0.40% runner profit like the live
-runner rule). Documented simplifications vs live fills:
+(+0.30%), runner 1 protected by the fixed stop, or trailing
+``TRAIL_PCT`` after TP2 when live settings enable a trail (live
+``TRAIL_PCT=0`` since 2026-12-19, so the runner rides the fixed stop
+exactly like live; an earlier shadow version substituted a 0.12%
+trail live had off — fixed 2026-12-24). Costs mirror the backtester:
+1-tick adverse slippage on entry and market exits (stop/runner/expiry;
+TP limits fill at their level), $0.62/contract/side commission.
+Documented simplifications vs live fills:
 
-- Entry is the alert reference price (1m close), no slippage/fees.
+- Entry is the alert reference price (forming 1m close, same trigger
+  live trades on) slipped 1 tick adverse; bracket anchors off that
+  slipped entry like live fill anchoring. Resolution starts with the
+  first 1m bar opening after the alert — the remainder of the entry
+  bar is not resolved (live brackets rest during it).
+- Only COMPLETED 1m bars resolve (bar open + 1m <= now); a forming
+  bar is rechecked next cycle, never watermarked early
+  (2026-12-24 audit, Bug 2).
 - 1m bar high/low decides fills; a bar touching both stop and a TP
   fills the stop first (conservative).
-- Runner trail checks the extreme from prior bars, then updates it.
-- Unresolved shadows expire at 15:00 CT marked to the last bar close.
+- Runner trail (when enabled) checks the extreme from prior bars,
+  then updates it.
+- Risk rules are NOT modeled: no cooldown, 2-strike, daily-loss
+  kill, same-side cap, or basket rank — every alignment level logs
+  so levels stay comparable; ADX/ATR/active-symbol gate outcomes are
+  recorded and the summary slices gate-passing entries separately.
+- Unresolved shadows expire at 15:00 CT marked to the last completed
+  bar close, slipped 1 tick adverse.
+- Entries opened before 2026-12-24 carry no ``assumptions`` stamp and
+  resolved under the old rules (0.12% trail, no costs, forming bars
+  could watermark); judge them separately from stamped entries.
 
 One shadow per symbol/direction signal episode: repeat cycles while
 the signal stays active do not re-log; the episode re-arms only after
@@ -36,19 +56,21 @@ from __future__ import annotations
 import json
 import logging
 import os
-from datetime import datetime, time as dtime
+from datetime import datetime, time as dtime, timedelta
 from pathlib import Path
 from zoneinfo import ZoneInfo
 
-from config import FUTURE_MULTIPLIER, SYMBOLS
+from config import FUTURE_MULTIPLIER, FUTURE_TICK, SYMBOLS
 from regime import display_regime
 
 CT = ZoneInfo("America/Chicago")
 LEDGER_PATH = Path(__file__).resolve().parent / "shadow_ledger.json"
 EXPIRY_CT = dtime(15, 0)
-DEFAULT_TRAIL_PCT = 0.12
 RUNNER_TIGHTEN_PROFIT_PCT = 0.40
 RUNNER_TIGHTEN_TRAIL_PCT = 0.06
+# Backtester cost model (backtest.py defaults, Dec-16 fills audit).
+SLIPPAGE_TICKS = 1
+COMMISSION_PER_CONTRACT_SIDE = 0.62
 
 log = logging.getLogger("scanner.shadow")
 
@@ -118,9 +140,8 @@ def _bracket(direction: str, ref: float, settings: dict) -> dict:
 
     stop_pct = _pct("STOP_LOSS_PCT", 0.30)
     target_pct = _pct("TAKE_PROFIT_PCT", 0.30)
-    trail_pct = _pct("TRAIL_PCT", 0.0)
-    if trail_pct <= 0:
-        trail_pct = DEFAULT_TRAIL_PCT
+    # Live value as-is: 0 = trail disabled, runner rides fixed stop.
+    trail_pct = max(0.0, _pct("TRAIL_PCT", 0.0))
     sign = 1.0 if direction == "LONG" else -1.0
     return {
         "stop_pct": stop_pct,
@@ -132,15 +153,25 @@ def _bracket(direction: str, ref: float, settings: dict) -> dict:
     }
 
 
+def _entry_price(entry: dict) -> float:
+    return float(entry.get("entry_price") or entry["ref_price"])
+
+
 def _leg(entry: dict, kind: str, price: float, when: str) -> dict:
     sign = 1.0 if entry["direction"] == "LONG" else -1.0
-    points = sign * (price - entry["ref_price"])
+    # Market exits slip 1 tick adverse; TP limits fill at level.
+    if entry.get("assumptions") and kind in ("STOP", "RUNNER_TRAIL",
+                                             "EXPIRED_MARK"):
+        price = price - sign * SLIPPAGE_TICKS * float(entry.get("tick") or 0)
+    points = sign * (price - _entry_price(entry))
+    commission = (COMMISSION_PER_CONTRACT_SIDE
+                  if entry.get("assumptions") else 0.0)
     return {
         "kind": kind,
         "price": round(price, 4),
         "time_ct": when,
         "points": round(points, 4),
-        "usd": round(points * entry["multiplier"], 2),
+        "usd": round(points * entry["multiplier"] - commission, 2),
     }
 
 
@@ -149,7 +180,10 @@ def _finalize(entry: dict, status: str) -> None:
     entry["pnl_contract_points"] = round(
         sum(leg["points"] for leg in entry["legs"]), 4)
     entry["pnl_usd"] = round(sum(leg["usd"] for leg in entry["legs"]), 2)
-    risk = abs(entry["ref_price"] - entry["bracket"]["stop"]) \
+    if entry.get("assumptions"):
+        entry["pnl_usd"] = round(
+            entry["pnl_usd"] - 3 * COMMISSION_PER_CONTRACT_SIDE, 2)
+    risk = abs(_entry_price(entry) - entry["bracket"]["stop"]) \
         * entry["multiplier"] * 3
     entry["r_multiple"] = round(entry["pnl_usd"] / risk, 4) if risk else None
 
@@ -173,6 +207,11 @@ def resolve_entry(entry: dict, bars: list[dict], now_ct: datetime) -> bool:
     last_close = None
     for bar in sorted(bars or [], key=lambda b: b["time"]):
         bar_ct = _ct(bar["time"])
+        # Completed bars only (Bug 2): a forming bar's final high/low
+        # is unknown; watermarking it early misses stops/TPs that
+        # print in its remaining seconds. Recheck next cycle.
+        if bar_ct + timedelta(minutes=1) > now_ct:
+            continue
         stamp = bar_ct.isoformat()
         if stamp <= last_seen or stamp <= entry["opened_at_ct"]:
             continue
@@ -201,9 +240,10 @@ def resolve_entry(entry: dict, bars: list[dict], now_ct: datetime) -> bool:
             entry["legs"].append(_leg(entry, "TP2", bracket["tp2"], stamp))
             entry["remaining"] = 1
             entry["runner_extreme"] = bracket["tp2"]
-        elif entry["remaining"] == 1 and entry.get("runner_extreme") is not None:
+        elif (entry["remaining"] == 1 and bracket.get("trail_pct", 0) > 0
+              and entry.get("runner_extreme") is not None):
             extreme = float(entry["runner_extreme"])
-            profit_pct = sign * (extreme / entry["ref_price"] - 1.0) * 100.0
+            profit_pct = sign * (extreme / _entry_price(entry) - 1.0) * 100.0
             trail_pct = bracket["trail_pct"]
             if profit_pct > RUNNER_TIGHTEN_PROFIT_PCT:
                 trail_pct = min(trail_pct, RUNNER_TIGHTEN_TRAIL_PCT)
@@ -328,6 +368,9 @@ def observe(alerts, entry_views, rows, settings, now, bars_by_symbol=None,
             row = rows_by_symbol.get(symbol) or {}
             adx15, atr15 = row.get("adx15"), row.get("atr15_pct")
             root = SYMBOLS[symbol]
+            tick = float(FUTURE_TICK.get(root, 0.25))
+            sign = 1.0 if direction == "LONG" else -1.0
+            entry_price = ref + sign * SLIPPAGE_TICKS * tick
             entry = {
                 "id": f"{now_ct:%Y%m%d%H%M%S}-{root}-{direction}",
                 "forward": True,
@@ -337,6 +380,17 @@ def observe(alerts, entry_views, rows, settings, now, bars_by_symbol=None,
                 "root": root,
                 "direction": direction,
                 "ref_price": ref,
+                "entry_price": round(entry_price, 4),
+                "tick": tick,
+                "assumptions": {
+                    "completed_bars_only": True,
+                    "slippage_ticks": SLIPPAGE_TICKS,
+                    "commission_per_contract_side":
+                        COMMISSION_PER_CONTRACT_SIDE,
+                    "trail_pct": max(0.0, float(
+                        (settings or {}).get("TRAIL_PCT", 0.0) or 0.0)),
+                    "risk_rules_modeled": False,
+                },
                 "aligned_count": aligned,
                 "indexes": alignment.get("indexes"),
                 "score": int(score),
@@ -354,7 +408,7 @@ def observe(alerts, entry_views, rows, settings, now, bars_by_symbol=None,
                                           symbol in active_symbols),
                 },
                 "multiplier": float(FUTURE_MULTIPLIER.get(root, 1.0)),
-                "bracket": _bracket(direction, ref, settings or {}),
+                "bracket": _bracket(direction, entry_price, settings or {}),
                 "status": "open",
                 "remaining": 3,
                 "legs": [],
@@ -470,6 +524,12 @@ def main() -> int:
     print(f"Pre-ledger examples excluded: {summary['pre_ledger_examples']}")
     print("Meaningful sample: ~2-3 weeks of sessions; judge 1/3 vs 2/3 "
           "vs 3/3 on PF/net, not single mornings.")
+    print("Assumptions (entries stamped 2026-12-24+): completed 1m bars "
+          "only, 1-tick adverse slippage entry/market exits, "
+          "$0.62/contract/side, live TRAIL_PCT (0 = fixed-stop runner). "
+          "Risk rules (cooldown/2-strike/daily kill/same-side cap) NOT "
+          "modeled. Pre-stamp entries used a 0.12% trail, no costs, "
+          "forming bars could watermark — judge separately.")
     return 0
 
 
