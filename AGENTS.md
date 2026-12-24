@@ -669,9 +669,12 @@ sample). No retuning, no setting kept on <30 trades, before review.
 - Profit factor ≥1.25 **net of costs** (commissions subtracted;
   journal gross P&L alone never counts).
 - Beats random entries, per leg, on **per-trade expectancy**
-  (2026-12-24 round 6): actual average net $/trade after costs
-  >75th percentile of `random_baseline.py` trials for that leg,
-  percentile built from **each trial's own average** net $/trade
+  (round 6; gate-bias margin round 8): actual average net $/trade
+  after costs **>90th percentile** of `random_baseline.py` trials
+  for that leg = PASS; **75th–90th = INCONCLUSIVE, extend** (gates
+  unapplied to random bias the percentile upward, size unknown,
+  so a marginal result cannot pass); **<75th = FAIL**. Percentile
+  built from **each trial's own average** net $/trade
   (never pooled trades, never trial totals — totals shrink toward
   zero when risk rules block entries and flatter the actual);
   actual PF reported against the trial PF distribution. Random
@@ -690,12 +693,14 @@ sample). No retuning, no setting kept on <30 trades, before review.
   code under 30 actual trades or under 10 distinct actual days
   (only days with trades count; empty days do not pad), and on
   inconsistent actual input (per-trade P&L count / day directions
-  / net must match trade count). Gate effect (round 7): ADX/ATR/
-  basket-rank gates are **not** applied to random entries (archive
-  stores no gate state; single-day recompute would not match live
-  warmup) — expected to bias the actual percentile **upward**,
-  size unknown, so a marginal PASS is suspect. Baseline method
-  frozen 2026-12-24 until this review except re-pinning the seeded
+  / net must match trade count). Gate effect (rounds 7–8): ADX/ATR/
+  basket-rank gates are **not** applied to random entries —
+  expected to bias the actual percentile **upward**, size unknown;
+  the >90th PASS margin above is the pre-registered compensation.
+  Live gate state (ADX15/ATR15%/basket rank per minute) is archived
+  daily from 2026-12-24 (`gate_state` in `bars_archive/` files) so
+  a future baseline can draw gate-passing bars only. Baseline
+  method frozen 2026-12-24 until this review except re-pinning the seeded
   test on real archived MNQ bars + real journal at 2000 trials;
   pinned synthetic/invented-actual numbers are determinism checks,
   not discrimination evidence. Opposite-direction twins do not
@@ -711,9 +716,11 @@ sample). No retuning, no setting kept on <30 trades, before review.
   beats the random-entry baseline** under the same matched
   expectancy method applied to the shadow slice — same
   days/trades-per-day/side sequence, MR windows/bracket/costs/
-  risk rules, actual avg net $/trade >75th percentile of
-  per-trial averages, placement information-only; labeled shadow
-  evidence) /
+  risk rules, same round-8 margin: >90th percentile PASS,
+  75th–90th inconclusive/extend, <75th FAIL, placement
+  information-only; `shadow_actual(min_aligned=2, gate_passing=True)`
+  supplies per-trade/days/side sequence, CLI
+  `--shadow-min-aligned 2`; labeled shadow evidence) /
   kill the failing leg (`STRATEGY_MODE` mr_only or trend_only).
   Any other change restarts the forward clock.
 

@@ -33,7 +33,8 @@ from settings_store import assemble_state, consume_flatten, load_settings, read_
 from regime import display_regime
 import shadow_ledger
 from signals import donchian_alerts, format_bar_time, format_status_table, scan
-from trader import PaperTrader, filter_alerts_by_active_symbols, filter_alerts_by_mode, format_setup_score, normalize_strategy_mode, rank_signals, select_basket_candidates, select_best_signals
+from trader import PaperTrader, filter_alerts_by_active_symbols, filter_alerts_by_mode, format_setup_score, normalize_strategy_mode, rank_signals, select_basket_candidates, select_best_signals, setup_score
+from random_baseline import record_gate_state
 from trendline_bounce import scan_trendline
 
 
@@ -693,6 +694,28 @@ def _cycle(book: MasterBook, trader: PaperTrader) -> int:
         }
     except Exception:
         logging.getLogger("scanner").debug("Bar-time hint seeding failed", exc_info=True)
+    # Archive live gate state (ADX15/ATR15%/basket rank) per minute
+    # so a future random-entry baseline can draw only from
+    # gate-passing bars (2026-12-24 round 8). Log-only, best-effort:
+    # a failure must never break scanning/trading.
+    try:
+        rows_by_symbol = {row["symbol"]: row for row in rows
+                          if isinstance(row, dict) and row.get("symbol")}
+        basket = [
+            {"rank": rank, "symbol": alert.get("symbol"),
+             "direction": alert.get("direction"),
+             "score": setup_score(alert, rows_by_symbol.get(alert.get("symbol")), settings)["score"],
+             "selected": True}
+            for rank, alert in enumerate(ranked, start=1)
+        ] + [
+            {"rank": None, "symbol": skip["symbol"],
+             "direction": skip["direction"], "score": skip["score"],
+             "selected": False}
+            for skip in basket_skipped
+        ]
+        record_gate_state(rows, basket=basket, now=now)
+    except Exception:
+        logging.getLogger("scanner").debug("Gate-state archive failed", exc_info=True)
     actions = trader.process(ranked, settings=settings)
     for line in actions:
         print(line, flush=True)

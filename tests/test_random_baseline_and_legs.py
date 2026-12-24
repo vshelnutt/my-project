@@ -27,6 +27,14 @@ until Jan 13 except this re-pin.
 TODO (round 7): re-pin on real archived MNQ session bars + real
 journal trades at default 2000 trials once bars_archive/ holds
 full sessions (2026-12-24 archive is premarket only).
+
+Round 8: gate-bias margin pre-registered — PASS only >90th
+percentile, 75th-90th INCONCLUSIVE/extend, <75 FAIL (gates not
+applied to random bias the percentile upward, size unknown).
+Live gate state archived daily (gate_state in bars_archive) for
+future gate-matched draws. shadow_actual returns the full actual
+shape (per-trade list + days/side sequence) so the 2/3-loosening
+baseline can run on the shadow slice. Then freeze until Jan 13.
 """
 import json
 import math
@@ -99,7 +107,9 @@ def test_pinned_seeded_mr_baseline_realistic_dataset():
     assert result["trial_net_median_usd"] == -1579.81
     assert result["actual_percentile"] == 83.5
     assert result["trials_beating_actual_pct"] == 16.5
-    assert result["verdict"] == "PASS >75th percentile (expectancy)"
+    # 83.5th percentile: round-8 margin makes this INCONCLUSIVE,
+    # not PASS (gate bias could explain it).
+    assert result["verdict"].startswith("INCONCLUSIVE 75th-90th")
     text = rb.format_report(result)
     assert "45.7% placement, information only" in text
     assert "83.5th percentile of random-trial averages" in text
@@ -122,7 +132,7 @@ def test_pinned_seeded_donchian_baseline_own_bracket():
     assert result["trial_pf_median"] == 0.7744
     assert result["trial_net_median_usd"] == -822.01
     assert result["actual_percentile"] == 62.5
-    assert result["verdict"] == "FAIL <=75th percentile (expectancy)"
+    assert result["verdict"] == "FAIL <75th percentile (expectancy)"
     # Donchian spec: own window (08:50 start, opening blackout
     # applies to both legs) + wider bracket + trail.
     assert rb.LEGS["TREND_DONCHIAN"]["windows"][0][0].hour == 8
@@ -336,3 +346,107 @@ def test_no_kill_flag_on_normal_day_and_untagged_leg():
     assert summary["kill_switch_day"] is False
     assert summary["per_leg"]["UNKNOWN"]["net_pnl"] == 116.28
     assert "Kill-switch" not in format_discord_recap(summary, "2026-12-22")
+
+
+def test_verdict_gate_bias_margin_boundaries():
+    assert rb.verdict_for_percentile(90.1).startswith("PASS >90th")
+    assert rb.verdict_for_percentile(90.0).startswith("INCONCLUSIVE")
+    assert rb.verdict_for_percentile(75.0).startswith("INCONCLUSIVE")
+    assert rb.verdict_for_percentile(74.9).startswith("FAIL <75th")
+
+
+def test_shadow_actual_full_shape_runs_baseline():
+    # 30 forward closed >=2/3 gate-passing shadow trades over the
+    # 10 synthetic days: per-trade list + days/side sequence must
+    # satisfy run_baseline consistency checks (round 8).
+    days = _realistic_days()
+    entries = []
+    for day in days:
+        for i, direction in enumerate(["LONG", "SHORT", "LONG"]):
+            entries.append({
+                "forward": True, "status": "closed",
+                "aligned_count": 2, "direction": direction,
+                "date_ct": day,
+                "opened_at_ct": f"{day}T{9 + i:02d}:00:00-06:00",
+                "pnl_usd": 110.0 if i == 0 else -42.50,
+                "gates": {"adx_pass": True, "atr_pass": True,
+                          "active_symbol": True}})
+    # Noise that must be excluded: 1/3, gate-failing, open, example.
+    entries += [
+        {"forward": True, "status": "closed", "aligned_count": 1,
+         "direction": "LONG", "date_ct": "2026-12-07",
+         "opened_at_ct": "2026-12-07T09:00:00-06:00", "pnl_usd": 999.0,
+         "gates": {"adx_pass": True}},
+        {"forward": True, "status": "closed", "aligned_count": 3,
+         "direction": "LONG", "date_ct": "2026-12-07",
+         "opened_at_ct": "2026-12-07T09:00:00-06:00", "pnl_usd": 999.0,
+         "gates": {"adx_pass": False}},
+        {"forward": True, "status": "open", "aligned_count": 3,
+         "direction": "LONG", "date_ct": "2026-12-07",
+         "opened_at_ct": "2026-12-07T09:00:00-06:00", "pnl_usd": None,
+         "gates": {"adx_pass": True}},
+        {"forward": False, "status": "closed", "aligned_count": 3,
+         "direction": "LONG", "date_ct": "2026-12-07",
+         "opened_at_ct": "2026-12-07T09:00:00-06:00", "pnl_usd": 999.0,
+         "gates": {"adx_pass": True}},
+    ]
+    actual = rb.shadow_actual({"entries": entries}, min_aligned=2,
+                              gate_passing=True)
+    assert actual["trades"] == 30
+    assert len(actual["pnls"]) == 30
+    assert actual["net_usd"] == round(sum(actual["pnls"]), 2)
+    assert actual["days"] == {day: ["LONG", "SHORT", "LONG"]
+                               for day in days}
+    assert "shadow" in actual["source"]
+    result = rb.run_baseline(days, actual, leg="MR", trials=20)
+    assert "error" not in result
+    assert result["actual_source"] == actual["source"]
+    assert "shadow" in rb.format_report(result)
+
+
+def test_gate_state_record_and_archive_merge(tmp_path):
+    rows = [{"symbol": "QQQ", "adx15": 21.5, "atr15_pct": 0.21,
+             "trend15": "UP"},
+            {"symbol": "SPY", "adx15": None, "atr15_pct": 0.14,
+             "trend15": "SIDEWAYS"}]
+    basket = [{"rank": 1, "symbol": "QQQ", "direction": "LONG",
+               "score": 3.25, "selected": True},
+              {"rank": None, "symbol": "SPY", "direction": "LONG",
+               "score": float("-inf"), "selected": False}]
+    gate_path = tmp_path / "gate_state_today.json"
+    now = datetime(2026, 12, 23, 9, 30, 45, tzinfo=CT)
+    rb.record_gate_state(rows, basket=basket, now=now, path=gate_path)
+    # Same minute upserts, next minute appends.
+    rb.record_gate_state(rows, basket=[], now=now, path=gate_path)
+    rb.record_gate_state(rows, basket=basket,
+                         now=now + timedelta(minutes=1), path=gate_path)
+    raw = json.loads(gate_path.read_text())
+    assert raw["date"] == "2026-12-23"
+    assert len(raw["gate_state"]) == 2
+    snap = raw["gate_state"][1]
+    assert snap["time_ct"] == "2026-12-23T09:31:00-06:00"
+    assert snap["symbols"]["QQQ"] == {"adx15": 21.5, "atr15_pct": 0.21,
+                                       "trend15": "UP"}
+    assert snap["symbols"]["SPY"]["adx15"] is None
+    assert snap["symbols"]["SPY"]["trend15"] is None
+    assert snap["basket"][0] == {"rank": 1, "symbol": "QQQ",
+                                  "direction": "LONG", "score": 3.25,
+                                  "selected": True}
+    assert snap["basket"][1]["score"] is None  # -inf never serialized
+    # Archive merges matching-date gate state into the bars file.
+    source = tmp_path / "intraday_bars.json"
+    bars = [{"t": "2026-12-23T09:30:00-06:00", "o": 28000, "h": 28001,
+             "l": 27999, "c": 28000}]
+    source.write_text(json.dumps(
+        {"date": "2026-12-23", "contracts": {}, "bars": {"QQQ": bars}}))
+    archived = rb.archive_intraday_bars(source, tmp_path / "archive",
+                                        gate_state_source=gate_path)
+    merged = json.loads(archived.read_text())
+    assert len(merged["gate_state"]) == 2
+    assert merged["bars"]["QQQ"] == bars
+    # Date mismatch: no merge, bars still archive.
+    gate_path.write_text(json.dumps({"date": "2026-12-22",
+                                     "gate_state": [{"time_ct": "x"}]}))
+    archived = rb.archive_intraday_bars(source, tmp_path / "archive",
+                                        gate_state_source=gate_path)
+    assert "gate_state" not in json.loads(archived.read_text())

@@ -36,9 +36,15 @@ the live bot enforces. So:
   where each leg's bracket does worse, and basket ranking picks
   the best setup while random picks none — so the random side is
   expected to look worse than a gate-matched random side, biasing
-  the actual's percentile UPWARD (flattering). Size unknown until
-  gate state is archived; treat a marginal PASS with suspicion.
-  Active-symbol has no effect (MNQ-only both sides).
+  the actual's percentile UPWARD (flattering), size unknown.
+  Round 8 pre-registers a margin for that bias instead of just
+  labeling it: PASS only above the 90th percentile, 75th-90th =
+  INCONCLUSIVE (extend), below 75th = FAIL. Live gate state
+  (ADX15/ATR15%/basket) is archived daily from round 8 onward
+  (``gate_state`` in bars_archive files) so a future baseline can
+  draw random entries only from gate-passing bars; until then
+  gates remain unapplied and the margin stands. Active-symbol
+  has no effect (MNQ-only both sides).
 - Consistency (round 7): verdict refused when the per-trade P&L
   list length != actual trade count (one +$500 entry claiming
   trades=30 must not score), when sum(per-trade) != net, or when
@@ -72,7 +78,7 @@ the live bot enforces. So:
   gates the comparison (round 5's 95% placement refusal would
   refuse almost any leg trading more than once a day).
 
-Baseline method FROZEN 2026-12-24 (round 7) until the Jan 13
+Baseline method FROZEN 2026-12-24 (rounds 7-8) until the Jan 13
 review, except re-pinning the seeded test on real archived MNQ
 session bars + real journal trades at the default 2000 trials
 once those exist. Pinned synthetic numbers prove only that the
@@ -117,6 +123,11 @@ DAILY_LOSS_KILL_USD = 750.0
 DEFAULT_SEED = 20261224
 MIN_ACTUAL_TRADES = 30
 MIN_ACTUAL_DAYS = 10
+# Round 8 gate-bias margin: gates not applied to random entries
+# bias the actual percentile upward, size unknown, so PASS needs
+# >90th percentile; 75th-90th is inconclusive (extend), <75 FAIL.
+PASS_PERCENTILE = 90.0
+INCONCLUSIVE_PERCENTILE = 75.0
 COOLDOWN_WIN_MINUTES = 5
 COOLDOWN_LOSS_MINUTES = 20
 
@@ -147,10 +158,76 @@ def _in_windows(moment: datetime, windows) -> bool:
 
 
 ARCHIVE_DIR = ROOT / "bars_archive"
+GATE_STATE_PATH = ROOT / "gate_state_today.json"
 
 
-def archive_intraday_bars(source=None, archive_dir=None) -> Path | None:
-    """Copy today's intraday_bars.json into bars_archive/<date>.json.
+def _finite_or_none(value):
+    try:
+        number = float(value)
+    except (TypeError, ValueError):
+        return None
+    return round(number, 4) if number == number and abs(number) != float("inf") else None
+
+
+def build_gate_snapshot(rows, basket=None, now=None) -> dict:
+    """One minute of live gate state (round 8): per-symbol ADX15 /
+    ATR15% / trend15 plus basket candidates with rank/score, so a
+    future baseline can draw random entries only from gate-passing
+    bars instead of relying on the percentile margin alone."""
+    moment = (now or datetime.now(CT)).astimezone(CT)
+    symbols = {}
+    for row in rows or []:
+        if not isinstance(row, dict) or not row.get("symbol"):
+            continue
+        symbols[str(row["symbol"])] = {
+            "adx15": _finite_or_none(row.get("adx15")),
+            "atr15_pct": _finite_or_none(row.get("atr15_pct")),
+            "trend15": row.get("trend15") if row.get("trend15") in ("UP", "DOWN") else None,
+        }
+    basket_rows = []
+    for item in basket or []:
+        if not isinstance(item, dict) or not item.get("symbol"):
+            continue
+        basket_rows.append({
+            "rank": item.get("rank"),
+            "symbol": str(item["symbol"]),
+            "direction": item.get("direction"),
+            "score": _finite_or_none(item.get("score")),
+            "selected": bool(item.get("selected")),
+        })
+    return {"time_ct": moment.replace(second=0, microsecond=0).isoformat(),
+            "symbols": symbols, "basket": basket_rows}
+
+
+def record_gate_state(rows, basket=None, now=None, path=None) -> Path | None:
+    """Upsert this minute's gate snapshot into gate_state_today.json
+    (reset on date change). Log-only; caller wraps best-effort so a
+    failure never breaks scanning/trading."""
+    snapshot = build_gate_snapshot(rows, basket=basket, now=now)
+    day = snapshot["time_ct"][:10]
+    target = Path(path) if path else GATE_STATE_PATH
+    try:
+        raw = json.loads(target.read_text())
+        if not isinstance(raw, dict) or raw.get("date") != day:
+            raw = {"date": day, "gate_state": []}
+    except (OSError, ValueError):
+        raw = {"date": day, "gate_state": []}
+    snapshots = [s for s in raw.get("gate_state") or []
+                 if isinstance(s, dict) and s.get("time_ct") != snapshot["time_ct"]]
+    snapshots.append(snapshot)
+    snapshots.sort(key=lambda s: s["time_ct"])
+    raw["gate_state"] = snapshots
+    tmp = target.with_suffix(".tmp")
+    tmp.write_text(json.dumps(raw))
+    tmp.replace(target)
+    return target
+
+
+def archive_intraday_bars(source=None, archive_dir=None,
+                          gate_state_source=None) -> Path | None:
+    """Copy today's intraday_bars.json into bars_archive/<date>.json,
+    merging the day's archived live gate state (round 8) as
+    ``gate_state`` when gate_state_today.json matches the bar date.
 
     intraday_bars.json is overwritten daily, so without this the
     baseline universe never grows past one day. Called best-effort
@@ -163,6 +240,14 @@ def archive_intraday_bars(source=None, archive_dir=None) -> Path | None:
         datetime.fromisoformat(day)
     except (OSError, ValueError, AttributeError):
         return None
+    gate_path = Path(gate_state_source) if gate_state_source else GATE_STATE_PATH
+    try:
+        gate_raw = json.loads(gate_path.read_text())
+        if isinstance(gate_raw, dict) and gate_raw.get("date") == day \
+                and isinstance(gate_raw.get("gate_state"), list):
+            raw["gate_state"] = gate_raw["gate_state"]
+    except (OSError, ValueError):
+        pass
     target_dir = Path(archive_dir) if archive_dir else ARCHIVE_DIR
     try:
         target_dir.mkdir(exist_ok=True)
@@ -246,8 +331,8 @@ def journal_actuals(journal=None) -> dict[str, dict]:
         side = str(trade.get("direction") or trade.get("side") or "").upper()
         direction = "SHORT" if side in ("SELL", "SHORT") else "LONG"
         bucket = actuals.setdefault(
-            leg, {"leg": leg, "trades": 0, "net_usd": 0.0,
-                  "pnls": [], "days": {}})
+            leg, {"leg": leg, "source": "paper journal", "trades": 0,
+                  "net_usd": 0.0, "pnls": [], "days": {}})
         bucket["trades"] += 1
         net = _trade_net_usd(trade)
         bucket["pnls"].append(net)
@@ -260,20 +345,61 @@ def journal_actuals(journal=None) -> dict[str, dict]:
             day: [direction for _, direction in sorted(entries)]
             for day, entries in bucket["days"].items()}
     for leg in LEGS:
-        actuals.setdefault(leg, {"leg": leg, "trades": 0,
-                                 "net_usd": 0.0, "pnls": [], "days": {}})
+        actuals.setdefault(leg, {"leg": leg, "source": "paper journal",
+                                 "trades": 0, "net_usd": 0.0,
+                                 "pnls": [], "days": {}})
     return actuals
 
 
-def shadow_actual(ledger=None) -> dict:
-    """Forward closed shadow trades — reported separately, NOT scored
-    against the baseline (shadow skips live gates/risk rules)."""
+def shadow_actual(ledger=None, min_aligned=None,
+                  gate_passing=False) -> dict:
+    """Forward closed shadow trades as a baseline-ready actual.
+
+    Reported separately, never pooled with live and never the
+    headline actual (shadow skips live risk rules). Round 8: returns
+    the full actual shape (per-trade P&L list, day -> side sequence
+    in entry-time order) so the pre-registered 2/3-loosening
+    baseline can actually run on the shadow slice — count+net alone
+    was refused by the consistency checks. ``min_aligned=2`` selects
+    the would-pass-2/3 slice; ``gate_passing=True`` keeps only
+    entries whose ADX/ATR/active-symbol gates all passed.
+    """
     if ledger is None:
         ledger = load_ledger()
-    done = [e for e in ledger.get("entries", [])
-            if e.get("forward") and e.get("status") in ("closed", "expired")]
-    return {"trades": len(done),
-            "net_usd": round(sum(e.get("pnl_usd") or 0 for e in done), 2)}
+    rows = []
+    for entry in ledger.get("entries", []):
+        if not entry.get("forward") \
+                or entry.get("status") not in ("closed", "expired"):
+            continue
+        if min_aligned is not None \
+                and int(entry.get("aligned_count") or 0) < min_aligned:
+            continue
+        if gate_passing and not all((entry.get("gates") or {}).values()):
+            continue
+        direction = str(entry.get("direction") or "").upper()
+        if direction not in ("LONG", "SHORT") \
+                or entry.get("pnl_usd") is None:
+            continue
+        try:
+            opened = datetime.fromisoformat(str(entry["opened_at_ct"]))
+        except (KeyError, TypeError, ValueError):
+            continue
+        day = str(entry.get("date_ct") or
+                  opened.astimezone(CT).date().isoformat())[:10]
+        rows.append((opened, day, direction, round(float(entry["pnl_usd"]), 2)))
+    rows.sort(key=lambda r: r[0])
+    days: dict[str, list[str]] = {}
+    for _opened, day, direction, _pnl in rows:
+        days.setdefault(day, []).append(direction)
+    label = "shadow ledger"
+    if min_aligned is not None:
+        label += f" >={min_aligned}/3 slice"
+    if gate_passing:
+        label += " gate-passing"
+    return {"leg": "MR", "source": label + " (labeled shadow evidence)",
+            "trades": len(rows),
+            "net_usd": round(sum(r[3] for r in rows), 2),
+            "pnls": [r[3] for r in rows], "days": days}
 
 
 def _trade_at(day, bars, bar, direction, settings):
@@ -523,6 +649,7 @@ def run_baseline(days, actual, leg="MR", trials=2000,
         "trial_net_p75_usd": pct(trial_nets, 0.75),
         "trial_net_p95_usd": pct(trial_nets, 0.95),
         "skipped": skipped,
+        "actual_source": actual.get("source") or "paper journal",
         "insufficient_sample": (n_actual < MIN_ACTUAL_TRADES
                                 or n_days < MIN_ACTUAL_DAYS),
         "gate_effect": {
@@ -530,10 +657,11 @@ def run_baseline(days, actual, leg="MR", trials=2000,
             "not_applied": ["ADX15", "ATR15%", "basket_rank"],
             "active_symbol_effect": "none (MNQ-only both sides)",
             "expected_bias": "actual percentile biased upward "
-                             "(flattering); size unknown — archive "
-                             "stores no gate state and single-day "
-                             "ADX/ATR recompute would not match "
-                             "live multi-day warmup",
+                             "(flattering), size unknown; round-8 "
+                             "margin: PASS only >90th percentile, "
+                             "75th-90th inconclusive/extend; gate "
+                             "state archived daily from 2026-12-24 "
+                             "for future gate-matched draws",
         },
     }
     if not result["insufficient_sample"] and trial_avgs \
@@ -544,15 +672,28 @@ def run_baseline(days, actual, leg="MR", trials=2000,
         result["trials_beating_actual_pct"] = round(
             100.0 * sum(1 for a in trial_avgs if a > actual_avg)
             / len(trial_avgs), 1)
-        result["verdict"] = ("PASS >75th percentile (expectancy)"
-                             if result["actual_percentile"] > 75
-                             else "FAIL <=75th percentile (expectancy)")
+        result["verdict"] = verdict_for_percentile(
+            result["actual_percentile"])
     return result
+
+
+def verdict_for_percentile(percentile: float) -> str:
+    """Round-8 gate-bias margin (pre-registered, AGENTS.md): gates
+    unapplied to random entries bias the percentile upward by an
+    unknown amount, so PASS needs >90th; 75th-90th is inconclusive
+    (extend the forward test), below 75th fails."""
+    if percentile > PASS_PERCENTILE:
+        return "PASS >90th percentile (expectancy, gate-bias margin)"
+    if percentile >= INCONCLUSIVE_PERCENTILE:
+        return ("INCONCLUSIVE 75th-90th percentile (expectancy) — "
+                "extend, gate bias could explain the margin")
+    return "FAIL <75th percentile (expectancy)"
 
 
 def format_report(result: dict, shadow: dict | None = None) -> str:
     spec = LEGS[result["leg"]]
-    head = (f"Random-entry baseline [{spec['label']}] vs paper journal "
+    head = (f"Random-entry baseline [{spec['label']}] vs "
+            f"{result.get('actual_source') or 'paper journal'} "
             f"actual (MNQ, leg windows, matched days/trades-per-day/"
             f"long-short sequence, {spec['bracket_text']}, 1-tick "
             f"slippage, $0.62/contract/side, seed {result.get('seed', DEFAULT_SEED)})")
@@ -560,7 +701,7 @@ def format_report(result: dict, shadow: dict | None = None) -> str:
         return f"{head}\n{result['error']}"
     lines = [
         head,
-        f"Actual: {result['actual_trades']} closed journal trade(s) over "
+        f"Actual: {result['actual_trades']} closed trade(s) over "
         f"{result['actual_days']} day(s), net ${result['actual_net_usd']:+.2f} "
         f"after commissions; expectancy "
         f"${result['actual_per_trade_mean_usd']:+.2f}/trade, "
@@ -617,9 +758,11 @@ def format_report(result: dict, shadow: dict | None = None) -> str:
         "Simulated both sides: one position, cooldown 5m win/20m loss, "
         "2-strike lockout, $750 daily kill. Gate effect: ADX/ATR/"
         "basket-rank gates NOT applied to random entries (actual "
-        "passed them; archive stores no gate state) — expected to "
-        "bias the actual percentile upward, size unknown; marginal "
-        "PASS = suspect. Active-symbol: no effect (MNQ-only).")
+        "passed them) — expected to bias the actual percentile "
+        "upward, size unknown; round-8 margin: PASS only >90th "
+        "percentile, 75th-90th inconclusive/extend. Gate state "
+        "archived daily from 2026-12-24 for future gate-matched "
+        "draws. Active-symbol: no effect (MNQ-only).")
     return "\n".join(lines)
 
 
@@ -629,6 +772,10 @@ def main(argv=None) -> int:
                         default="both")
     parser.add_argument("--trials", type=int, default=2000)
     parser.add_argument("--seed", type=int, default=DEFAULT_SEED)
+    parser.add_argument("--shadow-min-aligned", type=int, default=None,
+                        help="score the MR shadow slice at >=N/3 "
+                             "alignment (gate-passing) instead of "
+                             "the paper journal (2/3 loosening test)")
     parser.add_argument("--archive-today", action="store_true",
                         help="archive intraday_bars.json, then report")
     args = parser.parse_args(argv)
@@ -638,6 +785,10 @@ def main(argv=None) -> int:
     days = load_mnq_bars()
     actuals = journal_actuals()
     shadow = shadow_actual()
+    if args.shadow_min_aligned is not None:
+        actuals["MR"] = shadow_actual(
+            min_aligned=args.shadow_min_aligned, gate_passing=True)
+        shadow = None
     legs = list(LEGS) if args.leg == "both" else [args.leg]
     exit_code = 0
     for leg in legs:

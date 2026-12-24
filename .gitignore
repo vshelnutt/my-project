@@ -14,3 +14,4 @@ shadow_ledger.json
 entry_state.json
 runtime_state.json
 bars_archive/
+gate_state_today.json
