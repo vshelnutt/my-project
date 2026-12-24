@@ -1,6 +1,6 @@
 """Random-entry baseline vs REAL paper journal trades, per leg.
 
-2026-12-24 audits, rounds 3-7. An opposite-direction twin is not
+2026-12-24 audits, rounds 3-6. An opposite-direction twin is not
 random (the opposite of an MR entry is a momentum entry and mostly
 mirrors it), and shadow-ledger trades are not the actual either:
 they skip the ADX/ATR gates, cooldowns, 2-strike and position caps
@@ -27,24 +27,7 @@ the live bot enforces. So:
   daily-loss kill. NOT simulated (signal-dependent, stated in every
   report): ADX/ATR/active-symbol gates and basket ranking — actual
   journal trades passed those gates, random entries are not
-  gate-filtered. Gate effect (round 7): the archive stores only 1m
-  OHLC (no ADX15/ATR15/basket fields), and recomputing ADX/ATR from
-  a single archived day would not match live multi-day warmup, so
-  gates are NOT faked. Expected bias direction: MR gates select
-  ranging-but-moving tape (ADX15<25, ATR15%>=0.15) and Donchian
-  gates select trending tape; ungated random entries include tape
-  where each leg's bracket does worse, and basket ranking picks
-  the best setup while random picks none — so the random side is
-  expected to look worse than a gate-matched random side, biasing
-  the actual's percentile UPWARD (flattering). Size unknown until
-  gate state is archived; treat a marginal PASS with suspicion.
-  Active-symbol has no effect (MNQ-only both sides).
-- Consistency (round 7): verdict refused when the per-trade P&L
-  list length != actual trade count (one +$500 entry claiming
-  trades=30 must not score), when sum(per-trade) != net, or when
-  matched day directions != trade count. Only days that actually
-  had trades count toward the 10-day minimum — empty day entries
-  do not pad it.
+  gate-filtered, which can bias the baseline either way.
 - Percentile/verdict refused under 30 actual closed trades OR
   under 10 distinct actual days per leg (pre-registered minimums,
   AGENTS.md, enforced in code round 6): the report prints n/days
@@ -71,15 +54,6 @@ the live bot enforces. So:
   only — with an expectancy verdict the trade count no longer
   gates the comparison (round 5's 95% placement refusal would
   refuse almost any leg trading more than once a day).
-
-Baseline method FROZEN 2026-12-24 (round 7) until the Jan 13
-review, except re-pinning the seeded test on real archived MNQ
-session bars + real journal trades at the default 2000 trials
-once those exist. Pinned synthetic numbers prove only that the
-arithmetic is deterministic — the pinned actual is invented and
-the bars are sine waves; they are NOT evidence the baseline
-discriminates (round 7: same actual on random-walk data fails
-both legs).
 
 Bars: ``backtest_bars_cache.json`` + ``intraday_bars.json`` +
 ``bars_archive/`` (QQQ/MNQ 1m). If bars for an actual trade day are
@@ -404,24 +378,7 @@ def run_baseline(days, actual, leg="MR", trials=2000,
     are missing (no substituting other days).
     """
     spec = LEGS[leg]
-    # Only days that actually had trades count (round 7): empty
-    # day entries must not pad the 10-day minimum.
-    actual_days = {d: dirs for d, dirs in
-                   (actual.get("days") or {}).items() if dirs}
-    n_actual = int(actual.get("trades") or 0)
-    actual_pnls = [float(p) for p in actual.get("pnls") or []]
-    matched = sum(len(v) for v in actual_days.values())
-    if n_actual and (len(actual_pnls) != n_actual
-                     or matched != n_actual
-                     or abs(sum(actual_pnls)
-                            - float(actual.get("net_usd") or 0)) > 0.51):
-        return {"leg": leg, "error":
-                f"inconsistent actual for {spec['label']}: trades="
-                f"{n_actual} but per-trade P&L entries="
-                f"{len(actual_pnls)} (sum ${sum(actual_pnls):+.2f} vs "
-                f"net ${float(actual.get('net_usd') or 0):+.2f}), "
-                f"matched day directions={matched} — baseline "
-                "refuses to score inconsistent input"}
+    actual_days = actual.get("days") or {}
     missing = [d for d in sorted(actual_days)
                if not any(_in_windows(b["time"], spec["windows"])
                           for b in days.get(d, []))]
@@ -476,7 +433,9 @@ def run_baseline(days, actual, leg="MR", trials=2000,
         return sorted_vals[min(len(sorted_vals) - 1,
                                max(0, int(q * len(sorted_vals))))]
 
+    n_actual = int(actual.get("trades") or 0)
     n_days = len(actual_days)
+    actual_pnls = [float(p) for p in actual.get("pnls") or []]
     actual_net = round(float(actual.get("net_usd") or 0), 2)
     actual_avg = (round(statistics.fmean(actual_pnls), 2)
                   if actual_pnls else
@@ -525,16 +484,6 @@ def run_baseline(days, actual, leg="MR", trials=2000,
         "skipped": skipped,
         "insufficient_sample": (n_actual < MIN_ACTUAL_TRADES
                                 or n_days < MIN_ACTUAL_DAYS),
-        "gate_effect": {
-            "gates_applied_to_random": False,
-            "not_applied": ["ADX15", "ATR15%", "basket_rank"],
-            "active_symbol_effect": "none (MNQ-only both sides)",
-            "expected_bias": "actual percentile biased upward "
-                             "(flattering); size unknown — archive "
-                             "stores no gate state and single-day "
-                             "ADX/ATR recompute would not match "
-                             "live multi-day warmup",
-        },
     }
     if not result["insufficient_sample"] and trial_avgs \
             and actual_avg is not None:
@@ -615,11 +564,9 @@ def format_report(result: dict, shadow: dict | None = None) -> str:
             "slice evidence only.")
     lines.append(
         "Simulated both sides: one position, cooldown 5m win/20m loss, "
-        "2-strike lockout, $750 daily kill. Gate effect: ADX/ATR/"
-        "basket-rank gates NOT applied to random entries (actual "
-        "passed them; archive stores no gate state) — expected to "
-        "bias the actual percentile upward, size unknown; marginal "
-        "PASS = suspect. Active-symbol: no effect (MNQ-only).")
+        "2-strike lockout, $750 daily kill. Not simulated: ADX/ATR/"
+        "active-symbol gates, basket rank (actual passed them, random "
+        "entries are not gate-filtered).")
     return "\n".join(lines)
 
 

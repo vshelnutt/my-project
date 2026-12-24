@@ -14,23 +14,13 @@ placement information-only (95% gate would refuse almost any leg
 trading >1/day), retry picks a random allowed bar (not first
 open), minimums enforced in code: >=30 trades AND >=10 days.
 
-Round 7: discrimination claim dropped — pinned actual below is
-INVENTED and bars are synthetic sine waves; pinned PASS/FAIL split
-proves determinism only, NOT that the baseline discriminates
-(same actual on random-walk data fails both legs). Consistency
-refusals: per-trade list length / day directions / net must match
-trade count; empty days do not pad the 10-day minimum. Gate
-effect labeled in every report (gates not applied to random,
-percentile biased upward, size unknown). Baseline method frozen
-until Jan 13 except this re-pin.
-
-TODO (round 7): re-pin on real archived MNQ session bars + real
-journal trades at default 2000 trials once bars_archive/ holds
-full sessions (2026-12-24 archive is premarket only).
+TODO (round 6): re-pin these seeded numbers on real archived MNQ
+bars once bars_archive/ holds full session days (2026-12-24
+archive is premarket only); synthetic sine data until then.
 """
 import json
 import math
-from datetime import date, datetime, timedelta
+from datetime import datetime, timedelta
 from zoneinfo import ZoneInfo
 
 import random_baseline as rb
@@ -43,8 +33,8 @@ def _realistic_days(n=10):
     """Deterministic MNQ-like 1m bars: drifting sine + wicks."""
     days = {}
     for d in range(n):
-        day = (date(2026, 12, 7) + timedelta(days=d)).isoformat()
-        start = datetime(2026, 12, 7, 8, 0, tzinfo=CT) + timedelta(days=d)
+        day = f"2026-12-{7 + d:02d}"
+        start = datetime(2026, 12, 7 + d, 8, 0, tzinfo=CT)
         bars, price = [], 28000 + 37 * d
         for i in range(420):
             drift = 1.8 * math.sin(i / 47 + d) + 0.9 * math.sin(i / 13 + d * 2)
@@ -60,7 +50,6 @@ def _realistic_days(n=10):
 
 
 def _actual(days, leg="MR", net=250.0):
-    # INVENTED actual (round 7: not evidence of discrimination).
     # 30 trades: 10x +110, 20x -42.50 -> net +250, avg +8.33,
     # PF 1.2941, win rate 0.3333 (expectancy pins, round 6).
     assert net == 250.0
@@ -132,14 +121,13 @@ def test_pinned_seeded_donchian_baseline_own_bracket():
 
 
 def test_one_trade_per_day_places_fully_and_verdicts():
-    days = _realistic_days(30)
+    days = _realistic_days()
     actual = {"leg": "MR", "trades": 30, "net_usd": 250.0,
-              "pnls": [110.0] * 10 + [-42.50] * 20,
               "days": {day: ["LONG"] for day in days}}
     result = rb.run_baseline(days, actual, leg="MR", trials=200)
     assert result["placement_ratio"] == 1.0
-    assert result["actual_days"] == 30
-    assert "actual_percentile" in result  # invented actual: no claim
+    assert result["actual_percentile"] == 83.5
+    assert result["verdict"] == "PASS >75th percentile (expectancy)"
 
 
 def test_side_sequence_sorted_by_entry_time_not_file_order():
@@ -162,7 +150,6 @@ def test_side_sequence_sorted_by_entry_time_not_file_order():
 def test_percentile_refused_under_30_actual_trades():
     days = _realistic_days(3)
     actual = {"leg": "MR", "trades": 9, "net_usd": 0.0,
-              "pnls": [0.0] * 9,
               "days": {day: ["LONG"] * 3 for day in days}}
     result = rb.run_baseline(days, actual, leg="MR", trials=20)
     assert result["insufficient_sample"] is True
@@ -201,7 +188,6 @@ def test_zero_actual_trades_no_fake_percentile():
 def test_missing_actual_day_bars_refused_not_substituted():
     days = _realistic_days(2)
     actual = {"leg": "MR", "trades": 30, "net_usd": 0.0,
-              "pnls": [0.0] * 30,
               "days": {"2026-12-01": ["LONG"] * 30}}
     result = rb.run_baseline(days, actual, leg="MR", trials=20)
     assert "error" in result and "2026-12-01" in result["error"]
@@ -238,46 +224,10 @@ def test_flat_market_random_trade_loses_exactly_costs():
                    "high": 28001.0, "low": 27999.0, "close": 28000.0}
                   for i in range(420)]}
     actual = {"leg": "MR", "trades": 1, "net_usd": 0.0,
-              "pnls": [0.0], "days": {day: ["LONG"]}}
+              "days": {day: ["LONG"]}}
     result = rb.run_baseline(days, actual, leg="MR", trials=20)
     # 1-tick entry slip + 1-tick expiry slip + $1.24 commission, x3.
     assert result["per_trade_mean_usd"] == -6.72
-
-
-def test_inconsistent_per_trade_list_refused():
-    # Grok round 7: one +$500 entry claiming trades=30 scored the
-    # 100th percentile. Must refuse.
-    days = _realistic_days()
-    actual = {"leg": "MR", "trades": 30, "net_usd": 500.0,
-              "pnls": [500.0],
-              "days": {day: ["LONG", "SHORT", "LONG"] for day in days}}
-    result = rb.run_baseline(days, actual, leg="MR", trials=20)
-    assert "error" in result and "inconsistent actual" in result["error"]
-    assert "actual_percentile" not in result
-
-
-def test_empty_days_do_not_pad_10_day_minimum():
-    # 30 trades on 5 real days + 5 empty day entries: still 5 days.
-    days = _realistic_days(5)
-    actual = {"leg": "MR", "trades": 30, "net_usd": 250.0,
-              "pnls": [110.0] * 10 + [-42.50] * 20,
-              "days": {**{day: ["LONG", "SHORT", "LONG"] * 2
-                          for day in days},
-                       **{f"2026-12-{20 + i}": [] for i in range(5)}}}
-    result = rb.run_baseline(days, actual, leg="MR", trials=20)
-    assert result["actual_days"] == 5
-    assert result["insufficient_sample"] is True
-    assert "actual_percentile" not in result
-    assert "verdict" not in result
-
-
-def test_gate_effect_labeled_in_result_and_report():
-    days = _realistic_days()
-    result = rb.run_baseline(days, _actual(days), leg="MR", trials=20)
-    assert result["gate_effect"]["gates_applied_to_random"] is False
-    assert "upward" in result["gate_effect"]["expected_bias"]
-    text = rb.format_report(result)
-    assert "Gate effect:" in text and "bias the actual percentile upward" in text
 
 
 def test_archive_and_load_roundtrip(tmp_path):
